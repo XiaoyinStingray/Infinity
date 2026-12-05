@@ -15,8 +15,40 @@ from timm.models.layers import DropPath, drop_path
 from torch.utils.checkpoint import checkpoint
 
 # Import flash_attn's attention
-from flash_attn import flash_attn_func                  # q, k, or v: BLHc, ret: BLHc
-from flash_attn import flash_attn_varlen_kvpacked_func  # qkv: N3Hc, ret: NHc
+# cluster-policy: 新集群拿不到 flash-attn 的 wheel（GitHub 下不动），这里加 SDPA 兜底。
+# 有 flash_attn 时行为完全不变；没有时用 PyTorch 的 scaled_dot_product_attention（数值等价，稍慢）。
+try:
+    from flash_attn import flash_attn_func                  # q, k, or v: BLHc, ret: BLHc
+    from flash_attn import flash_attn_varlen_kvpacked_func  # qkv: N3Hc, ret: NHc
+    FLASH_ATTN_AVAILABLE = True
+except ImportError:
+    FLASH_ATTN_AVAILABLE = False
+
+    def flash_attn_func(q, k, v, dropout_p=0.0, softmax_scale=None, causal=False, **kw):
+        """BLHc 布局的 flash_attn_func 兜底实现。"""
+        q, k, v = [x.transpose(1, 2).contiguous() for x in (q, k, v)]
+        o = F.scaled_dot_product_attention(
+            q, k, v, dropout_p=dropout_p, scale=softmax_scale, is_causal=causal)
+        return o.transpose(1, 2)
+
+    def flash_attn_varlen_kvpacked_func(q, kv, cu_seqlens_q, cu_seqlens_k,
+                                        max_seqlen_q, max_seqlen_k,
+                                        dropout_p=0.0, softmax_scale=None, **kw):
+        """变长 kv-packed 的兜底实现：按 batch 循环，逐个走 SDPA。"""
+        batch = cu_seqlens_q.numel() - 1
+        outs = []
+        for b in range(batch):
+            qi, qj = int(cu_seqlens_q[b]), int(cu_seqlens_q[b + 1])
+            ki, kj = int(cu_seqlens_k[b]), int(cu_seqlens_k[b + 1])
+            qb = q[qi:qj]
+            kb, vb = kv[ki:kj].unbind(dim=1)
+            ob = F.scaled_dot_product_attention(
+                qb.transpose(0, 1).unsqueeze(0),
+                kb.transpose(0, 1).unsqueeze(0),
+                vb.transpose(0, 1).unsqueeze(0),
+                dropout_p=dropout_p, scale=softmax_scale)
+            outs.append(ob.squeeze(0).transpose(0, 1))
+        return torch.cat(outs, dim=0) if outs else q.new_zeros(q.shape)
 
 from torch.nn.functional import scaled_dot_product_attention as slow_attn    # q, k, v: BHLc
 
