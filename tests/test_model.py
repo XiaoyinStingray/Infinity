@@ -1,0 +1,229 @@
+"""Outer-forward tests: assembly, adapter placement, train/infer equivalence.
+
+The load-bearing test here is ``test_fused_equals_sequential_with_cache``:
+training runs a W-frame window as one sequence, inference runs one frame at a
+time with a reference cache (D2).  If those two disagree, every probe result
+is meaningless, so they are compared with a non-zero gate and a non-trivial
+reference geometry.
+"""
+
+from __future__ import annotations
+
+import pytest
+import torch
+import torch.nn as nn
+
+from wavear.grid import Grid, Scale
+from wavear.ip import plan_for_grid
+from wavear.layout import VideoLayout
+from wavear.model import (
+    AdapterStep,
+    CellInput,
+    adapter_hooks,
+    assemble_input,
+    cell_hidden,
+    install_adapter_hooks,
+    run_blocks,
+    stack_cells,
+)
+from wavear.temporal import DenseTemporal, RefRoles, TemporalAdapter
+
+D_VAE = 4
+C = 16
+
+
+class Embed(nn.Module):
+    """Stand-in for ``word_embed(norm0_ve(x))`` on ``(B, d, H, W)``."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.lin = nn.Linear(D_VAE, C)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.lin(x.permute(0, 2, 3, 1)).permute(0, 3, 1, 2)
+
+
+class StubBlock(nn.Module):
+    """Token-wise ``sa -> ffn``; the adapter hooks onto ``.sa``."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.sa = nn.Linear(C, C)
+        self.ffn = nn.Sequential(nn.Linear(C, C), nn.GELU(), nn.Linear(C, C))
+
+    def forward(self, h: torch.Tensor) -> torch.Tensor:
+        return self.ffn(self.sa(h))
+
+
+def tiny_grid(frames: int = 3, scales: int = 3) -> Grid:
+    return Grid(
+        scales=tuple(Scale(i, i + 1, i + 1) for i in range(scales)),
+        frames=frames,
+    )
+
+
+def build_case(seed: int = 0):
+    torch.manual_seed(seed)
+    grid = tiny_grid(frames=3, scales=3)
+    plan = plan_for_grid(grid, k_tx=1)
+    embed = Embed()
+    dense = DenseTemporal(num_scales=grid.num_scales, dim=C)
+    with torch.no_grad():
+        dense.alpha_s.fill_(0.7)
+        dense.alpha_l.fill_(-0.4)
+        dense.roles.embedding.weight.normal_()
+
+    roles = RefRoles(C)
+    with torch.no_grad():
+        roles.embedding.weight.normal_()
+
+    adapters = {}
+    for layer in (0, 2):
+        adapter = TemporalAdapter(dim=C, num_heads=2, roles=roles)
+        with torch.no_grad():
+            adapter.gamma.fill_(0.5)
+        adapters[layer] = adapter
+
+    blocks = [StubBlock() for _ in range(3)]
+
+    inputs: dict = {}
+    for t in range(grid.frames):
+        for k in range(grid.num_scales):
+            h, w = grid.scale(k).height, grid.scale(k).width
+            item = CellInput(extra=torch.zeros(1, 1, C))
+            if k > 0:
+                item.same = torch.randn(1, D_VAE, h, w)
+            if t > 0:
+                item.short = torch.randn(1, D_VAE, h, w)
+                item.long = torch.randn(1, D_VAE, h, w)
+            inputs[(k, t)] = item
+
+    sos = torch.randn(1, 1, C)
+    return grid, plan, embed, dense, adapters, blocks, inputs, sos
+
+
+def test_assemble_input_identity_at_init() -> None:
+    torch.manual_seed(0)
+    grid = tiny_grid(frames=3, scales=3)
+    plan = plan_for_grid(grid, k_tx=1)
+    layout = VideoLayout.build(grid, plan)
+    embed = Embed()
+    dense = DenseTemporal(num_scales=grid.num_scales, dim=C)  # gates stay 0
+    inputs = {}
+    for cell in layout.ranges:
+        k, _ = cell
+        h, w = grid.scale(k).height, grid.scale(k).width
+        inputs[cell] = CellInput(
+            same=None if k == 0 else torch.randn(1, D_VAE, h, w),
+            short=None if k == 0 else torch.randn(1, D_VAE, h, w),
+        )
+    sos = torch.randn(1, 1, C)
+    x = assemble_input(layout, dense, inputs, embed=embed, sos=sos)
+
+    assert x.shape == (1, layout.num_tokens, C)
+    for cell in layout.ranges:
+        sl = layout.token_slice(cell)
+        if cell[0] == 0:
+            assert torch.equal(x[:, sl], sos), "k=0 slot must be the SOS at init"
+        else:
+            expected = embed(inputs[cell].same).flatten(2).transpose(1, 2)
+            assert torch.equal(x[:, sl], expected), f"cell {cell} is not the frozen input"
+
+
+def test_assemble_input_rejects_missing_cell() -> None:
+    grid = tiny_grid()
+    plan = plan_for_grid(grid, k_tx=1)
+    layout = VideoLayout.build(grid, plan)
+    with pytest.raises(KeyError):
+        assemble_input(layout, DenseTemporal(3, C), {}, embed=Embed(), sos=torch.zeros(1, 1, C))
+
+
+def test_fused_equals_sequential_with_cache() -> None:
+    grid, plan, embed, dense, adapters, blocks, inputs, sos = build_case()
+
+    # --- fused: all frames in one sequence -----------------------------
+    layout = VideoLayout.build(grid, plan)
+    x = assemble_input(layout, dense, inputs, embed=embed, sos=sos)
+    step = AdapterStep.for_frames(grid, plan, layout, frames=(1, 2))
+    with adapter_hooks(blocks, adapters, step, layout):
+        h_fused = run_blocks(x, blocks)
+
+    # --- sequential: one frame at a time, references from the cache ----
+    cache: dict = {}
+    parts = []
+    for t in range(grid.frames):
+        frame_layout = VideoLayout.build(grid, plan, frames=(t,))
+        frame_inputs = {cell: inputs[cell] for cell in frame_layout.ranges}
+        x_t = assemble_input(frame_layout, dense, frame_inputs, embed=embed, sos=sos)
+        step_t = AdapterStep.for_frames(
+            grid, plan, frame_layout, frames=(t,), cache=cache
+        )
+        with adapter_hooks(blocks, adapters, step_t, frame_layout):
+            parts.append(run_blocks(x_t, blocks))
+    h_seq = torch.cat(parts, dim=1)
+
+    assert h_fused.shape == h_seq.shape
+    assert torch.allclose(h_fused, h_seq, atol=1e-6), (
+        "fused multi-frame forward must match per-frame inference with a cache; "
+        f"max diff {(h_fused - h_seq).abs().max().item():.3e}"
+    )
+    # the cache really was used for the cross-frame references
+    assert cache, "sequential pass did not fill the reference cache"
+
+
+def test_adapter_reads_pre_adapter_hidden() -> None:
+    grid, plan, embed, dense, adapters, blocks, inputs, sos = build_case()
+    layout = VideoLayout.build(grid, plan)
+    x = assemble_input(layout, dense, inputs, embed=embed, sos=sos)
+    step = AdapterStep.for_frames(grid, plan, layout, frames=(1, 2))
+    cache: dict = {}
+    step.cache = cache
+    with adapter_hooks(blocks, adapters, step, layout):
+        run_blocks(x, blocks)
+
+    # capture layer 0's post-SA hidden with no adapter at all
+    recorded: dict = {}
+
+    def record(module, inputs, output):  # noqa: ANN001
+        recorded["layer0"] = output.detach()
+
+    handle = blocks[0].sa.register_forward_hook(record)
+    with adapter_hooks(blocks, {}, AdapterStep((), {}), layout):
+        run_blocks(x, blocks)
+    handle.remove()
+
+    for cell, hidden in cache[0].items():
+        assert torch.equal(hidden, recorded["layer0"][:, layout.token_slice(cell)]), (
+            f"cached reference for {cell} is not the pre-adapter hidden"
+        )
+
+
+def test_hooks_are_removed_after_the_context() -> None:
+    grid, plan, embed, dense, adapters, blocks, inputs, sos = build_case()
+    layout = VideoLayout.build(grid, plan)
+    x = assemble_input(layout, dense, inputs, embed=embed, sos=sos)
+
+    with adapter_hooks(blocks, adapters, AdapterStep((), {}), layout):
+        inside = run_blocks(x, blocks)
+    with adapter_hooks(blocks, {}, AdapterStep((), {}), layout):
+        outside = run_blocks(x, blocks)
+
+    assert torch.allclose(inside, outside)
+    for block in blocks:
+        assert not block.sa._forward_hooks, "adapter hook leaked"
+
+
+def test_install_returns_handles_and_cell_slices_align() -> None:
+    grid, plan, embed, dense, adapters, blocks, inputs, sos = build_case()
+    layout = VideoLayout.build(grid, plan)
+    x = assemble_input(layout, dense, inputs, embed=embed, sos=sos)
+    step = AdapterStep.for_frames(grid, plan, layout, frames=(1,))
+    handles = install_adapter_hooks(blocks, adapters, step, layout)
+    assert len(handles) == len(adapters)
+    for handle in handles:
+        handle.remove()
+
+    cells = [(0, 1), (1, 1)]
+    stacked = stack_cells(x, layout, cells)
+    assert stacked.shape[1] == sum(grid.cell_tokens(k) for k, _ in cells)
+    assert torch.equal(cell_hidden(x, layout, cells[0]), x[:, layout.token_slice(cells[0])])

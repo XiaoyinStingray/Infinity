@@ -40,6 +40,17 @@ from .context import (
     wavefront_context,
 )
 from .ip import IPPlan, plan_for_grid
+from .layout import VideoLayout, tile_rope_cache
+from .model import (
+    AdapterStep,
+    CellInput,
+    adapter_hooks,
+    apply_adapters,
+    assemble_input,
+    install_adapter_hooks,
+    run_blocks,
+)
+from .temporal import DenseTemporal, RefKV, RefRoles, TemporalAdapter, refs_from_slots
 from .mask import TokenLayout, cell_adjacency, token_mask, token_mask_mod
 from .resolution import H_DIV_W_169, LATENT_HW_169, register_169
 from .slots import Slot, a2_slots, ben_slots, kv_tokens, ref_slots
@@ -78,6 +89,20 @@ __all__ = [
     "token_mask_mod",
     "IPPlan",
     "plan_for_grid",
+    "VideoLayout",
+    "tile_rope_cache",
+    "CellInput",
+    "AdapterStep",
+    "assemble_input",
+    "apply_adapters",
+    "install_adapter_hooks",
+    "adapter_hooks",
+    "run_blocks",
+    "DenseTemporal",
+    "TemporalAdapter",
+    "RefRoles",
+    "RefKV",
+    "refs_from_slots",
     "Slot",
     "ref_slots",
     "a2_slots",
