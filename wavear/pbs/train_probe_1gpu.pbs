@@ -1,0 +1,18 @@
+#!/bin/bash
+# Formal run, 1x A800 80G (docs/CLUSTER.md §1: A800 = 1:S / 2:D / 4:Q).
+# 2B + 720p does not fit a 24G 4090D; use A800 for the formal run.
+# Do NOT use this file for smoke/gates (AGENTS §7.1: interactive only).
+#PBS -N wavear_probe
+#PBS -o /gdata1/zhaojy/exp/ProjectInfinity/logs/wavear_probe.${PBS_JOBID}.out
+#PBS -e /gdata1/zhaojy/exp/ProjectInfinity/logs/wavear_probe.${PBS_JOBID}.err
+#PBS -l nodes=1:gpus=1:S
+#PBS -l walltime=08:00:00
+#PBS -r y
+
+cd $PBS_O_WORKDIR
+ulimit -c 0 2>/dev/null || true
+
+startdocker -P /ghome/zhaojy -D /gdata1/zhaojy/ \
+  -u "--shm-size 32G -e HOME=/gdata1/zhaojy -e USER=zhaojy -e LOGNAME=zhaojy" \
+  -c "bash /ghome/zhaojy/tasks/ProjectInfinity/wavear/pbs/run_probe.sh" \
+  bit:5000/xiongzw_py310_torch26

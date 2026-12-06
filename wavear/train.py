@@ -257,6 +257,21 @@ def sample_k_tx(cfg: TrainConfig, generator) -> int:
     return int(cfg.k_tx_choices[index])
 
 
+def assert_first_batch(logits: torch.Tensor, bits: torch.Tensor, layout: VideoLayout) -> None:
+    """Gate-0 assertions: bit values, logits shape, target alignment."""
+    if bits.min() < 0 or bits.max() > 1:
+        raise AssertionError(f"bits must be in {{0,1}}, got [{bits.min()}, {bits.max()}]")
+    if logits.shape[:2] != (bits.shape[0], layout.num_tokens):
+        raise AssertionError(
+            f"logits {tuple(logits.shape)} does not match "
+            f"({bits.shape[0]}, {layout.num_tokens})"
+        )
+    if logits.shape[-1] != 2 * bits.shape[-1]:
+        raise AssertionError(
+            f"logits last dim {logits.shape[-1]} != 2 * d_bits {2 * bits.shape[-1]}"
+        )
+
+
 def run(
     module,
     codes: ClipCodes,
@@ -271,9 +286,19 @@ def run(
     optimizer=None,
     device: str = "cuda",
     log_fn: Callable[[dict], None] | None = None,
+    is_main: bool = True,
+    forward_call: Callable | None = None,
+    save_path: str | None = None,
+    checks: bool = True,
 ) -> list[dict]:
-    """Train ``module`` for ``cfg.steps`` steps; append metrics to ``out_dir``."""
-    os.makedirs(out_dir, exist_ok=True)
+    """Train ``module`` for ``cfg.steps`` steps; append metrics to ``out_dir``.
+
+    ``forward_call`` lets a ``DistributedDataParallel`` wrapper own the forward
+    (DDP only hooks ``forward``), and ``is_main`` keeps non-zero ranks from
+    writing the metrics file.  ``save_path`` stores the *new* parameters only.
+    """
+    if is_main:
+        os.makedirs(out_dir, exist_ok=True)
     metrics_path = os.path.join(out_dir, "metrics.jsonl")
     generator = torch.Generator().manual_seed(cfg.seed)
 
@@ -290,10 +315,15 @@ def run(
         k_tx = sample_k_tx(cfg, generator)
 
         prefix = tuple(range(0, window[0])) if window[0] > 0 else ()
-        logits, _hidden, layout = module.forward_window(
-            codes, text, frames=window, prefix=prefix
-        )
+        if forward_call is not None:
+            logits, layout = forward_call(codes, text, window=window, prefix=prefix)
+        else:
+            logits, _hidden, layout = module.forward_window(
+                codes, text, frames=window, prefix=prefix
+            )
         bits = gather_targets(codes.bits_by_cell, cells_of(layout))
+        if checks and step == 0:
+            assert_first_batch(logits, bits, layout)
 
         if cfg.loss_on_tx_only:
             keep = tx_cells(plan, layout, k_tx)
@@ -361,10 +391,33 @@ def _load_images(path: str, height: int, width: int, device: str) -> torch.Tenso
     return torch.stack(frames).unsqueeze(0).to(device)
 
 
+def _init_ddp(enabled: bool):
+    """Return ``(rank, world_size, local_rank)``; init nccl when enabled."""
+    if not enabled:
+        return 0, 1, 0
+    import torch.distributed as tdist
+
+    if not tdist.is_available():
+        raise RuntimeError("torch.distributed is not available in this build")
+    tdist.init_process_group("nccl")
+    rank = tdist.get_rank()
+    world = tdist.get_world_size()
+    local = int(os.environ.get("LOCAL_RANK", rank))
+    torch.cuda.set_device(local)
+    return rank, world, local
+
+
 def main(argv=None) -> int:  # pragma: no cover - cluster only
     import argparse
+    from dataclasses import replace
 
-    from .infinity_trunk import TemporalInfinity, null_label, prepare_text
+    from .infinity_trunk import (
+        TemporalInfinity,
+        build_random_infinity,
+        load_new_parameters,
+        null_label,
+        prepare_text,
+    )
     from .resolution import H_DIV_W_169, register_169, scales_for
     from .token import encode_clip, scale_schedule
 
@@ -382,7 +435,17 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
     parser.add_argument("--w", type=int, default=None)
     parser.add_argument("--model-args", default="{}")
     parser.add_argument("--t5", default=None)
+    # Gate 0 (AGENTS §7.1): random small trunk, never the 2B model
+    parser.add_argument("--random", action="store_true", help="random small trunk (Gate 0)")
+    parser.add_argument("--model-type", default="infinity_layer12")
+    parser.add_argument("--save", default=None)
+    parser.add_argument("--resume", default=None)
+    parser.add_argument("--ddp", action="store_true", help="launched by torchrun")
+    parser.add_argument("--no-freeze-trunk", action="store_true")
     args = parser.parse_args(argv)
+
+    rank, world, local = _init_ddp(args.ddp)
+    is_main = rank == 0
 
     register_169()
     schedule = scales_for(args.pn, H_DIV_W_169)
@@ -394,9 +457,13 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
     from tools import run_infinity
 
     namespace = argparse.Namespace(**json.loads(args.model_args))
-    _tok, _enc = run_infinity.load_tokenizer(t5_path=args.t5)
     vae = run_infinity.load_visual_tokenizer(namespace)
-    model = run_infinity.load_transformer(vae, namespace)
+    if args.random:
+        model = build_random_infinity(
+            vae, model_type=args.model_type, pn=args.pn, batch_size=1
+        )
+    else:
+        model = run_infinity.load_transformer(vae, namespace)
     model.cond_drop_rate = 0.0
 
     from .grid import Grid, Scale
@@ -407,7 +474,16 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
     )
     from .ip import IPPlan
 
-    plan = IPPlan(frames=grid.frames, num_scales=grid.num_scales, k_tx=int(args.k_tx.split(",")[0]))
+    plan = IPPlan(
+        frames=grid.frames, num_scales=grid.num_scales, k_tx=int(args.k_tx.split(",")[0])
+    )
+    module = TemporalInfinity(model, grid=grid, plan=plan, geometry=args.geometry)
+    if args.resume:
+        report = load_new_parameters(module, args.resume)
+        print(f"[train] resumed {args.resume} {report}")
+    info = module.self_check()
+    if is_main:
+        print(json.dumps(info, indent=2, default=str))
 
     images = _load_images(args.frames_dir, height, width, "cuda")[:, : grid.frames]
     with torch.no_grad():
@@ -417,8 +493,6 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
             raws.append(raw.squeeze(2) if raw.dim() == 5 else raw)
         codes = encode_clip(vae.quantizer, torch.stack(raws, dim=1), scale_schedule(grid))
 
-    module = TemporalInfinity(model, grid=grid, plan=plan, geometry=args.geometry)
-    print(json.dumps(module.self_check(), indent=2, default=str))
     label = null_label(model, 1)
     text = prepare_text(model, label)
     cfg = TrainConfig(
@@ -427,7 +501,20 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
         lr=args.lr,
         k_tx_choices=tuple(int(x) for x in args.k_tx.split(",")),
         geometry=args.geometry,
+        seed=rank,  # different window per rank, still reproducible
+        freeze_trunk=not args.no_freeze_trunk,
     )
+
+    optimizer = None
+    forward_call = None
+    if world > 1:
+        from torch.nn.parallel import DistributedDataParallel as DDP
+
+        module = DDP(module, device_ids=[local], find_unused_parameters=True)
+        forward_call = lambda codes, text, window, prefix: module(  # noqa: E731
+            codes, text, frames=window, prefix=prefix
+        )
+
     history = run(
         module,
         codes,
@@ -438,11 +525,20 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
         args.out,
         height=height,
         width=width,
-        log_fn=lambda metrics: print(json.dumps(metrics, ensure_ascii=False)),
+        optimizer=optimizer,
+        is_main=is_main,
+        forward_call=forward_call,
+        save_path=args.save,
+        log_fn=(lambda metrics: print(json.dumps(metrics, ensure_ascii=False)))
+        if is_main
+        else None,
     )
-    print(f"[train] {len(history)} steps, metrics at {args.out}/metrics.jsonl")
+    if is_main:
+        print(f"[train] {len(history)} steps, metrics at {args.out}/metrics.jsonl")
+    if world > 1:
+        import torch.distributed as tdist
+
+        tdist.destroy_process_group()
     return 0
-
-
 if __name__ == "__main__":  # pragma: no cover
     raise SystemExit(main())

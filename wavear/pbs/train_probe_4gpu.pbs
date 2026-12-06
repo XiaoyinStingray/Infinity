@@ -1,0 +1,20 @@
+#!/bin/bash
+# Formal run, 4x A800 80G (docs/CLUSTER.md §1: A800 = 1:S / 2:D / 4:Q).
+# torchrun spawns 4 ranks; --nproc_per_node must equal gpus=N.
+# DDP replicates the frozen 2B on every card: it buys throughput, not per-card
+# memory.  If 720p still OOMs at 80G, the fix is sharding (FSDP/ZeRO), not DDP.
+#PBS -N wavear_probe4
+#PBS -o /gdata1/zhaojy/exp/ProjectInfinity/logs/wavear_probe4.${PBS_JOBID}.out
+#PBS -e /gdata1/zhaojy/exp/ProjectInfinity/logs/wavear_probe4.${PBS_JOBID}.err
+#PBS -l nodes=1:gpus=4:Q
+#PBS -l walltime=12:00:00
+#PBS -r y
+
+cd $PBS_O_WORKDIR
+ulimit -c 0 2>/dev/null || true
+
+# NPROC must reach run_probe.sh; use `env` (startdocker -c has no shell).
+startdocker -P /ghome/zhaojy -D /gdata1/zhaojy/ \
+  -u "--shm-size 64G -e HOME=/gdata1/zhaojy -e USER=zhaojy -e LOGNAME=zhaojy" \
+  -c "env NPROC=4 bash /ghome/zhaojy/tasks/ProjectInfinity/wavear/pbs/run_probe.sh" \
+  bit:5000/xiongzw_py310_torch26

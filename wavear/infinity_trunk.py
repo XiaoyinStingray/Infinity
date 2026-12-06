@@ -200,13 +200,15 @@ class TemporalInfinity(nn.Module):
         return out.flatten(2).transpose(1, 2)
 
     def lvl_extra(self, k: int, t: int, batch: int, dtype, device) -> torch.Tensor:
-        """``lvl_embed[k]`` (+ ``E_time``/``E_type`` on a P frame)."""
+        """``lvl_embed[k]`` (+ ``E_start`` at k=0, ``E_time``/``E_type``) on a P frame."""
         extra = self.model.lvl_embed.weight[k].to(dtype=dtype, device=device)
         extra = extra.view(1, 1, -1).expand(batch, 1, -1)
         if not self.plan.is_i(t):
-            index = self.plan.time_index(t)
-            extra = extra + self.e_time.weight[index].to(dtype=dtype).view(1, 1, -1)
             extra = extra + self.e_type.to(dtype=dtype)
+            extra = extra + self.e_time.weight[self.plan.time_index(t)].to(dtype=dtype).view(1, 1, -1)
+            if k == 0:
+                # PLAN §2.3: the P-frame SOS gets E_start (zero-init) on top
+                extra = extra + self.e_start.to(dtype=dtype)
         return extra
 
     def schedule_key(self, layout: VideoLayout) -> tuple[tuple[int, int, int], ...]:
@@ -380,6 +382,13 @@ class TemporalInfinity(nn.Module):
         logits = self.model.get_logits(h, text.cond_BD)
         return logits, h, layout
 
+    def forward(self, codes: ClipCodes, text: TextCtx, *, frames=None, prefix=None, cache=None):
+        """Entry for ``DistributedDataParallel`` (DDP only hooks ``forward``)."""
+        logits, hidden, layout = self.forward_window(
+            codes, text, frames=frames, prefix=prefix, cache=cache
+        )
+        return logits, layout
+
     def forward_frame(self, codes: ClipCodes, t: int, text: TextCtx, cache: dict):
         """Inference: one frame at a time, references from ``cache``."""
         return self.forward_window(codes, text, frames=(t,), cache=cache)
@@ -474,3 +483,133 @@ def call_block(block, h, cond, ca_kv, attn, schedule, rope):
         scale_schedule=schedule,
         rope2d_freqs_grid=rope,
     )
+
+
+# ----------------------------------------------------------------------
+# Gate 0: a random small trunk (AGENTS §7.1: never debug with the 2B model)
+# ----------------------------------------------------------------------
+#: ``depth / embed_dim / heads`` copied from ``tools/run_infinity.py``.
+MODEL_KWARGS = {
+    "infinity_layer12": dict(depth=12, embed_dim=768, num_heads=8, mlp_ratio=4, drop_path_rate=0.1),
+    "infinity_layer16": dict(depth=16, embed_dim=1152, num_heads=12, mlp_ratio=4, drop_path_rate=0.1),
+    "infinity_layer24": dict(depth=24, embed_dim=1536, num_heads=16, mlp_ratio=4, drop_path_rate=0.1),
+    "infinity_2b": dict(depth=32, embed_dim=2048, num_heads=16, mlp_ratio=4, drop_path_rate=0.1),
+}
+
+
+def build_random_infinity(
+    vae,
+    *,
+    model_type: str = "infinity_layer12",
+    pn: str = "0.06M",
+    batch_size: int = 1,
+    device: str = "cuda",
+    use_flex_attn: bool = True,
+    bf16: bool = False,
+    train_h_div_w_list=(0.5625,),
+    rope2d_normalized_by_hw: int = 2,
+):
+    """Construct Infinity with **random** weights for the Gate-0 code check.
+
+    Mirrors ``tools/run_infinity.py:load_infinity`` (same kwargs) but skips the
+    checkpoint load, so the whole mechanism can be exercised without the 2B
+    weights.  ``pad_to_multiplier=1`` and ``checkpointing=None`` because our own
+    loop does the block iteration.
+    """
+    if model_type not in MODEL_KWARGS:
+        raise KeyError(f"unknown model_type {model_type!r}; use {tuple(MODEL_KWARGS)}")
+    from infinity.models import Infinity
+
+    infinity = Infinity(
+        vae_local=vae,
+        text_channels=2048,
+        text_maxlen=512,
+        shared_aln=True,
+        raw_scale_schedule=None,
+        checkpointing=None,
+        customized_flash_attn=False,
+        pad_to_multiplier=1,
+        use_flex_attn=use_flex_attn,
+        add_lvl_embeding_only_first_block=1,
+        use_bit_label=1,
+        rope2d_each_sa_layer=1,
+        rope2d_normalized_by_hw=rope2d_normalized_by_hw,
+        pn=pn,
+        apply_spatial_patchify=0,
+        inference_mode=False,
+        batch_size=batch_size,
+        train_h_div_w_list=list(train_h_div_w_list),
+        **MODEL_KWARGS[model_type],
+    ).to(device=device)
+    if bf16:
+        for block in infinity.unregistered_blocks:
+            block.bfloat16()
+    infinity.eval()
+    infinity.requires_grad_(False)
+    infinity.cond_drop_rate = 0.0
+    return infinity
+
+
+# ----------------------------------------------------------------------
+# save / resume of the *new* parameters only (Gate 0 asserts save->resume)
+# ----------------------------------------------------------------------
+def new_parameter_state(module) -> dict:
+    state = {}
+    for name in ("dense", "roles", "adapters", "e_time", "e_type", "e_start"):
+        sub = getattr(module, name, None)
+        if sub is None:
+            continue
+        if isinstance(sub, nn.Parameter):
+            state[name] = sub.detach().cpu()
+        else:
+            for key, value in sub.state_dict().items():
+                state[f"{name}.{key}"] = value.detach().cpu()
+    return state
+
+
+def save_new_parameters(module, path: str, extra: dict | None = None) -> str:
+    import json
+    import os as _os
+
+    _os.makedirs(_os.path.dirname(path) or ".", exist_ok=True)
+    torch.save(
+        {
+            "state": new_parameter_state(module),
+            "extra": extra or {},
+            "adapter_layers": getattr(module, "adapter_layers", ()),
+            "geometry": getattr(module, "geometry", None),
+        },
+        path,
+    )
+    return path
+
+
+def load_new_parameters(module, path: str, *, strict: bool = True) -> dict:
+    """Load only the new parameters; assert the key/shape contract."""
+    blob = torch.load(path, map_location="cpu")
+    state = blob["state"] if isinstance(blob, dict) and "state" in blob else blob
+    current = new_parameter_state(module)
+    missing = sorted(set(current) - set(state))
+    unexpected = sorted(set(state) - set(current))
+    if strict and (missing or unexpected):
+        raise KeyError(
+            f"parameter mismatch on resume: missing={missing[:5]} unexpected={unexpected[:5]}"
+        )
+    for key, value in state.items():
+        if key in current and tuple(value.shape) != tuple(current[key].shape):
+            raise ValueError(
+                f"shape mismatch for {key}: checkpoint {tuple(value.shape)} "
+                f"vs module {tuple(current[key].shape)}"
+            )
+    target = {}
+    for key, value in state.items():
+        name, _, rest = key.partition(".")
+        sub = getattr(module, name, None)
+        if rest and sub is not None and not isinstance(sub, nn.Parameter):
+            target.setdefault(name, {})[rest] = value
+        else:
+            with torch.no_grad():
+                sub.copy_(value)
+    for name, sub_state in target.items():
+        getattr(module, name).load_state_dict(sub_state)
+    return {"missing": missing, "unexpected": unexpected}
