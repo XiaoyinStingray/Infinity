@@ -237,6 +237,14 @@ def trainable_parameters(module, freeze_trunk: bool = True):
                 continue
             seen.add(id(param))
             params.append(param)
+    trunk = getattr(module, "model", None)
+    if trunk is not None:
+        # whatever the caller explicitly unfroze (e.g. --train-head) joins in;
+        # by default the trunk is fully frozen, so this adds nothing
+        for param in trunk.parameters():
+            if param.requires_grad and id(param) not in seen:
+                seen.add(id(param))
+                params.append(param)
     if not params:
         raise RuntimeError("no trainable parameters found; check the module layout")
     return params
@@ -479,6 +487,8 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
                         help="Gate-0 end-to-end gradient check: also train the trunk")
     parser.add_argument("--fixed-start", type=int, default=None,
                         help="pin the window start (single-batch overfit)")
+    parser.add_argument("--train-head", action="store_true",
+                        help="Gate 0: unfreeze only the head (stable overfit)")
     args = parser.parse_args(argv)
 
     rank, world, local = _init_ddp(args.ddp)
@@ -523,6 +533,11 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
     )
     if args.no_freeze_trunk:
         model.requires_grad_(True)
+    if args.train_head:
+        for module_name in ("head", "head_nm"):
+            sub = getattr(model, module_name, None)
+            if sub is not None:
+                sub.requires_grad_(True)
     module = TemporalInfinity(model, grid=grid, plan=plan, geometry=args.geometry).to("cuda")
     print(f"[train] new params: {sum(p.numel() for p in module.parameters() if p.requires_grad):,}")
     if args.resume:

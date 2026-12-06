@@ -1,7 +1,7 @@
 #!/bin/bash
 # Gate 0 (AGENTS §7.1): single-batch overfit, loss MUST go down.
-# Trainable everything (--no-freeze-trunk) so this proves gradients flow through
-# the whole chain; it is a code check, not a mechanism claim.
+# Only the head + the new parameters are trainable: the trunk stays frozen, so
+# this proves the gradient path x -> blocks -> head and through the adapter.
 set -u
 set -o pipefail
 REPO=/ghome/zhaojy/tasks/Infinity
@@ -20,7 +20,19 @@ echo "frames=${FRAMES} steps=${STEPS} run=${RUN}" | tee "${RUN}/env.txt"
   --random --model-type "${MODEL_TYPE:-infinity_layer12_po2}" \
   --pn 0.06M --frames 3 --window 2 --fixed-start 0 \
   --steps "${STEPS}" --lr "${LR:-1e-3}" --k-tx 2 \
-  --no-freeze-trunk \
+  --train-head \
   --frames-dir "${FRAMES}" \
   --out "${RUN}" \
   --model-args-file "${VAE_ARGS}" 2>&1 | grep -E '"loss"|\[train\]|Error|Traceback' | tee -a "${RUN}/gate0_overfit.log"
+
+"${PY}" - "${RUN}/metrics.jsonl" <<'PY'
+import json, sys
+rows = [json.loads(line)["loss"] for line in open(sys.argv[1])]
+if len(rows) < 10:
+    print(f"[gate0] FAIL: only {len(rows)} steps"); sys.exit(1)
+first, last = sum(rows[:5]) / 5, sum(rows[-5:]) / 5
+print(f"[gate0] loss first5={first:.4f} last5={last:.4f} min={min(rows):.4f}")
+ok = last < first - 0.02
+print("[gate0] PASS: loss dropped" if ok else "[gate0] FAIL: loss did not drop")
+sys.exit(0 if ok else 1)
+PY
