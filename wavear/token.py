@@ -180,6 +180,13 @@ def same_frame_cells(grid: Grid, cell: Cell) -> tuple[Cell, ...]:
     return tuple((k2, t) for k2 in range(k))
 
 
+def ref_frame_cells(grid: Grid, k: int, t_ref: int) -> tuple[Cell, ...]:
+    """Reference code-sum of frame ``t_ref``: scales ``<= k`` (PLAN §2.3)."""
+    if not 0 <= k < grid.num_scales:
+        raise IndexError(f"scale {k} out of range [0, {grid.num_scales})")
+    return tuple((k2, t_ref) for k2 in range(k + 1))
+
+
 def bits_to_codes(
     quantizer,
     bits: torch.Tensor,

@@ -1,0 +1,440 @@
+"""Glue between ``wavear`` and the frozen Infinity-2B checkpoint.
+
+**Not yet verified on the real model.**  Locally we have no ``flash_attn``, no
+weights and torch 2.3 without ``flex_attention``; this file is written to be
+debugged on G121 (3090, sm86) in small steps, which is why every stage prints
+shapes and every assumption is an assertion:
+
+```text
+1  register_169()                 -> the 16:9 schedule exists
+2  TemporalInfinity.self_check()  -> norm0_ve is Identity, rope key hit,
+                                     tokens_per_frame, block count
+3  forward_window(one I frame)    -> bit-identical to the stock image path
+4  forward_window(I + P)          -> finite logits, gamma/beta still 0
+```
+
+Nothing here edits ``infinity/``: the 16:9 ladder is registered at runtime, the
+adapter rides a forward hook on ``block.sa``, and the RoPE cache is a plain
+dict entry (``rope2d_freqs_grid``) that the pretrained attention already looks
+up by the schedule key.
+
+What the caller must provide
+----------------------------
+* an **already constructed** ``Infinity`` with ``use_flex_attn=1``,
+  ``video_frames=1``, ``rope2d_each_sa_layer=1``, ``rope2d_normalized_by_hw=2``,
+  ``train_h_div_w_list=[0.5625]``, ``batch_size=B``;
+* its ``vae`` (only ``quantizer`` is used, see ``wavear/token.py``).
+
+Ownership: the pretrained model stays frozen except for whatever the training
+script decides to unfreeze; this module only owns the new parameters
+(``DenseTemporal`` gates, ``RefRoles``, ``TemporalAdapter``, ``E_time``,
+``E_type``, ``E_start``).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from .grid import Cell, Grid
+from .ip import IPPlan
+from .layout import VideoLayout, tile_rope_cache
+from .model import AdapterStep, CellInput, adapter_hooks, assemble_input, run_blocks
+from .slots import ref_slots
+from .temporal import DenseTemporal, RefRoles, TemporalAdapter
+from .token import ClipCodes, codesum_at, ref_frame_cells, same_frame_cells
+
+
+# ----------------------------------------------------------------------
+# the mask that makes the pretrained attention frame-local
+# ----------------------------------------------------------------------
+class TemporalAttn(nn.Module):
+    """Drop-in for ``Infinity``'s compiled ``attn_fn``.
+
+    Same call contract as ``infinity.models.flex_attn.FlexAttn``:
+    ``q, k, v`` are ``(B, H, L, head_dim)`` and the output is ``(B, H, L, hd)``.
+    The block mask comes from ``wavear.mask.token_mask_mod`` (frame-local +
+    scale-causal), so the pretrained attention never reads another frame.
+    """
+
+    def __init__(self, mask_mod, batch: int, heads: int, length: int, device="cuda") -> None:
+        super().__init__()
+        from torch.nn.attention.flex_attention import flex_attention, create_block_mask
+
+        self.flex_attention = torch.compile(flex_attention) if False else flex_attention
+        self.block_mask = create_block_mask(
+            mask_mod,
+            B=batch,
+            H=heads,
+            Q_LEN=length,
+            KV_LEN=length,
+            device=device,
+            _compile=False,
+        )
+
+    def forward(self, q, k, v, scale=None):  # noqa: ANN001
+        out = self.flex_attention(
+            q.to(v.dtype), k.to(v.dtype), v, block_mask=self.block_mask, scale=scale
+        )
+        return out
+
+
+# ----------------------------------------------------------------------
+# text path (mirrors Infinity.forward §1.1)
+# ----------------------------------------------------------------------
+@dataclass
+class TextCtx:
+    sos: torch.Tensor  # (B, 1, C) text sos + pos_start
+    cond_BD: torch.Tensor  # (B, C) raw, for get_logits
+    cond_BD_or_gss: torch.Tensor  # (B, 6C) for the blocks
+    ca_kv: tuple
+
+
+def prepare_text(model, label_B_or_BLT, *, drop_cond: bool = False) -> TextCtx:
+    """Run the frozen T5/AdaLN front-end once, exactly like ``Infinity.forward``.
+
+    ``label_B_or_BLT`` is ``(kv_compact, lens, cu_seqlens_k, max_seqlen_k)``.
+    With the null prompt, ``kv_compact`` is ``model.cfg_uncond`` expanded.
+    """
+    if getattr(model, "cond_drop_rate", 0.0) != 0.0:
+        raise AssertionError(
+            "cond_drop_rate must be 0 for compression (PLAN §3.1); "
+            f"got {model.cond_drop_rate}"
+        )
+    kv_compact, lens, cu_seqlens_k, max_seqlen_k = label_B_or_BLT
+    batch = kv_compact.shape[0] if kv_compact.dim() > 1 else 1
+    with torch.amp.autocast("cuda", enabled=False):
+        if drop_cond:
+            total = 0
+            for le in lens:
+                kv_compact[total : total + le] = model.cfg_uncond[:le]
+                total += le
+        kv_compact = model.text_norm(kv_compact).contiguous()
+        sos = cond_BD = model.text_proj_for_sos(
+            (kv_compact, cu_seqlens_k, max_seqlen_k)
+        ).float().contiguous()
+        kv_compact = model.text_proj_for_ca(kv_compact).contiguous()
+        ca_kv = (kv_compact, cu_seqlens_k, max_seqlen_k)
+        cond_BD_or_gss = model.shared_ada_lin(cond_BD).contiguous()
+        sos = sos.unsqueeze(1).expand(batch, 1, -1) + model.pos_start.expand(batch, 1, -1)
+    return TextCtx(sos=sos, cond_BD=cond_BD, cond_BD_or_gss=cond_BD_or_gss, ca_kv=ca_kv)
+
+
+def null_label(model, batch: int):
+    """``(kv_compact, lens, cu_seqlens_k, max_seqlen_k)`` for the null prompt."""
+    total = getattr(model, "text_maxlen", None)
+    if total is None:
+        raise AttributeError("model.text_maxlen is required for the null prompt")
+    kv = model.cfg_uncond[:total].unsqueeze(0).expand(batch, -1, -1).contiguous()
+    lens = [total] * batch
+    cu = torch.tensor([0, total], dtype=torch.int32, device=kv.device)
+    return kv, lens, cu, total
+
+
+# ----------------------------------------------------------------------
+# the temporal wrapper
+# ----------------------------------------------------------------------
+class TemporalInfinity(nn.Module):
+    """Owns the new parameters and the outer loop; the trunk stays frozen."""
+
+    def __init__(
+        self,
+        model,
+        *,
+        grid: Grid,
+        plan: IPPlan,
+        geometry: str = "ben",
+        adapter_layers: tuple[int, ...] | None = None,
+        adapter_every: int = 4,
+    ) -> None:
+        super().__init__()
+        self.model = model
+        self.grid = grid
+        self.plan = plan
+        self.geometry = geometry
+        dim = int(model.C)
+        heads = int(model.num_heads)
+
+        self.dense = DenseTemporal(
+            num_scales=grid.num_scales, dim=dim, nm0=not isinstance(model.norm0_ve, nn.Identity)
+        )
+        self.roles = RefRoles(dim)
+        self.dense.roles = self.roles  # one shared E_role table (PLAN §3)
+
+        depth = len(model.unregistered_blocks)
+        if adapter_layers is None:
+            adapter_layers = tuple(range(adapter_every - 1, depth, adapter_every))
+        if not adapter_layers:
+            raise ValueError("at least one adapter layer is required")
+        self.adapter_layers = tuple(sorted(adapter_layers))
+        self.adapters = nn.ModuleDict(
+            {
+                str(layer): TemporalAdapter(dim=dim, num_heads=heads, roles=self.roles)
+                for layer in self.adapter_layers
+            }
+        )
+        # adapter keyed by str for ModuleDict; the hooks want int keys
+        self._adapter_by_layer = {int(k): v for k, v in self.adapters.items()}
+
+        max_dt = max(plan.etime_size, 1)
+        self.e_time = nn.Embedding(max_dt, dim)
+        self.e_type = nn.Parameter(torch.zeros(1, 1, dim))
+        self.e_start = nn.Parameter(torch.zeros(1, 1, dim))
+        for param in (self.e_type, self.e_start):
+            nn.init.zeros_(param.data)
+        nn.init.zeros_(self.e_time.weight.data)
+        self.max_dt = max_dt
+
+        self._rope_keys: dict[str, torch.Tensor] = {}
+
+    # ------------------------------------------------------------------
+    # small pieces
+    # ------------------------------------------------------------------
+    def embed(self, x: torch.Tensor) -> torch.Tensor:
+        """``word_embed(norm0_ve(x))`` on ``(B, d, h, w)`` -> ``(B, N, C)``."""
+        out = self.model.word_embed(self.model.norm0_ve(x))
+        return out.flatten(2).transpose(1, 2)
+
+    def lvl_extra(self, k: int, t: int, batch: int, dtype, device) -> torch.Tensor:
+        """``lvl_embed[k]`` (+ ``E_time``/``E_type`` on a P frame)."""
+        extra = self.model.lvl_embed.weight[k].to(dtype=dtype, device=device)
+        extra = extra.view(1, 1, -1).expand(batch, 1, -1)
+        if not self.plan.is_i(t):
+            index = self.plan.time_index(t)
+            extra = extra + self.e_time.weight[index].to(dtype=dtype).view(1, 1, -1)
+            extra = extra + self.e_type.to(dtype=dtype)
+        return extra
+
+    def schedule_key(self, layout: VideoLayout) -> tuple[tuple[int, int, int], ...]:
+        """Flat per-token schedule of the window (``t`` forced to 1)."""
+        return tuple(
+            (1, self.grid.scale(k).height, self.grid.scale(k).width)
+            for _ in layout.frames
+            for k in range(self.grid.num_scales)
+        )
+
+    def register_rope(self, layout: VideoLayout) -> tuple[tuple[int, int, int], ...]:
+        """Register the per-frame-tiled RoPE cache under this layout's key."""
+        key = self.schedule_key(layout)
+        per_frame_key = str(
+            tuple((1, self.grid.scale(k).height, self.grid.scale(k).width)
+                  for k in range(self.grid.num_scales))
+        )
+        cache = self.model.rope2d_freqs_grid.get(per_frame_key)
+        if cache is None:
+            raise KeyError(
+                f"no RoPE cache for {per_frame_key}; call register_169() before "
+                "constructing Infinity (the cache is built in __init__)"
+            )
+        tiled = tile_rope_cache(cache, len(layout.frames), layout.tokens_per_frame)
+        self.model.rope2d_freqs_grid[str(key)] = tiled
+        self._rope_keys[str(key)] = tiled
+        return key
+
+    def build_attn(self, layout: VideoLayout, batch: int) -> TemporalAttn:
+        from .context import same_frame_context
+        from .mask import TokenLayout, cell_adjacency, token_mask_mod
+
+        order = self.plan.decode_order(layout.frames)
+        layout_for_mask = TokenLayout.from_grid(self.grid, order)
+        adjacency = cell_adjacency(self.grid, order, same_frame_context)
+        mask_mod = token_mask_mod(layout_for_mask, adjacency, device="cuda")
+        return TemporalAttn(
+            mask_mod,
+            batch=batch,
+            heads=int(self.model.num_heads),
+            length=layout_for_mask.num_tokens,
+            device="cuda",
+        )
+
+    # ------------------------------------------------------------------
+    # inputs
+    # ------------------------------------------------------------------
+    def cell_inputs(
+        self,
+        codes: ClipCodes,
+        layout: VideoLayout,
+        batch: int,
+        dtype,
+        device,
+    ) -> dict[Cell, CellInput]:
+        q = codes.q_by_cell
+        inputs: dict[Cell, CellInput] = {}
+        for t in layout.frames:
+            for k in range(self.grid.num_scales):
+                cell = (k, t)
+                same = codesum_at(q, self.grid, cell, same_frame_cells(self.grid, cell))
+                short = long = None
+                if not self.plan.is_i(t):
+                    t_short = self.plan.short_ref(t)
+                    t_long = self.plan.long_ref(t)
+                    if t_short is not None:
+                        short = codesum_at(
+                            q, self.grid, cell, ref_frame_cells(self.grid, k, t_short)
+                        )
+                    if t_long is not None:
+                        long = codesum_at(
+                            q, self.grid, cell, ref_frame_cells(self.grid, k, t_long)
+                        )
+                inputs[cell] = CellInput(
+                    same=same,
+                    short=short,
+                    long=long,
+                    extra=self.lvl_extra(k, t, batch, dtype, device),
+                )
+        return inputs
+
+    # ------------------------------------------------------------------
+    # forward
+    # ------------------------------------------------------------------
+    def forward_window(
+        self,
+        codes: ClipCodes,
+        text: TextCtx,
+        *,
+        frames: tuple[int, ...] | None = None,
+        cache: dict | None = None,
+    ):
+        """Run one window (training) in a single sequence.
+
+        Returns ``(logits, hidden, layout)``; ``layout`` is the only legal way
+        to slice cells out of ``logits`` / ``hidden``.
+        """
+        layout = VideoLayout.build(self.grid, self.plan, frames)
+        batch = next(iter(codes.q_by_cell.values())).shape[0]
+        dtype = codes.q_by_cell[(0, 0)].dtype
+        inputs = self.cell_inputs(codes, layout, batch, dtype, "cuda")
+        x = assemble_input(
+            layout, self.dense, inputs, embed=self.embed, sos=text.sos
+        )
+        return self.forward_from_x(x, layout, text, cache=cache)
+
+    def forward_from_x(
+        self,
+        x: torch.Tensor,
+        layout: VideoLayout,
+        text: TextCtx,
+        *,
+        cache: dict | None = None,
+    ):
+        """Block loop for an already assembled sequence (shared by both paths)."""
+        key = self.register_rope(layout)
+        attn = self.build_attn(layout, x.shape[0])
+        step = AdapterStep.for_frames(
+            self.grid,
+            self.plan,
+            layout,
+            layout.frames,
+            geometry=self.geometry,
+            cache=cache,
+        )
+        blocks = self.model.unregistered_blocks
+        schedule = list(key)
+        rope = self.model.rope2d_freqs_grid
+        cond = text.cond_BD_or_gss
+        ca_kv = text.ca_kv
+
+        with adapter_hooks(blocks, self._adapter_by_layer, step, layout):
+            h = x
+            for block in blocks:
+                h = call_block(block, h, cond, ca_kv, attn, schedule, rope)
+        logits = self.model.get_logits(h, text.cond_BD)
+        return logits, h, layout
+
+    def forward_frame(self, codes: ClipCodes, t: int, text: TextCtx, cache: dict):
+        """Inference: one frame at a time, references from ``cache``."""
+        return self.forward_window(codes, text, frames=(t,), cache=cache)
+
+    # ------------------------------------------------------------------
+    # checks (run these before any training)
+    # ------------------------------------------------------------------
+    def self_check(self) -> dict[str, object]:
+        """Assert the assumptions that are cheap to get wrong."""
+        model = self.model
+        info: dict[str, object] = {}
+        info["blocks"] = len(model.unregistered_blocks)
+        info["adapter_layers"] = self.adapter_layers
+        info["nm0_identity"] = isinstance(model.norm0_ve, nn.Identity)
+        if not info["nm0_identity"]:
+            raise AssertionError(
+                "norm0_ve is not Identity; gates must live in VAE space "
+                "(PLAN §3.1) and DenseTemporal(nm0=True) must be used"
+            )
+        if not getattr(model, "use_flex_attn", False):
+            raise AssertionError("model.use_flex_attn must be True (else mask=None leaks)")
+        info["cond_drop_rate"] = model.cond_drop_rate
+        if model.cond_drop_rate != 0.0:
+            raise AssertionError("cond_drop_rate must be 0 (PLAN §3.1)")
+        info["tokens_per_frame"] = self.grid.tokens_per_frame
+        info["e_time_rows"] = self.max_dt
+        if self.plan.etime_size > self.max_dt:
+            raise AssertionError("E_time table smaller than the plan requires")
+
+        width = min(2, self.plan.p_per_gop)
+        layout = VideoLayout.build(self.grid, self.plan, self.plan.window_at(0, width))
+        key = self.register_rope(layout)
+        info["rope_key_registered"] = str(key) in model.rope2d_freqs_grid
+        info["window_tokens"] = layout.num_tokens
+        if not info["rope_key_registered"]:
+            raise AssertionError("RoPE cache was not registered for the window key")
+        return info
+
+    @torch.no_grad()
+    def compare_i_frame_with_stock(self, codes: ClipCodes, text: TextCtx, label) -> dict:
+        """Two-level comparison with ``Infinity.forward`` on one I frame.
+
+        Level 1 compares the assembled **input** (ours vs the stock three
+        lines): a mismatch means the assembly is wrong, not the blocks.
+        Level 2 compares **logits** end to end: a mismatch with equal inputs
+        points at the block kwargs / mask / RoPE.
+        """
+        t = 0
+        layout = VideoLayout.build(self.grid, self.plan, (t,))
+        batch = next(iter(codes.q_by_cell.values())).shape[0]
+        dtype = codes.q_by_cell[(0, 0)].dtype
+        inputs = self.cell_inputs(codes, layout, batch, dtype, "cuda")
+        x_ours = assemble_input(
+            layout, self.dense, inputs, embed=self.embed, sos=text.sos
+        )
+
+        # stock assembly: one word_embed over all scales but the first
+        parts = [
+            inputs[(k, t)].same.flatten(2).transpose(1, 2)
+            for k in range(1, self.grid.num_scales)
+        ]
+        x_wo_prefix = torch.cat(parts, dim=1)
+        schedule = list(self.schedule_key(layout))
+        x_stock = torch.cat(
+            (text.sos, self.model.word_embed(self.model.norm0_ve(x_wo_prefix))), dim=1
+        )
+        for k in range(self.grid.num_scales):
+            sl = layout.token_slice((k, t))
+            x_stock[:, sl] = x_stock[:, sl] + self.model.lvl_embed.weight[k].to(
+                dtype=x_stock.dtype
+            )
+
+        logits_stock = self.model(label, x_wo_prefix, schedule)
+        logits_ours, _, _ = self.forward_from_x(x_ours, layout, text)
+        return {
+            "input_max_abs": float((x_ours - x_stock).abs().max()),
+            "logit_max_abs": float((logits_ours - logits_stock).abs().max()),
+            "logit_scale": float(logits_stock.abs().max()),
+            "tokens": layout.num_tokens,
+            "schedule": schedule,
+        }
+
+
+def call_block(block, h, cond, ca_kv, attn, schedule, rope):
+    """One block of the frozen trunk, with whatever the hook adds inside."""
+    return block(
+        x=h,
+        cond_BD=cond,
+        ca_kv=ca_kv,
+        attn_bias_or_two_vector=None,
+        attn_fn=attn,
+        scale_schedule=schedule,
+        rope2d_freqs_grid=rope,
+    )

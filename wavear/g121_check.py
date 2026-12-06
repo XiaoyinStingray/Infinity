@@ -1,0 +1,135 @@
+"""G121 self-check ladder: run these steps in order, do not skip.
+
+This is **interactive only** (AGENTS §7.1: do not qsub a 1-step smoke).  Each
+step prints one line and stops on the first failure, so a broken assumption is
+not buried under a training log.  Log the output into ``exp/<run_id>/``.
+
+```bash
+# works on the laptop: schedule math only, no CUDA, no weights
+python -m wavear.g121_check --dry-run
+
+# on G121 (3090, sm86): needs the repo's Infinity loader + weights
+python -m wavear.g121_check --step selfcheck --pn 0.25M --frames 3
+python -m wavear.g121_check --step iframe    --pn 0.25M
+```
+
+Steps:
+
+```text
+register   16:9 ladder in dynamic_resolution_h_w, print the schedule
+selfcheck  build Infinity, assert norm0_ve / cond_drop_rate / flex, rope key
+iframe     one I frame: assembled input vs the stock three lines, then logits
+```
+
+Start at ``--pn 0.25M``: a 3090 has 24 G and 720p with a 2B trunk is likely to
+OOM.  Only after 0.25M is clean should 720p go to a small A800 PBS run (with a
+reason, per §7.1).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+
+import torch
+
+
+def _schedule(pn: str) -> None:
+    from .resolution import H_DIV_W_169, is_registered, register_169, scales_for
+
+    register_169()
+    schedule = scales_for(pn, H_DIV_W_169)
+    tokens = sum(h * w for _, h, w in schedule)
+    print(f"[register] h_div_w={H_DIV_W_169} pn={pn} registered={is_registered()}")
+    print(f"[register] scales={len(schedule)} finest={schedule[-1]} tokens/frame={tokens}")
+    print(f"[register] schedule={schedule}")
+
+
+def _plan(pn: str, frames: int, gop: int, k_tx: int):
+    from .ip import IPPlan
+    from .resolution import scales_for
+    from .grid import Grid, Scale
+
+    schedule = scales_for(pn)
+    grid = Grid(
+        scales=tuple(Scale(i, h, w) for i, (_, h, w) in enumerate(schedule)),
+        frames=frames,
+    )
+    plan = IPPlan(frames=frames, num_scales=grid.num_scales, k_tx=k_tx, i_period=gop)
+    return grid, plan
+
+
+def _load(args):
+    """Construct Infinity through the repo's loader (same route as reproduce.py)."""
+    from tools import run_infinity  # heavy: needs timm/flash_attn/cuda
+
+    namespace = argparse.Namespace(**json.loads(args.model_args))
+    text_tokenizer, text_encoder = run_infinity.load_tokenizer(t5_path=args.t5)
+    vae = run_infinity.load_visual_tokenizer(namespace)
+    model = run_infinity.load_transformer(vae, namespace)
+    model.cond_drop_rate = 0.0
+    return model, vae, text_tokenizer, text_encoder
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--step", default="register", choices=["register", "selfcheck", "iframe"])
+    parser.add_argument("--pn", default="0.25M")
+    parser.add_argument("--frames", type=int, default=3)
+    parser.add_argument("--gop", type=int, default=None)
+    parser.add_argument("--k_tx", type=int, default=2)
+    parser.add_argument("--batch", type=int, default=1)
+    parser.add_argument("--t5", default=None)
+    parser.add_argument("--model-args", default="{}", help="JSON for the loader Namespace")
+    parser.add_argument("--dry-run", action="store_true", help="schedule math only")
+    args = parser.parse_args(argv)
+
+    _schedule(args.pn)
+    grid, plan = _plan(args.pn, args.frames, args.gop or args.frames, args.k_tx)
+    print(f"[plan] frames={plan.frames} scales={plan.num_scales} k_tx={plan.k_tx} "
+          f"i_frames={plan.i_frames()} etime_rows={plan.etime_size}")
+    if args.dry_run or args.step == "register":
+        return 0
+
+    from .infinity_trunk import TemporalInfinity
+
+    model, vae, _, _ = _load(args)
+    temporal = TemporalInfinity(model, grid=grid, plan=plan)
+    info = temporal.self_check()
+    for key, value in info.items():
+        print(f"[selfcheck] {key} = {value}")
+    if args.step == "selfcheck":
+        return 0
+
+    from .infinity_trunk import null_label, prepare_text
+    from .token import encode_frame, scale_schedule
+
+    label = null_label(model, args.batch)
+    text = prepare_text(model, label)
+    schedule = scale_schedule(grid)
+    # deterministic toy features: the shape/dtype path matters, not the content
+    # deterministic garbage features: only the shape/dtype path matters here
+    raw = torch.randn(
+        args.batch, model.d_vae, grid.scales[-1].height, grid.scales[-1].width, device="cuda"
+    )
+    q_list, bits_list = encode_frame(vae.quantizer, raw, schedule)
+    from .token import ClipCodes
+
+    codes = ClipCodes(
+        q_by_cell={(k, 0): q for k, q in enumerate(q_list)},
+        bits_by_cell={(k, 0): b for k, b in enumerate(bits_list)},
+        scale_schedule=schedule,
+    )
+    report = temporal.compare_i_frame_with_stock(codes, text, label)
+    for key, value in report.items():
+        print(f"[iframe] {key} = {value}")
+    if report["input_max_abs"] != 0.0:
+        print("[iframe] FAIL: assembled input differs from the stock path", file=sys.stderr)
+        return 2
+    print("[iframe] OK: input is bit-identical; compare logit_max_abs to logit_scale")
+    return 0
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(main())
