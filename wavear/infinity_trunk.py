@@ -203,7 +203,16 @@ class TemporalInfinity(nn.Module):
     # small pieces
     # ------------------------------------------------------------------
     def embed(self, x: torch.Tensor) -> torch.Tensor:
-        """``word_embed(norm0_ve(x))`` on ``(B, d, h, w)`` -> ``(B, N, C)``."""
+        """``word_embed(norm0_ve(x))`` on ``(B, d, h, w)`` -> ``(B, N, C)``.
+
+        ``nn.Linear`` / ``nn.LayerNorm`` act on the **last** dim, so the
+        channel axis must be moved there first; passing ``(B, d, h, w)``
+        straight in would normalise / project over ``w``.
+        """
+        if x.ndim == 4:
+            x = x.permute(0, 2, 3, 1)  # (B, d, h, w) -> (B, h, w, d)
+            out = self.model.word_embed(self.model.norm0_ve(x))
+            return out.flatten(1, 2)  # (B, h*w, C)
         out = self.model.word_embed(self.model.norm0_ve(x))
         return out.flatten(2).transpose(1, 2)
 

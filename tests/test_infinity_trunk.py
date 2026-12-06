@@ -159,3 +159,13 @@ def test_null_label_is_2d_and_batched() -> None:
     assert kv.shape == (10, 8) and total == 5 and lens == [5, 5]
     assert cu.tolist() == [0, 5, 10]
     assert torch.equal(kv[5:], kv[:5])
+
+
+def test_embed_moves_channels_to_last() -> None:
+    """word_embed/LayerNorm act on the last dim: (B,d,h,w) must be permuted."""
+    model, grid, plan, temporal = make()
+    x = torch.arange(1 * 4 * 2 * 3, dtype=torch.float32).view(1, 4, 2, 3)
+    out = temporal.embed(x)
+    assert out.shape == (1, 6, model.C)
+    expected = model.word_embed(x.permute(0, 2, 3, 1)).flatten(1, 2)
+    assert torch.allclose(out, expected)
