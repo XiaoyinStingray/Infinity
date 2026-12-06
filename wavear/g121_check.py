@@ -97,6 +97,7 @@ def main(argv=None) -> int:
 
     from .grid import Grid, Scale
     from .infinity_trunk import TemporalInfinity
+    from .ip import IPPlan
     from .layout import VideoLayout
     from .resolution import scales_for
 
