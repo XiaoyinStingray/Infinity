@@ -48,6 +48,7 @@ wandb
 
 # local-only project docs (not in git)
 AGENTS.md
+TASK.md
 docs/
 .opencode/
 
