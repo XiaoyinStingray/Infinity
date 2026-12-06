@@ -50,7 +50,9 @@ from .model import (
     install_adapter_hooks,
     run_blocks,
 )
+from .protocol import Bitstream, Decoder, Encoder, Header, RawBitCoder
 from .temporal import DenseTemporal, RefKV, RefRoles, TemporalAdapter, refs_from_slots
+from .token import ClipCodes, bits_to_codes, codesum_at, encode_clip, encode_frame, scale_schedule
 from .mask import TokenLayout, cell_adjacency, token_mask, token_mask_mod
 from .resolution import H_DIV_W_169, LATENT_HW_169, register_169
 from .slots import Slot, a2_slots, ben_slots, kv_tokens, ref_slots
@@ -103,6 +105,17 @@ __all__ = [
     "RefRoles",
     "RefKV",
     "refs_from_slots",
+    "ClipCodes",
+    "encode_clip",
+    "encode_frame",
+    "codesum_at",
+    "bits_to_codes",
+    "scale_schedule",
+    "Header",
+    "Bitstream",
+    "Encoder",
+    "Decoder",
+    "RawBitCoder",
     "Slot",
     "ref_slots",
     "a2_slots",
