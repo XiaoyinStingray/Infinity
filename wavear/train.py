@@ -59,6 +59,7 @@ class TrainConfig:
     log_every: int = 1
     freeze_trunk: bool = True
     loss_on_tx_only: bool = False
+    fixed_start: int | None = None  # pin the window (single-batch overfit)
 
     def __post_init__(self) -> None:
         if self.steps < 1:
@@ -246,6 +247,9 @@ def trainable_parameters(module, freeze_trunk: bool = True):
 # ----------------------------------------------------------------------
 def sample_window(plan: IPPlan, cfg: TrainConfig, generator) -> tuple[int, ...]:
     width = min(cfg.window, plan.p_per_gop)
+    if cfg.fixed_start is not None:
+        plan.check_window(cfg.fixed_start, width)
+        return plan.window_at(cfg.fixed_start, width)
     start = plan.sample_start(width, generator)
     return plan.window_at(start, width)
 
@@ -467,7 +471,10 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
     parser.add_argument("--save", default=None)
     parser.add_argument("--resume", default=None)
     parser.add_argument("--ddp", action="store_true", help="launched by torchrun")
-    parser.add_argument("--no-freeze-trunk", action="store_true")
+    parser.add_argument("--no-freeze-trunk", action="store_true",
+                        help="Gate-0 end-to-end gradient check: also train the trunk")
+    parser.add_argument("--fixed-start", type=int, default=None,
+                        help="pin the window start (single-batch overfit)")
     args = parser.parse_args(argv)
 
     rank, world, local = _init_ddp(args.ddp)
@@ -510,6 +517,8 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
     plan = IPPlan(
         frames=grid.frames, num_scales=grid.num_scales, k_tx=int(args.k_tx.split(",")[0])
     )
+    if args.no_freeze_trunk:
+        model.requires_grad_(True)
     module = TemporalInfinity(model, grid=grid, plan=plan, geometry=args.geometry).to("cuda")
     print(f"[train] new params: {sum(p.numel() for p in module.parameters() if p.requires_grad):,}")
     if args.resume:
@@ -537,6 +546,7 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
         geometry=args.geometry,
         seed=rank,  # different window per rank, still reproducible
         freeze_trunk=not args.no_freeze_trunk,
+        fixed_start=args.fixed_start,
     )
 
     optimizer = None
