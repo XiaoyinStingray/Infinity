@@ -141,3 +141,21 @@ def test_self_check_rejects_cond_drop_and_missing_rope() -> None:
     model.rope2d_freqs_grid.clear()
     with pytest.raises(KeyError):
         temporal.self_check()
+
+
+def test_null_label_is_2d_and_batched() -> None:
+    """ca_kv expects (sum_lens, Ct5) + cu_seqlens, not a 3-D batch."""
+
+    class WithText(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.text_maxlen = 5
+            self.cfg_uncond = nn.Parameter(torch.arange(5 * 8).float().view(5, 8))
+
+    from wavear.infinity_trunk import null_label
+
+    model = WithText()
+    kv, lens, cu, total = null_label(model, 2)
+    assert kv.shape == (10, 8) and total == 5 and lens == [5, 5]
+    assert cu.tolist() == [0, 5, 10]
+    assert torch.equal(kv[5:], kv[:5])
