@@ -315,15 +315,19 @@ def run(
 
     for step in range(cfg.steps):
         started = time.time()
+        # The text front-end is cheap; rebuilding it each step keeps the graph
+        # per-step.  Reusing one TextCtx would fail on the second backward as
+        # soon as the text projections are trainable (Gate-0 unfreeze).
+        step_text = text() if callable(text) else text
         window = sample_window(plan, cfg, generator)
         k_tx = sample_k_tx(cfg, generator)
 
         prefix = tuple(range(0, window[0])) if window[0] > 0 else ()
         if forward_call is not None:
-            logits, layout = forward_call(codes, text, window=window, prefix=prefix)
+            logits, layout = forward_call(codes, step_text, window=window, prefix=prefix)
         else:
             logits, _hidden, layout = module.forward_window(
-                codes, text, frames=window, prefix=prefix
+                codes, step_text, frames=window, prefix=prefix
             )
         bits = gather_targets(codes.bits_by_cell, cells_of(layout))
         if checks and step == 0:
@@ -537,7 +541,7 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
         codes = encode_clip(vae.quantizer, torch.stack(raws, dim=1), scale_schedule(grid))
 
     label = null_label(model, 1)
-    text = prepare_text(model, label)
+    text = lambda: prepare_text(model, label)  # noqa: E731 - per step, see run()
     cfg = TrainConfig(
         steps=args.steps,
         window=args.window,
