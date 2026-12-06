@@ -123,7 +123,7 @@ def main(argv=None) -> int:
     if args.step == "longclip":
         # P0 guard: 129-frame single GOP -> refs at dt=128 must not crash
         from .slots import ref_slots
-        from .token import ClipCodes
+        from .token import ClipCodes, scale_schedule
 
         grid129 = Grid(
             scales=tuple(Scale(i, h, w) for i, (_, h, w) in enumerate(scales_for(args.pn))),
