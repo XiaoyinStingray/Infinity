@@ -95,7 +95,7 @@ def main(argv=None) -> int:
     from .infinity_trunk import TemporalInfinity
 
     model, vae, _, _ = _load(args)
-    temporal = TemporalInfinity(model, grid=grid, plan=plan)
+    temporal = TemporalInfinity(model, grid=grid, plan=plan).to("cuda")
     info = temporal.self_check()
     for key, value in info.items():
         print(f"[selfcheck] {key} = {value}")

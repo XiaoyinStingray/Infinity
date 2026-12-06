@@ -510,7 +510,8 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
     plan = IPPlan(
         frames=grid.frames, num_scales=grid.num_scales, k_tx=int(args.k_tx.split(",")[0])
     )
-    module = TemporalInfinity(model, grid=grid, plan=plan, geometry=args.geometry)
+    module = TemporalInfinity(model, grid=grid, plan=plan, geometry=args.geometry).to("cuda")
+    print(f"[train] new params: {sum(p.numel() for p in module.parameters() if p.requires_grad):,}")
     if args.resume:
         report = load_new_parameters(module, args.resume)
         print(f"[train] resumed {args.resume} {report}")
