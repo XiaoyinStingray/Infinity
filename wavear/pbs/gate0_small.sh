@@ -2,6 +2,7 @@
 # Gate 0 (AGENTS §7.1): random 125M trunk + real VAE + a real clip, 1 step.
 # Interactive only, on G121, in a separate container (on_g121_ar.sh).
 set -u
+set -o pipefail
 REPO=/ghome/zhaojy/tasks/Infinity
 cd "${REPO}" || exit 1
 export PYTHONPATH="${REPO}:${PYTHONPATH:-}"

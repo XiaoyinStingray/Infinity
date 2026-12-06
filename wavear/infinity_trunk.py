@@ -497,25 +497,19 @@ MODEL_KWARGS = {
 }
 
 
-def build_random_infinity(
+def _build_infinity(
     vae,
     *,
-    model_type: str = "infinity_layer12",
-    pn: str = "0.06M",
-    batch_size: int = 1,
-    device: str = "cuda",
-    use_flex_attn: bool = True,
-    bf16: bool = False,
-    train_h_div_w_list=(0.5625,),
-    rope2d_normalized_by_hw: int = 2,
+    model_type: str,
+    pn: str,
+    batch_size: int,
+    device: str,
+    use_flex_attn: bool,
+    bf16: bool,
+    train_h_div_w_list,
+    rope2d_normalized_by_hw: int,
 ):
-    """Construct Infinity with **random** weights for the Gate-0 code check.
-
-    Mirrors ``tools/run_infinity.py:load_infinity`` (same kwargs) but skips the
-    checkpoint load, so the whole mechanism can be exercised without the 2B
-    weights.  ``pad_to_multiplier=1`` and ``checkpointing=None`` because our own
-    loop does the block iteration.
-    """
+    """Construct the trunk (random weights) with the same kwargs as the loader."""
     if model_type not in MODEL_KWARGS:
         raise KeyError(f"unknown model_type {model_type!r}; use {tuple(MODEL_KWARGS)}")
     from infinity.models import Infinity
@@ -544,9 +538,102 @@ def build_random_infinity(
     if bf16:
         for block in infinity.unregistered_blocks:
             block.bfloat16()
+    return infinity
+
+
+def _freeze(infinity) -> None:
     infinity.eval()
     infinity.requires_grad_(False)
     infinity.cond_drop_rate = 0.0
+
+
+def build_random_infinity(
+    vae,
+    *,
+    model_type: str = "infinity_layer12",
+    pn: str = "0.06M",
+    batch_size: int = 1,
+    device: str = "cuda",
+    use_flex_attn: bool = True,
+    bf16: bool = False,
+    train_h_div_w_list=(0.5625,),
+    rope2d_normalized_by_hw: int = 2,
+):
+    """Random small trunk for the Gate-0 code check (AGENTS §7.1)."""
+    infinity = _build_infinity(
+        vae,
+        model_type=model_type,
+        pn=pn,
+        batch_size=batch_size,
+        device=device,
+        use_flex_attn=use_flex_attn,
+        bf16=bf16,
+        train_h_div_w_list=train_h_div_w_list,
+        rope2d_normalized_by_hw=rope2d_normalized_by_hw,
+    )
+    _freeze(infinity)
+    return infinity
+
+
+def load_vae(vae_path: str, vae_type: int = 32, apply_spatial_patchify: int = 0, device: str = "cuda"):
+    """Load the tokenizer.
+
+    Inlined instead of ``tools.run_infinity.load_visual_tokenizer`` because that
+    module imports ``cv2`` at import time and the cluster image has no libGL.
+    """
+    from infinity.models.bsq_vae.vae import vae_model
+
+    patch = 8 if apply_spatial_patchify else 16
+    channels = [1, 2, 4, 4] if apply_spatial_patchify else [1, 2, 4, 4, 4]
+    return vae_model(
+        vae_path,
+        "dynamic",
+        vae_type,
+        2**vae_type,
+        patch_size=patch,
+        encoder_ch_mult=channels,
+        decoder_ch_mult=channels,
+        test_mode=True,
+    ).to(device)
+
+
+def load_infinity_checkpoint(
+    vae,
+    model_path: str,
+    *,
+    model_type: str = "infinity_2b",
+    pn: str = "1M",
+    batch_size: int = 1,
+    device: str = "cuda",
+    use_flex_attn: bool = True,
+    bf16: bool = True,
+    train_h_div_w_list=(0.5625,),
+    rope2d_normalized_by_hw: int = 2,
+    strict: bool = False,
+):
+    """Load the released 2B checkpoint without importing ``tools.*``."""
+    infinity = _build_infinity(
+        vae,
+        model_type=model_type,
+        pn=pn,
+        batch_size=batch_size,
+        device=device,
+        use_flex_attn=use_flex_attn,
+        bf16=bf16,
+        train_h_div_w_list=train_h_div_w_list,
+        rope2d_normalized_by_hw=rope2d_normalized_by_hw,
+    )
+    state = torch.load(model_path, map_location="cpu")
+    report = infinity.load_state_dict(state, strict=strict)
+    print(
+        f"[load_infinity_checkpoint] missing={len(report.missing_keys)} "
+        f"unexpected={len(report.unexpected_keys)}"
+    )
+    if report.missing_keys[:3]:
+        print(f"  missing[:3]={report.missing_keys[:3]}")
+    if report.unexpected_keys[:3]:
+        print(f"  unexpected[:3]={report.unexpected_keys[:3]}")
+    _freeze(infinity)
     return infinity
 
 

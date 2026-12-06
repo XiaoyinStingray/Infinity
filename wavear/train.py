@@ -437,7 +437,9 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
     from .infinity_trunk import (
         TemporalInfinity,
         build_random_infinity,
+        load_infinity_checkpoint,
         load_new_parameters,
+        load_vae,
         null_label,
         prepare_text,
     )
@@ -456,7 +458,8 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
     parser.add_argument("--out", required=True)
     parser.add_argument("--h", type=int, default=None)
     parser.add_argument("--w", type=int, default=None)
-    parser.add_argument("--model-args", default="{}")
+    parser.add_argument("--model-args", default="{}", help="JSON blob")
+    parser.add_argument("--model-args-file", default=None, help="JSON file (preferred)")
     parser.add_argument("--t5", default=None)
     # Gate 0 (AGENTS §7.1): random small trunk, never the 2B model
     parser.add_argument("--random", action="store_true", help="random small trunk (Gate 0)")
@@ -477,17 +480,24 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
         schedule[-1][2] * 16,
     )
 
-    from tools import run_infinity
-
-    namespace = argparse.Namespace(**json.loads(args.model_args))
-    vae = run_infinity.load_visual_tokenizer(namespace)
+    model_args = json.loads(open(args.model_args_file).read()) if args.model_args_file else json.loads(args.model_args)
+    vae = load_vae(
+        model_args["vae_path"],
+        model_args.get("vae_type", 32),
+        model_args.get("apply_spatial_patchify", 0),
+    )
     if args.random:
         model = build_random_infinity(
             vae, model_type=args.model_type, pn=args.pn, batch_size=1
         )
     else:
-        model = run_infinity.load_transformer(vae, namespace)
-    model.cond_drop_rate = 0.0
+        model = load_infinity_checkpoint(
+            vae,
+            model_args["model_path"],
+            model_type=model_args.get("model_type", "infinity_2b"),
+            pn=model_args.get("pn", args.pn),
+            bf16=bool(model_args.get("bf16", 1)),
+        )
 
     from .grid import Grid, Scale
 

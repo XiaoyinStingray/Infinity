@@ -81,7 +81,7 @@ def main(argv=None) -> int:
     parser.add_argument("--k_tx", type=int, default=2)
     parser.add_argument("--batch", type=int, default=1)
     parser.add_argument("--t5", default=None)
-    parser.add_argument("--model-args", default="{}", help="JSON for the loader Namespace")
+    parser.add_argument("--model-args-file", default=None, help="JSON: vae_path/model_path/...")
     parser.add_argument("--dry-run", action="store_true", help="schedule math only")
     args = parser.parse_args(argv)
 
