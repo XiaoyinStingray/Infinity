@@ -463,7 +463,7 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
     parser.add_argument("--t5", default=None)
     # Gate 0 (AGENTS §7.1): random small trunk, never the 2B model
     parser.add_argument("--random", action="store_true", help="random small trunk (Gate 0)")
-    parser.add_argument("--model-type", default="infinity_layer12")
+    parser.add_argument("--model-type", default="infinity_layer12_po2")
     parser.add_argument("--save", default=None)
     parser.add_argument("--resume", default=None)
     parser.add_argument("--ddp", action="store_true", help="launched by torchrun")

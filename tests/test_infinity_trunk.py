@@ -169,3 +169,25 @@ def test_embed_moves_channels_to_last() -> None:
     assert out.shape == (1, 6, model.C)
     expected = model.word_embed(x.permute(0, 2, 3, 1)).flatten(1, 2)
     assert torch.allclose(out, expected)
+
+
+def test_head_dim_guard_names_the_fix() -> None:
+    """flex_attention needs head_dim in {32,64,128,256}; fail early, not in the kernel."""
+    import pytest
+
+    from wavear.infinity_trunk import MODEL_KWARGS, _build_infinity
+
+    assert MODEL_KWARGS["infinity_layer12_po2"]["embed_dim"] // MODEL_KWARGS["infinity_layer12_po2"]["num_heads"] == 128
+    assert MODEL_KWARGS["infinity_layer12"]["embed_dim"] // MODEL_KWARGS["infinity_layer12"]["num_heads"] == 96
+    with pytest.raises(ValueError, match="head_dim=96"):
+        _build_infinity(
+            None,
+            model_type="infinity_layer12",
+            pn="0.06M",
+            batch_size=1,
+            device="cpu",
+            use_flex_attn=True,
+            bf16=False,
+            train_h_div_w_list=(0.5625,),
+            rope2d_normalized_by_hw=2,
+        )

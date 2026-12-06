@@ -516,6 +516,11 @@ def call_block(block, h, cond, ca_kv, attn, schedule, rope):
 # ----------------------------------------------------------------------
 #: ``depth / embed_dim / heads`` copied from ``tools/run_infinity.py``.
 MODEL_KWARGS = {
+    # Gate-0 default: same size as infinity_layer12, but head_dim = 768/6 = 128.
+    # torch flex_attention only supports head_dim in {32, 64, 128, 256}, and the
+    # stock layer12/16/24/32/40 presets are 96/96/96/104/112 -- they fail deep
+    # inside the kernel with "non power of 2 embedding dimension".
+    "infinity_layer12_po2": dict(depth=12, embed_dim=768, num_heads=6, mlp_ratio=4, drop_path_rate=0.1),
     "infinity_layer12": dict(depth=12, embed_dim=768, num_heads=8, mlp_ratio=4, drop_path_rate=0.1),
     "infinity_layer16": dict(depth=16, embed_dim=1152, num_heads=12, mlp_ratio=4, drop_path_rate=0.1),
     "infinity_layer24": dict(depth=24, embed_dim=1536, num_heads=16, mlp_ratio=4, drop_path_rate=0.1),
@@ -538,6 +543,14 @@ def _build_infinity(
     """Construct the trunk (random weights) with the same kwargs as the loader."""
     if model_type not in MODEL_KWARGS:
         raise KeyError(f"unknown model_type {model_type!r}; use {tuple(MODEL_KWARGS)}")
+    head_dim = MODEL_KWARGS[model_type]["embed_dim"] // MODEL_KWARGS[model_type]["num_heads"]
+    if use_flex_attn and head_dim not in (32, 64, 128, 256):
+        raise ValueError(
+            f"model_type={model_type!r} has head_dim={head_dim}, which torch "
+            "flex_attention does not support (needs 32/64/128/256). Use a "
+            "power-of-2 head_dim (e.g. infinity_layer12_po2), or install "
+            "flash_attn and run with use_flex_attn=0."
+        )
     from infinity.models import Infinity
 
     infinity = Infinity(
@@ -576,7 +589,7 @@ def _freeze(infinity) -> None:
 def build_random_infinity(
     vae,
     *,
-    model_type: str = "infinity_layer12",
+    model_type: str = "infinity_layer12_po2",
     pn: str = "0.06M",
     batch_size: int = 1,
     device: str = "cuda",

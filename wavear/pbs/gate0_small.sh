@@ -20,7 +20,7 @@ mkdir -p "${RUN}"
 } | tee "${RUN}/env.txt"
 
 "${PY}" -u -m wavear.train \
-  --random --model-type infinity_layer12 \
+  --random --model-type ${MODEL_TYPE:-infinity_layer12_po2} \
   --pn 0.06M --frames "${NF}" --window 2 --steps 1 --k-tx 0,2 \
   --frames-dir "${FRAMES}" \
   --out "${RUN}" \
