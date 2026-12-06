@@ -1,0 +1,5 @@
+{
+  "vae_type": 32,
+  "vae_path": "/gdata1/zhaojy/models/hf/hub/models--FoundationVision--Infinity/snapshots/e7108923249fb3c836ebfbc3f4b4d318d6131293/infinity_vae_d32reg.pth",
+  "apply_spatial_patchify": 0
+}
