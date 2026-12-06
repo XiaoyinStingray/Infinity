@@ -105,7 +105,8 @@ def prepare_text(model, label_B_or_BLT, *, drop_cond: bool = False) -> TextCtx:
             f"got {model.cond_drop_rate}"
         )
     kv_compact, lens, cu_seqlens_k, max_seqlen_k = label_B_or_BLT
-    batch = kv_compact.shape[0] if kv_compact.dim() > 1 else 1
+    # kv_compact is (sum(lens), Ct5); the batch is the number of sequences
+    batch = len(lens)
     with torch.amp.autocast("cuda", enabled=False):
         if drop_cond:
             total = 0
