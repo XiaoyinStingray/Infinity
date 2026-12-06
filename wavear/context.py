@@ -11,12 +11,12 @@ uses it.
 
 from __future__ import annotations
 
-from typing import Callable
+from typing import Callable, Optional
 
 from .grid import Cell, Grid
 
 
-ContextFn = Callable[[Grid, Cell, tuple[Cell, ...] | None], frozenset[Cell]]
+ContextFn = Callable[[Grid, Cell, Optional[tuple[Cell, ...]]], frozenset[Cell]]
 
 
 def _valid(grid: Grid, cell: Cell) -> bool:
@@ -117,3 +117,42 @@ def ben_context(
     ctx.update(anchor(grid, cell, order))
     ctx.discard(cell)
     return frozenset(ctx)
+
+
+def same_frame_context(
+    grid: Grid,
+    cell: Cell,
+    order: tuple[Cell, ...] | None = None,
+) -> frozenset[Cell]:
+    """PLAN v2 spatial attention context: same frame, scale-causal only.
+
+    ``(k', t)`` for ``k' <= k``.  The target cell itself is included so that
+    ``cell_adjacency`` gives a self-loop, which is what the parallel
+    inside-cell prediction needs.  No cell of another frame is ever included:
+    cross-frame information goes through the adapter (PLAN §3.1).
+    """
+    k, t = cell
+    return frozenset((k2, t) for k2 in range(k + 1))
+
+
+def is_frame_local(context: frozenset[Cell], cell: Cell) -> bool:
+    """True iff every cell of ``context`` is on the target's frame."""
+    return all(other[1] == cell[1] for other in context)
+
+
+def assert_frame_local(
+    adjacency,
+    order: tuple[Cell, ...],
+) -> None:
+    """Raise if any cell-level edge crosses a frame boundary."""
+    import torch
+
+    if not isinstance(adjacency, torch.Tensor):
+        raise TypeError("adjacency must be a torch.Tensor")
+    t = torch.as_tensor([cell[1] for cell in order], device=adjacency.device)
+    cross = (t[:, None] != t[None, :]) & adjacency.bool()
+    if bool(cross.any()):
+        i, j = (int(x) for x in cross.nonzero()[0].tolist())
+        raise AssertionError(
+            f"cross-frame attention edge {order[i]} -> {order[j]}"
+        )

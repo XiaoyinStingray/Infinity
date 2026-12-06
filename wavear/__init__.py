@@ -29,14 +29,20 @@ from .order import (
 )
 from .context import (
     anchor,
+    assert_frame_local,
     ben_context,
     causal_context,
     diagonal_context,
+    is_frame_local,
     prev_scale_history,
+    same_frame_context,
     same_scale_history,
     wavefront_context,
 )
+from .ip import IPPlan, plan_for_grid
 from .mask import TokenLayout, cell_adjacency, token_mask, token_mask_mod
+from .resolution import H_DIV_W_169, LATENT_HW_169, register_169
+from .slots import Slot, a2_slots, ben_slots, kv_tokens, ref_slots
 from .state import state_cells, state_cells_context, state_cells_prefix
 from .state_builder import build_cell_state, build_states
 from .schedule import build_image_grid, build_video_grid
@@ -63,10 +69,23 @@ __all__ = [
     "anchor",
     "wavefront_context",
     "ben_context",
+    "same_frame_context",
+    "is_frame_local",
+    "assert_frame_local",
     "TokenLayout",
     "cell_adjacency",
     "token_mask",
     "token_mask_mod",
+    "IPPlan",
+    "plan_for_grid",
+    "Slot",
+    "ref_slots",
+    "a2_slots",
+    "ben_slots",
+    "kv_tokens",
+    "H_DIV_W_169",
+    "LATENT_HW_169",
+    "register_169",
     "state_cells",
     "state_cells_prefix",
     "state_cells_context",
