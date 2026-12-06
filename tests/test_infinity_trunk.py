@@ -17,6 +17,8 @@ from wavear.grid import Grid, Scale
 from wavear.infinity_trunk import TemporalInfinity
 from wavear.ip import IPPlan
 from wavear.layout import VideoLayout
+from wavear.slots import Slot
+from wavear.temporal import RefKV
 from wavear.token import ClipCodes, scale_schedule
 
 
@@ -111,9 +113,9 @@ def test_cell_inputs_use_the_right_scale_ranges() -> None:
         assert inputs[(k, 0)].same is not None
         assert inputs[(k, 0)].short is None
     for k in range(3):
-        cell = (k, 1)
+        cell = (k, 1)  # t = t_I + 1: short == long, so the long stream is dropped
         assert inputs[cell].short is not None
-        assert inputs[cell].long is not None  # t=1: short == long, deduped by slots
+        assert inputs[cell].long is None
         h, w = grid.scale(k).height, grid.scale(k).width
         assert inputs[cell].short.shape == (1, 4, h, w)
         assert inputs[cell].extra.shape == (1, 1, model.C)
@@ -191,3 +193,148 @@ def test_head_dim_guard_names_the_fix() -> None:
             train_h_div_w_list=(0.5625,),
             rope2d_normalized_by_hw=2,
         )
+
+
+# ----------------------------------------------------------------------
+# P0: 129-frame single-GOP refs (dt up to 128) must not crash
+# ----------------------------------------------------------------------
+def test_129f_slots_and_adapter_max_dt() -> None:
+    from wavear.slots import ref_slots
+    from wavear.temporal import TemporalAdapter
+
+    grid = Grid(scales=(Scale(0, 1, 1), Scale(1, 2, 2)), frames=129)
+    plan = IPPlan(frames=129, num_scales=2, k_tx=0)  # single GOP, etime 128
+    assert plan.etime_size == 128
+    slots = ref_slots(grid, plan, (1, 128), geometry="ben")
+    assert max(slot.dt for slot in slots) == 128
+
+    ok = TemporalAdapter(dim=8, num_heads=2, max_dt=128)
+    with torch.no_grad():
+        ok.gamma.fill_(0.5)
+    q = torch.randn(1, 4, 8)
+    refs = [
+        RefKV(hidden=torch.randn(1, 4, 8), slot=slot) for slot in slots
+    ]
+    assert ok(q, refs).shape == q.shape
+
+    with pytest.raises(ValueError, match="outside"):
+        TemporalAdapter(dim=8, num_heads=2, max_dt=32)(q, refs)
+
+
+def test_self_check_rejects_a_small_adapter_max_dt() -> None:
+    model, grid, plan, temporal = make(frames=4)
+    for adapter in temporal.adapters.values():
+        adapter.max_dt = 1  # simulate the 33f-only default
+    with pytest.raises(AssertionError, match="max_dt"):
+        temporal.self_check()
+
+
+# ----------------------------------------------------------------------
+# P1.1: the adapter must actually use per-cell 2D RoPE
+# ----------------------------------------------------------------------
+def test_frame_rope_rotates_each_cell_with_its_own_positions() -> None:
+    from wavear.infinity_trunk import FrameRope
+
+    model, grid, plan, temporal = make(frames=3, scales=3, dim=8)
+    head_dim = 8
+    # a real RoPE cache is (cos, sin) of angles, so pairs keep their norm
+    angles = torch.rand(1, 1, 1, 1, grid.tokens_per_frame, head_dim // 2) * 6.28
+    cache = torch.cat([angles.cos(), angles.sin()], dim=0)
+    rope = FrameRope(cache, grid)
+    for k in range(3):
+        assert rope.positions(k).shape[4] == grid.cell_tokens(k)
+
+    q = torch.randn(1, 2, grid.cell_tokens(2), head_dim)
+    k1 = torch.randn(1, 2, grid.cell_tokens(1), head_dim)
+    k2 = torch.randn(1, 2, grid.cell_tokens(0), head_dim)
+    k = torch.cat([k1, k2], dim=2)
+    q_rot, k_rot = rope(q, k, (2, 1), [(1, 0), (0, 0)])
+    assert not torch.allclose(q_rot, q)
+    assert not torch.allclose(k_rot, k)
+    # a rotation preserves the norm of each (x, y) pair
+    assert torch.allclose(
+        q_rot.reshape(*q.shape[:-1], -1, 2).norm(dim=-1),
+        q.reshape(*q.shape[:-1], -1, 2).norm(dim=-1),
+        atol=1e-5,
+    )
+    # scale 1 and scale 0 refs get different rope, not the same slice
+    assert not torch.allclose(
+        k_rot[:, :, : grid.cell_tokens(1)], k_rot[:, :, grid.cell_tokens(1) :]
+    )
+
+
+def test_adapter_rope_changes_the_output() -> None:
+    from wavear.temporal import TemporalAdapter
+
+    adapter = TemporalAdapter(dim=8, num_heads=2, max_dt=32)
+    with torch.no_grad():
+        adapter.gamma.fill_(0.5)
+
+    def rope_fn(q, k, q_cell, kv_cells):
+        return q * 1.7, k * 0.3
+
+    hidden = torch.randn(1, 4, 8)
+    refs = [RefKV(hidden=torch.randn(1, 4, 8), slot=Slot(cell=(1, 2), role="short", dk=0, dt=1))]
+    without = adapter(hidden, refs)
+    with_rope = adapter(hidden, refs, q_cell=(1, 3), rope_fn=rope_fn)
+    assert not torch.allclose(without, with_rope)
+    with pytest.raises(ValueError, match="q_cell"):
+        adapter(hidden, refs, rope_fn=rope_fn)
+
+
+# ----------------------------------------------------------------------
+# P1.2: refs inside the window keep their gradient
+# ----------------------------------------------------------------------
+def test_window_refs_keep_gradient() -> None:
+    from wavear.model import AdapterStep, apply_adapters
+    from wavear.temporal import TemporalAdapter
+
+    grid = Grid(scales=(Scale(0, 1, 1), Scale(1, 2, 2)), frames=3)
+    plan = IPPlan(frames=3, num_scales=2, k_tx=0)
+    layout = VideoLayout.build(grid, plan, frames=(1, 2))
+    adapter = TemporalAdapter(dim=8, num_heads=2, max_dt=32)
+    with torch.no_grad():
+        adapter.gamma.fill_(0.5)
+    step = AdapterStep.for_frames(grid, plan, layout, (1, 2))
+    # frame 0 is the long ref and lives outside the window -> comes from the cache
+    step.cache = {0: {(k, 0): torch.zeros(1, grid.cell_tokens(k), 8) for k in range(2)}}
+    h = torch.randn(1, layout.num_tokens, 8, requires_grad=True)
+    out = apply_adapters(0, h, step, {0: adapter}, layout)
+    out[:, layout.token_slice((0, 2))].sum().backward()
+    assert h.grad is not None
+    # frame 2's adapter reads frame 1 -> frame 1's tokens must carry gradient
+    assert h.grad[:, layout.token_slice((0, 1))].abs().sum() > 0
+    assert h.grad[:, layout.token_slice((1, 1))].abs().sum() > 0
+
+
+def test_target_q_does_not_enter_its_own_input() -> None:
+    model, grid, plan, temporal = make(frames=4, scales=3)
+    schedule = scale_schedule(grid)
+    q = {
+        (k, t): torch.zeros(1, 4, grid.scale(k).height, grid.scale(k).width)
+        for t in range(4)
+        for k in range(3)
+    }
+    bits = {
+        (k, t): torch.zeros(1, grid.cell_tokens(k), 4)
+        for t in range(4)
+        for k in range(3)
+    }
+    layout = VideoLayout.build(grid, plan)
+    from wavear.token import ClipCodes
+
+    before = temporal.cell_inputs(
+        ClipCodes(q_by_cell=dict(q), bits_by_cell=bits, scale_schedule=schedule),
+        layout, 1, torch.float32, torch.device("cpu"),
+    )
+    q[(2, 3)] = torch.full_like(q[(2, 3)], 99.0)  # perturb the target cell itself
+    after = temporal.cell_inputs(
+        ClipCodes(q_by_cell=dict(q), bits_by_cell=bits, scale_schedule=schedule),
+        layout, 1, torch.float32, torch.device("cpu"),
+    )
+    cell = (2, 3)
+    for field in ("same", "short", "long"):
+        a, b = getattr(before[cell], field), getattr(after[cell], field)
+        assert (a is None) == (b is None)
+        if a is not None:
+            assert torch.equal(a, b), f"{field} of {cell} depends on its own q"

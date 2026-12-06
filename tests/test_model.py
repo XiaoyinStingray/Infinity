@@ -79,7 +79,7 @@ def build_case(seed: int = 0):
 
     adapters = {}
     for layer in (0, 2):
-        adapter = TemporalAdapter(dim=C, num_heads=2, roles=roles)
+        adapter = TemporalAdapter(dim=C, num_heads=2, max_dt=32, roles=roles)
         with torch.no_grad():
             adapter.gamma.fill_(0.5)
         adapters[layer] = adapter
@@ -238,7 +238,7 @@ def test_reference_outside_the_window_requires_the_prefix_cache() -> None:
     grid, plan, embed, dense, adapters, blocks, inputs, sos = build_case()
     window = (2,)  # a P frame whose short ref (1) and long ref (0) are outside
     layout = VideoLayout.build(grid, plan, frames=window)
-    adapter = TemporalAdapter(dim=C, num_heads=2)
+    adapter = TemporalAdapter(dim=C, num_heads=2, max_dt=32)
     with torch.no_grad():
         adapter.gamma.fill_(0.5)  # otherwise gamma=0 makes the adapter a no-op
     adapters = {0: adapter}

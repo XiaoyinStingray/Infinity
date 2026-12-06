@@ -133,6 +133,7 @@ class AdapterStep:
     ref_slots: dict[Cell, tuple[Slot, ...]]
     cache: dict[int, dict[Cell, torch.Tensor]] | None = None
     capture_cells: tuple[Cell, ...] = ()
+    rope: object | None = None  # FrameRope-like: apply(q, k, q_cell, kv_cells)
 
     @classmethod
     def for_frames(
@@ -207,20 +208,29 @@ def apply_adapters(
     for cell in step.query_cells:
         refs: list[RefKV] = []
         for slot in step.ref_slots[cell]:
-            hidden = None
-            if step.cache is not None:
-                hidden = step.cache.get(layer, {}).get(slot.cell)
-            if hidden is None:
-                if slot.cell not in layout.ranges:
+            # D2: refs *inside* the window keep their gradient; only the prefix
+            # (I frame + frames before the window) is detached.  Checking the
+            # cache first would silently truncate BPTT inside the window.
+            if slot.cell in layout.ranges:
+                hidden = h[:, layout.token_slice(slot.cell)]
+            else:
+                hidden = None
+                if step.cache is not None:
+                    hidden = step.cache.get(layer, {}).get(slot.cell)
+                if hidden is None:
                     raise KeyError(
                         f"reference {slot.cell} of {cell} is neither in the window "
                         f"{layout.frames} nor in the adapter cache; run the prefix "
                         "frames through build_prefix_cache first (D2)"
                     )
-                hidden = h[:, layout.token_slice(slot.cell)]
             refs.append(RefKV(hidden=hidden, slot=slot))
         q = h[:, layout.token_slice(cell)]
-        updates.append((layout.token_slice(cell), adapter(q, refs)))
+        updates.append(
+            (
+                layout.token_slice(cell),
+                adapter(q, refs, q_cell=cell, rope_fn=step.rope),
+            )
+        )
     return _scatter(h, updates)
 
 

@@ -151,7 +151,7 @@ def test_dense_extra_and_errors() -> None:
 # temporal adapter
 # ----------------------------------------------------------------------
 def test_adapter_identity_at_init() -> None:
-    adapter = TemporalAdapter(dim=8, num_heads=2)
+    adapter = TemporalAdapter(dim=8, num_heads=2, max_dt=32)
     hidden = torch.randn(2, 5, 8)
     refs = make_refs()
     out = adapter(hidden, refs)
@@ -165,7 +165,7 @@ def test_adapter_identity_at_init() -> None:
 
 def test_gamma_receives_gradient_at_init() -> None:
     """A zero gate must still get gradient, otherwise it never leaves 0."""
-    adapter = TemporalAdapter(dim=8, num_heads=2)
+    adapter = TemporalAdapter(dim=8, num_heads=2, max_dt=32)
     hidden = torch.randn(2, 5, 8, requires_grad=True)
     out = adapter(hidden, make_refs())
     out.sum().backward()
@@ -176,7 +176,7 @@ def test_gamma_receives_gradient_at_init() -> None:
 
 
 def test_adapter_changes_output_when_gamma_opens() -> None:
-    adapter = TemporalAdapter(dim=8, num_heads=2)
+    adapter = TemporalAdapter(dim=8, num_heads=2, max_dt=32)
     with torch.no_grad():
         adapter.gamma.fill_(0.5)
     hidden = torch.randn(2, 5, 8)
@@ -186,7 +186,7 @@ def test_adapter_changes_output_when_gamma_opens() -> None:
 
 
 def test_role_and_dt_affect_the_output() -> None:
-    adapter = TemporalAdapter(dim=8, num_heads=2)
+    adapter = TemporalAdapter(dim=8, num_heads=2, max_dt=32)
     with torch.no_grad():
         adapter.gamma.fill_(0.5)
         adapter.roles.embedding.weight.normal_()
@@ -205,13 +205,13 @@ def test_role_and_dt_affect_the_output() -> None:
 
 
 def test_adapter_empty_refs_is_identity() -> None:
-    adapter = TemporalAdapter(dim=8, num_heads=2)
+    adapter = TemporalAdapter(dim=8, num_heads=2, max_dt=32)
     hidden = torch.randn(1, 3, 8)
     assert torch.equal(adapter(hidden, []), hidden)
 
 
 def test_adapter_rejects_bad_dk() -> None:
-    adapter = TemporalAdapter(dim=8, num_heads=2, max_dk=2)
+    adapter = TemporalAdapter(dim=8, num_heads=2, max_dt=32, max_dk=2)
     hidden = torch.randn(1, 2, 8)
     refs = [
         RefKV(
@@ -224,7 +224,7 @@ def test_adapter_rejects_bad_dk() -> None:
 
 
 def test_adapter_rejects_batch_mismatch() -> None:
-    adapter = TemporalAdapter(dim=8, num_heads=2)
+    adapter = TemporalAdapter(dim=8, num_heads=2, max_dt=32)
     hidden = torch.randn(1, 2, 8)
     refs = [RefKV(hidden=torch.randn(2, 2, 8), slot=Slot(cell=(1, 1), role="short", dk=-1, dt=1))]
     with pytest.raises(ValueError):
@@ -248,7 +248,7 @@ def test_dense_and_adapter_share_one_role_table() -> None:
     """PLAN §3: ``E_role`` is a single 4-row table used by both consumers."""
     roles = RefRoles(8)
     dense = DenseTemporal(num_scales=2, dim=8, roles=roles)
-    adapter = TemporalAdapter(dim=8, num_heads=2, roles=roles)
+    adapter = TemporalAdapter(dim=8, num_heads=2, max_dt=32, roles=roles)
     assert dense.roles is adapter.roles
     with torch.no_grad():
         roles.embedding.weight.normal_()

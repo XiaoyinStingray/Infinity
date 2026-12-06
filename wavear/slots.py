@@ -130,6 +130,7 @@ def ref_slots(
         slots.append(slot)
         seen.add(ref)
 
+    assert_causal(tuple(slots), cell)
     return tuple(slots)
 
 

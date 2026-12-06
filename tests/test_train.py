@@ -47,7 +47,7 @@ class FakeTrunk(nn.Module):
         self.dense = DenseTemporal(num_scales=3, dim=dim)
         self.dense.roles = self.roles
         self.adapters = nn.ModuleDict(
-            {"3": TemporalAdapter(dim=dim, num_heads=2, roles=self.roles)}
+            {"3": TemporalAdapter(dim=dim, num_heads=2, max_dt=32, roles=self.roles)}
         )
         self.head = nn.Linear(dim, 2 * d_bits)
         self.d_bits = d_bits

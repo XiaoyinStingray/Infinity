@@ -248,13 +248,15 @@ class TemporalAdapter(nn.Module):
         *,
         cos_attn: bool = True,
         max_dk: int = 12,
-        max_dt: int = 33,
+        max_dt: int,
         dropout: float = 0.0,
         roles: RefRoles | None = None,
     ) -> None:
         super().__init__()
         if dim % num_heads:
             raise ValueError(f"dim {dim} is not divisible by num_heads {num_heads}")
+        if max_dt < 1:
+            raise ValueError(f"max_dt must be >= 1, got {max_dt}")
         self.dim = dim
         self.num_heads = num_heads
         self.head_dim = dim // num_heads
@@ -302,6 +304,7 @@ class TemporalAdapter(nn.Module):
         hidden: torch.Tensor,
         refs: list[RefKV] | tuple[RefKV, ...],
         *,
+        q_cell: Cell | None = None,
         rope_fn=None,
     ) -> torch.Tensor:
         """Return ``hidden + gamma * Attn(hidden, refs)``.
@@ -309,8 +312,10 @@ class TemporalAdapter(nn.Module):
         Args:
             hidden: ``(B, N_q, C)`` current cell's tokens at this layer.
             refs: reference cells, read-only.  Their order is the KV order.
-            rope_fn: optional ``(q, k, q_cells, kv_cells) -> (q, k)`` applying
-                the 2D RoPE of the checkpoint.  ``None`` is a no-op (unit tests).
+            q_cell: the query cell, passed to ``rope_fn``.
+            rope_fn: ``(q, k, q_cell, kv_cells) -> (q, k)`` applying the
+                checkpoint's 2D RoPE with each cell's own spatial positions.
+                ``None`` is a no-op (unit tests only).
         """
         if not refs:
             return hidden
@@ -357,7 +362,9 @@ class TemporalAdapter(nn.Module):
             k = F.normalize(k, dim=-1, eps=1e-12)
 
         if rope_fn is not None:
-            q, k = rope_fn(q, k, refs)
+            if q_cell is None:
+                raise ValueError("rope_fn requires q_cell")
+            q, k = rope_fn(q, k, q_cell, tuple(ref.slot.cell for ref in refs))
 
         logits = torch.einsum("bhqd,bhkd->bhqk", q, k) * self.scale
 

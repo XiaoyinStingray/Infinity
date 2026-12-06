@@ -152,6 +152,59 @@ def null_label(model, batch: int):
 
 
 # ----------------------------------------------------------------------
+# per-frame 2D RoPE for the adapter
+# ----------------------------------------------------------------------
+class FrameRope:
+    """Apply the checkpoint's 2D RoPE to adapter q / k, per cell.
+
+    The pretrained cache is single-image: ``(2, 1, 1, 1, tokens_per_frame,
+    head_dim/2)`` with cell ``k`` occupying ``[prefix_k, prefix_k + N_k)``.
+    Every cell -- query or reference, at any scale -- therefore gets *its own*
+    spatial positions, which is what PLAN §2.4 asks for ("给参考和目标一个空间
+    对应").  Without this the adapter is content-only.
+    """
+
+    def __init__(self, cache: torch.Tensor, grid: Grid) -> None:
+        if cache.ndim != 6:
+            raise ValueError(f"unexpected rope cache shape {tuple(cache.shape)}")
+        self.cache = cache
+        self.grid = grid
+        self._prefix = [
+            sum(grid.cell_tokens(kk) for kk in range(k)) for k in range(grid.num_scales)
+        ]
+
+    def positions(self, k: int) -> torch.Tensor:
+        start = self._prefix[k]
+        stop = start + self.grid.cell_tokens(k)
+        return self.cache[:, :, :, :, start:stop]
+
+    @staticmethod
+    def _rotate(x: torch.Tensor, rope: torch.Tensor) -> torch.Tensor:
+        if x.shape[2] != rope.shape[4]:
+            raise ValueError(
+                f"rope has {rope.shape[4]} positions, tensor has {x.shape[2]} tokens"
+            )
+        cos = rope[0].reshape(rope.shape[4], -1).to(device=x.device, dtype=x.dtype)
+        sin = rope[1].reshape(rope.shape[4], -1).to(device=x.device, dtype=x.dtype)
+        pairs = x.reshape(*x.shape[:-1], -1, 2)
+        first, second = pairs[..., 0], pairs[..., 1]
+        rotated = torch.stack([cos * first - sin * second, sin * first + cos * second], dim=-1)
+        return rotated.flatten(-2)
+
+    def __call__(self, q, k, q_cell, kv_cells):  # noqa: ANN001
+        q = self._rotate(q, self.positions(q_cell[0]))
+        parts = []
+        offset = 0
+        for cell in kv_cells:
+            count = self.grid.cell_tokens(cell[0])
+            parts.append(self._rotate(k[:, :, offset : offset + count], self.positions(cell[0])))
+            offset += count
+        if offset != k.shape[2]:
+            raise ValueError(f"kv has {k.shape[2]} tokens, slots cover {offset}")
+        return q, torch.cat(parts, dim=2)
+
+
+# ----------------------------------------------------------------------
 # the temporal wrapper
 # ----------------------------------------------------------------------
 class TemporalInfinity(nn.Module):
@@ -187,16 +240,18 @@ class TemporalInfinity(nn.Module):
         if not adapter_layers:
             raise ValueError("at least one adapter layer is required")
         self.adapter_layers = tuple(sorted(adapter_layers))
+        max_dt = max(plan.etime_size, 1)
         self.adapters = nn.ModuleDict(
             {
-                str(layer): TemporalAdapter(dim=dim, num_heads=heads, roles=self.roles)
+                str(layer): TemporalAdapter(
+                    dim=dim, num_heads=heads, roles=self.roles, max_dt=max_dt
+                )
                 for layer in self.adapter_layers
             }
         )
         # adapter keyed by str for ModuleDict; the hooks want int keys
         self._adapter_by_layer = {int(k): v for k, v in self.adapters.items()}
 
-        max_dt = max(plan.etime_size, 1)
         self.e_time = nn.Embedding(max_dt, dim)
         self.e_type = nn.Parameter(torch.zeros(1, 1, dim))
         self.e_start = nn.Parameter(torch.zeros(1, 1, dim))
@@ -206,6 +261,7 @@ class TemporalInfinity(nn.Module):
         self.max_dt = max_dt
 
         self._rope_keys: dict[str, torch.Tensor] = {}
+        self._per_frame_rope: torch.Tensor | None = None
         self._attn_cache: dict[tuple[int, int], "TemporalAttn"] = {}
 
     # ------------------------------------------------------------------
@@ -263,15 +319,22 @@ class TemporalInfinity(nn.Module):
         tiled = tile_rope_cache(cache, len(layout.frames), layout.tokens_per_frame)
         self.model.rope2d_freqs_grid[str(key)] = tiled
         self._rope_keys[str(key)] = tiled
+        self._per_frame_rope = cache
         return key
 
+    def frame_rope(self) -> "FrameRope | None":
+        if self._per_frame_rope is None:
+            return None
+        return FrameRope(self._per_frame_rope, self.grid)
+
     def build_attn(self, layout: VideoLayout, batch: int) -> TemporalAttn:
-        from .context import same_frame_context
+        from .context import assert_frame_local, same_frame_context
         from .mask import TokenLayout, cell_adjacency, token_mask_mod
 
         order = tuple(layout.ranges)  # window cells, in layout order
         layout_for_mask = TokenLayout.from_layout(layout)
         adjacency = cell_adjacency(self.grid, order, same_frame_context)
+        assert_frame_local(adjacency, order)  # runtime guard, not only in tests
         length = layout_for_mask.num_tokens
         cached = self._attn_cache.get((length, batch))
         if cached is not None:
@@ -312,7 +375,8 @@ class TemporalInfinity(nn.Module):
                         short = codesum_at(
                             q, self.grid, cell, ref_frame_cells(self.grid, k, t_short)
                         )
-                    if t_long is not None:
+                    if t_long is not None and t_long != t_short:
+                        # t = t_I + 1: short and long are the same frame (I8)
                         long = codesum_at(
                             q, self.grid, cell, ref_frame_cells(self.grid, k, t_long)
                         )
@@ -395,6 +459,7 @@ class TemporalInfinity(nn.Module):
             geometry=self.geometry,
             cache=cache,
         )
+        step.rope = self.frame_rope()
         blocks = self.model.unregistered_blocks
         schedule = list(key)
         rope = self.model.rope2d_freqs_grid
@@ -443,6 +508,17 @@ class TemporalInfinity(nn.Module):
         info["e_time_rows"] = self.max_dt
         if self.plan.etime_size > self.max_dt:
             raise AssertionError("E_time table smaller than the plan requires")
+        for name, adapter in self.adapters.items():
+            if adapter.max_dt < self.plan.etime_size:
+                raise AssertionError(
+                    f"adapter layer {name} has max_dt={adapter.max_dt} < "
+                    f"plan.etime_size={self.plan.etime_size}; refs at dt>max_dt "
+                    "would crash (seen with 129-frame single-GOP clips)"
+                )
+        info["adapter_max_dt"] = {name: a.max_dt for name, a in self.adapters.items()}
+        info["adapter_rope"] = self._per_frame_rope is not None
+        if not info["adapter_rope"]:
+            print("[self_check] WARNING: adapter runs without 2D RoPE (content-only)")
 
         width = min(2, self.plan.p_per_gop)
         layout = VideoLayout.build(self.grid, self.plan, self.plan.window_at(0, width))
