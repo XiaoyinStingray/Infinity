@@ -11,5 +11,5 @@ PROXY=${PROXY:-http://202.38.69.70:3129}
 [ $# -ge 1 ] || { echo "usage: $0 <cmd...>"; exit 2; }
 exec /usr/local/sbin/startdocker \
   -P /ghome/zhaojy -D /gdata1/zhaojy/ \
-  -u "--shm-size 32G -e HOME=/gdata1/zhaojy -e USER=zhaojy -e LOGNAME=zhaojy -e http_proxy=$PROXY -e https_proxy=$PROXY -e no_proxy=bit,127.0.0.1,localhost" \
+  -u "--shm-size 32G -e HOME=/gdata1/zhaojy -e USER=zhaojy -e LOGNAME=zhaojy -e http_proxy=$PROXY -e https_proxy=$PROXY -e no_proxy=bit,127.0.0.1,localhost -v /gdata/public:/gdata/public:ro" \
   -c "$*" "$IMG"

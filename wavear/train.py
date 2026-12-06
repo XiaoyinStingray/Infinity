@@ -378,11 +378,18 @@ def _load_images(path: str, height: int, width: int, device: str) -> torch.Tenso
     guaranteed), with a cv2 fallback.
     """
     import glob
+    import re
+
+    def natural_key(file: str):
+        # im2.png must sort before im10.png (Vimeo_long / progvc use im1..im33)
+        parts = re.split(r"(\d+)", os.path.basename(file))
+        return [int(part) if part.isdigit() else part.lower() for part in parts]
 
     files = sorted(
         glob.glob(os.path.join(path, "*.png"))
         + glob.glob(os.path.join(path, "*.jpg"))
-        + glob.glob(os.path.join(path, "*.jpeg"))
+        + glob.glob(os.path.join(path, "*.jpeg")),
+        key=natural_key,
     )
     if not files:
         raise FileNotFoundError(f"no frames in {path}")

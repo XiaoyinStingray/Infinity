@@ -216,3 +216,18 @@ def test_run_writes_metrics_and_updates_parameters(tmp_path) -> None:
     lines = [json.loads(line) for line in open(path, encoding="utf-8")]
     assert len(lines) == 4
     assert not torch.equal(before, trunk.dense.alpha_s.detach()), "gates did not move"
+
+
+def test_load_images_uses_natural_order(tmp_path) -> None:
+    """Vimeo/progvc clips are named im1..im33; lexicographic order is wrong."""
+    from PIL import Image
+    from wavear.train import _load_images
+
+    for index in (1, 2, 10, 11):
+        Image.fromarray(
+            torch.full((4, 4, 3), index * 10, dtype=torch.uint8).numpy()
+        ).save(os.path.join(str(tmp_path), f"im{index}.png"))
+    images = _load_images(str(tmp_path), 4, 4, "cpu")
+    assert images.shape == (1, 4, 3, 4, 4)
+    values = (images[0, :, 0, 0, 0] * 127.5 + 127.5).round().to(torch.int64)
+    assert values.tolist() == [10, 20, 100, 110], values.tolist()
