@@ -3,6 +3,7 @@
 # Interactive only, on G121, in a separate container (on_g121_ar.sh).
 set -u
 set -o pipefail
+export WAVEAR_DEBUG=${WAVEAR_DEBUG:-1}
 REPO=/ghome/zhaojy/tasks/Infinity
 cd "${REPO}" || exit 1
 export PYTHONPATH="${REPO}:${PYTHONPATH:-}"

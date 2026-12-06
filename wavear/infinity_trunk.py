@@ -120,6 +120,14 @@ def prepare_text(model, label_B_or_BLT, *, drop_cond: bool = False) -> TextCtx:
         ca_kv = (kv_compact, cu_seqlens_k, max_seqlen_k)
         cond_BD_or_gss = model.shared_ada_lin(cond_BD).contiguous()
         sos = sos.unsqueeze(1).expand(batch, 1, -1) + model.pos_start.expand(batch, 1, -1)
+        import os as _os
+
+        if _os.environ.get("WAVEAR_DEBUG"):
+            print(
+                f"[prepare_text] kv={tuple(kv_compact.shape)} lens={lens} "
+                f"cu={tuple(cu_seqlens_k.shape)} max={max_seqlen_k} "
+                f"cond={tuple(cond_BD.shape)} sos={tuple(sos.shape)} batch={batch}"
+            )
     return TextCtx(sos=sos, cond_BD=cond_BD, cond_BD_or_gss=cond_BD_or_gss, ca_kv=ca_kv)
 
 
