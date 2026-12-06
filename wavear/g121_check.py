@@ -74,7 +74,10 @@ def _load(args):
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--step", default="register", choices=["register", "selfcheck", "iframe"])
+    parser.add_argument("--step", default="register",
+                        choices=["register", "selfcheck", "iframe", "longclip"])
+    parser.add_argument("--random", action="store_true", help="random small trunk")
+    parser.add_argument("--model-type", default="infinity_layer12_po2")
     parser.add_argument("--pn", default="0.25M")
     parser.add_argument("--frames", type=int, default=3)
     parser.add_argument("--gop", type=int, default=None)
@@ -92,14 +95,67 @@ def main(argv=None) -> int:
     if args.dry_run or args.step == "register":
         return 0
 
+    from .grid import Grid, Scale
     from .infinity_trunk import TemporalInfinity
+    from .layout import VideoLayout
+    from .resolution import scales_for
 
-    model, vae, _, _ = _load(args)
+    if args.random:
+        from .infinity_trunk import build_random_infinity, load_vae
+
+        model_args = json.loads(open(args.model_args_file).read())
+        vae = load_vae(
+            model_args["vae_path"],
+            model_args.get("vae_type", 32),
+            model_args.get("apply_spatial_patchify", 0),
+        )
+        model = build_random_infinity(vae, model_type=args.model_type, pn=args.pn)
+    else:
+        model, vae, _, _ = _load(args)
     temporal = TemporalInfinity(model, grid=grid, plan=plan).to("cuda")
     info = temporal.self_check()
     for key, value in info.items():
         print(f"[selfcheck] {key} = {value}")
     if args.step == "selfcheck":
+        return 0
+
+    if args.step == "longclip":
+        # P0 guard: 129-frame single GOP -> refs at dt=128 must not crash
+        from .slots import ref_slots
+        from .token import ClipCodes
+
+        grid129 = Grid(
+            scales=tuple(Scale(i, h, w) for i, (_, h, w) in enumerate(scales_for(args.pn))),
+            frames=args.frames,
+        )
+        plan129 = IPPlan(frames=args.frames, num_scales=grid129.num_scales, k_tx=args.k_tx)
+        codes = ClipCodes(
+            q_by_cell={
+                (k, t): torch.zeros(1, model.d_vae, grid129.scale(k).height, grid129.scale(k).width)
+                for t in range(args.frames)
+                for k in range(grid129.num_scales)
+            },
+            bits_by_cell={
+                (k, t): torch.zeros(1, grid129.cell_tokens(k), 32)
+                for t in range(args.frames)
+                for k in range(grid129.num_scales)
+            },
+            scale_schedule=scale_schedule(grid129),
+        )
+        long_clip = TemporalInfinity(model, grid=grid129, plan=plan129).to("cuda")
+        frames = plan129.window_at(plan129.max_start(2), 2)
+        layout = VideoLayout.build(grid129, plan129, frames)
+        inputs = long_clip.cell_inputs(codes, layout, 1, torch.float32, "cuda")
+        last = frames[-1]
+        max_dt = max(
+            slot.dt
+            for k in range(grid129.num_scales)
+            for slot in ref_slots(grid129, plan129, (k, last), geometry="ben")
+        )
+        print(f"[longclip] frames={args.frames} window={frames} max_ref_dt={max_dt} "
+              f"adapter_max_dt={long_clip.adapters['{}'.format(long_clip.adapter_layers[0])].max_dt}")
+        assert inputs[(0, last)].short is not None
+        print("[longclip] PASS: 129-frame refs built without dt overflow")
         return 0
 
     from .infinity_trunk import null_label, prepare_text
