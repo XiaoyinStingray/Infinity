@@ -94,17 +94,18 @@ def assemble_input(
                 )
             parts.append(x)
 
-    channels = {part.shape[-1] for part in parts}
-    if len(channels) != 1:
-        detail = {
-            cell: tuple(part.shape)
-            for cell, part in zip(layout.ranges, parts)
-        }
+    detail = {cell: tuple(part.shape) for cell, part in zip(layout.ranges, parts)}
+    sos_shape = (
+        {frame: tuple(value.shape) for frame, value in sos.items()}
+        if isinstance(sos, dict)
+        else tuple(getattr(sos, "shape", ()))
+    )
+    try:
+        x = torch.cat(parts, dim=1)
+    except RuntimeError as exc:
         raise RuntimeError(
-            f"assemble_input: inconsistent channel dims {sorted(channels)}; "
-            f"per-cell shapes={detail}; sos={tuple(getattr(sos, 'shape', ())) if not isinstance(sos, dict) else {k: tuple(v.shape) for k, v in sos.items()}}"
-        )
-    x = torch.cat(parts, dim=1)
+            f"assemble_input: {exc}; per-cell shapes={detail}; sos={sos_shape}"
+        ) from exc
     if x.shape[1] != layout.num_tokens:
         raise AssertionError(
             f"assembled {x.shape[1]} tokens, layout has {layout.num_tokens}"
