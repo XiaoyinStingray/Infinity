@@ -128,9 +128,17 @@ def null_label(model, batch: int):
     total = getattr(model, "text_maxlen", None)
     if total is None:
         raise AttributeError("model.text_maxlen is required for the null prompt")
-    kv = model.cfg_uncond[:total].unsqueeze(0).expand(batch, -1, -1).contiguous()
+    # ca_kv wants (sum(lens), Ct5), not (B, L, C): basic.py:403 does
+    # F.linear(kv_compact).view(N, 2, H, head_dim) with N = kv_compact.shape[0].
+    kv = (
+        model.cfg_uncond[:total]
+        .unsqueeze(0)
+        .expand(batch, -1, -1)
+        .contiguous()
+        .reshape(batch * total, -1)
+    )
     lens = [total] * batch
-    cu = torch.tensor([0, total], dtype=torch.int32, device=kv.device)
+    cu = torch.arange(0, batch * total + 1, total, dtype=torch.int32, device=kv.device)
     return kv, lens, cu, total
 
 
