@@ -375,12 +375,17 @@ def run(
         metrics["step"] = step
         history.append(metrics)
 
-        if log_fn is not None:
+        if is_main and log_fn is not None:
             log_fn(metrics)
-        if step % cfg.log_every == 0:
+        if is_main and step % cfg.log_every == 0:
             with open(metrics_path, "a", encoding="utf-8") as handle:
                 handle.write(json.dumps(metrics, ensure_ascii=False) + "\n")
 
+    if is_main and save_path:
+        from .infinity_trunk import save_new_parameters
+
+        save_new_parameters(module, save_path, extra=asdict(cfg))
+        print(f"[train] saved new parameters to {save_path}")
     return history
 
 
