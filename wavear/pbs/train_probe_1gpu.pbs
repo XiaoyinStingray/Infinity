@@ -1,5 +1,5 @@
 #!/bin/bash
-# Formal run, 1x A800 80G (docs/CLUSTER.md §1: A800 = 1:S / 2:D / 4:Q).
+# Formal run, 1x A800 80G (A800 letters: 1:S / 4:Q -- there is no 2-card).
 # 2B + 720p does not fit a 24G 4090D; use A800 for the formal run.
 # Do NOT use this file for smoke/gates (AGENTS §7.1: interactive only).
 #PBS -N wavear_probe

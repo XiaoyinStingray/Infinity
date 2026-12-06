@@ -372,21 +372,37 @@ def run(
 # cluster entry (needs VAE + weights + frames; not covered by unit tests)
 # ----------------------------------------------------------------------
 def _load_images(path: str, height: int, width: int, device: str) -> torch.Tensor:
-    """Read a frame folder (``docs/DATA.md``: ``im000.png ...``) -> (1,T,3,H,W)."""
-    import cv2
+    """Read a frame folder (``docs/DATA.md``: ``im000.png ...``) -> (1,T,3,H,W).
+
+    PIL is the primary reader (the cluster image ships timm/PIL; cv2 is not
+    guaranteed), with a cv2 fallback.
+    """
     import glob
 
-    files = sorted(glob.glob(os.path.join(path, "*.png")) + glob.glob(os.path.join(path, "*.jpg")))
+    files = sorted(
+        glob.glob(os.path.join(path, "*.png"))
+        + glob.glob(os.path.join(path, "*.jpg"))
+        + glob.glob(os.path.join(path, "*.jpeg"))
+    )
     if not files:
         raise FileNotFoundError(f"no frames in {path}")
+
     frames = []
     for file in files:
-        image = cv2.imread(file)
-        if image is None:
-            raise IOError(f"cannot read {file}")
-        image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
-        image = cv2.resize(image, (width, height), interpolation=cv2.INTER_AREA)
-        tensor = torch.from_numpy(image).permute(2, 0, 1).float() / 127.5 - 1.0
+        try:
+            from PIL import Image
+            import numpy as np
+
+            with Image.open(file) as image:
+                array = np.asarray(image.convert("RGB").resize((width, height), Image.BICUBIC))
+        except ImportError:  # pragma: no cover - cv2 only
+            import cv2
+
+            image = cv2.imread(file)
+            if image is None:
+                raise IOError(f"cannot read {file}")
+            array = cv2.cvtColor(cv2.resize(image, (width, height), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2RGB)
+        tensor = torch.from_numpy(array.copy()).permute(2, 0, 1).float() / 127.5 - 1.0
         frames.append(tensor)
     return torch.stack(frames).unsqueeze(0).to(device)
 

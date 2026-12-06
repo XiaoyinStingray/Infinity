@@ -1,5 +1,5 @@
 #!/bin/bash
-# Formal run, 4x A800 80G (docs/CLUSTER.md §1: A800 = 1:S / 2:D / 4:Q).
+# Formal run, 4x A800 80G (A800 letters: 1:S / 4:Q -- there is no 2-card).
 # torchrun spawns 4 ranks; --nproc_per_node must equal gpus=N.
 # DDP replicates the frozen 2B on every card: it buys throughput, not per-card
 # memory.  If 720p still OOMs at 80G, the fix is sharding (FSDP/ZeRO), not DDP.
