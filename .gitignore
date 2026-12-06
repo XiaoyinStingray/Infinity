@@ -47,5 +47,10 @@ wandb
 .DS_Store
 
 # local-only project docs (not in git)
-AGENT.md
+AGENTS.md
 docs/
+.opencode/
+
+# experiment artifacts
+exp/
+.pytest_cache/
