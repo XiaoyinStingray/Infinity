@@ -16,5 +16,5 @@ ulimit -c 0 2>/dev/null || true
 # NPROC must reach run_probe.sh; use `env` (startdocker -c has no shell).
 startdocker -P /ghome/zhaojy -D /gdata1/zhaojy/ \
   -u "--shm-size 64G -e HOME=/gdata1/zhaojy -e USER=zhaojy -e LOGNAME=zhaojy" \
-  -c "env NPROC=4 bash /ghome/zhaojy/tasks/ProjectInfinity/wavear/pbs/run_probe.sh" \
+  -c "env NPROC=4 bash /ghome/zhaojy/tasks/Infinity/wavear/pbs/run_probe.sh" \
   bit:5000/xiongzw_py310_torch26

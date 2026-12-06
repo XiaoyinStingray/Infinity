@@ -14,5 +14,5 @@ ulimit -c 0 2>/dev/null || true
 
 startdocker -P /ghome/zhaojy -D /gdata1/zhaojy/ \
   -u "--shm-size 32G -e HOME=/gdata1/zhaojy -e USER=zhaojy -e LOGNAME=zhaojy" \
-  -c "bash /ghome/zhaojy/tasks/ProjectInfinity/wavear/pbs/run_probe.sh" \
+  -c "bash /ghome/zhaojy/tasks/Infinity/wavear/pbs/run_probe.sh" \
   bit:5000/xiongzw_py310_torch26

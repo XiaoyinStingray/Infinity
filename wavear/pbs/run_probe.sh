@@ -9,7 +9,7 @@
 # This script only wraps the *formal* run; the PBS file calls it with `bash`.
 set -euo pipefail
 
-REPO=/ghome/zhaojy/tasks/ProjectInfinity
+REPO=/ghome/zhaojy/tasks/Infinity
 EXP=/gdata1/zhaojy/exp/ProjectInfinity
 export PYTHONPATH="${REPO}:${PYTHONPATH:-}"
 cd "${REPO}"
