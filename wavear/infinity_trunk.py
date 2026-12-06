@@ -189,6 +189,7 @@ class TemporalInfinity(nn.Module):
         self.max_dt = max_dt
 
         self._rope_keys: dict[str, torch.Tensor] = {}
+        self._attn_cache: dict[tuple[int, int], "TemporalAttn"] = {}
 
     # ------------------------------------------------------------------
     # small pieces
@@ -219,6 +220,8 @@ class TemporalInfinity(nn.Module):
     def register_rope(self, layout: VideoLayout) -> tuple[tuple[int, int, int], ...]:
         """Register the per-frame-tiled RoPE cache under this layout's key."""
         key = self.schedule_key(layout)
+        if str(key) in self._rope_keys:
+            return key
         per_frame_key = str(
             tuple((1, self.grid.scale(k).height, self.grid.scale(k).width)
                   for k in range(self.grid.num_scales))
@@ -241,14 +244,20 @@ class TemporalInfinity(nn.Module):
         order = self.plan.decode_order(layout.frames)
         layout_for_mask = TokenLayout.from_grid(self.grid, order)
         adjacency = cell_adjacency(self.grid, order, same_frame_context)
+        length = layout_for_mask.num_tokens
+        cached = self._attn_cache.get((length, batch))
+        if cached is not None:
+            return cached
         mask_mod = token_mask_mod(layout_for_mask, adjacency, device="cuda")
-        return TemporalAttn(
+        attn = TemporalAttn(
             mask_mod,
             batch=batch,
             heads=int(self.model.num_heads),
-            length=layout_for_mask.num_tokens,
+            length=length,
             device="cuda",
         )
+        self._attn_cache[(length, batch)] = attn
+        return attn
 
     # ------------------------------------------------------------------
     # inputs
