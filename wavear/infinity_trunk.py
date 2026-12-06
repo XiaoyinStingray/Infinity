@@ -269,8 +269,8 @@ class TemporalInfinity(nn.Module):
         from .context import same_frame_context
         from .mask import TokenLayout, cell_adjacency, token_mask_mod
 
-        order = self.plan.decode_order(layout.frames)
-        layout_for_mask = TokenLayout.from_grid(self.grid, order)
+        order = tuple(layout.ranges)  # window cells, in layout order
+        layout_for_mask = TokenLayout.from_layout(layout)
         adjacency = cell_adjacency(self.grid, order, same_frame_context)
         length = layout_for_mask.num_tokens
         cached = self._attn_cache.get((length, batch))

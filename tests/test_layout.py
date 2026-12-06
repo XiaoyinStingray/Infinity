@@ -119,3 +119,18 @@ def test_tile_rope_cache_repeats_per_frame() -> None:
         )
     with pytest.raises(ValueError):
         tile_rope_cache(base, frames=2, tokens_per_frame=tokens_per_frame + 1)
+
+
+def test_token_layout_from_a_window_layout() -> None:
+    """from_grid needs every cell; a W-frame window is only a subset."""
+    from wavear.mask import TokenLayout
+
+    grid = tiny_grid(frames=6, scales=3)
+    plan = plan_for_grid(grid, k_tx=1)
+    window = plan.window_at(1, 2)
+    layout = VideoLayout.build(grid, plan, frames=window)
+    mask_layout = TokenLayout.from_layout(layout)
+    assert mask_layout.num_tokens == layout.num_tokens
+    for cell in layout.ranges:
+        assert mask_layout.token_slice(cell) == layout.token_slice(cell)
+    assert all(i < len(layout.ranges) for i in mask_layout.cell_index_of_token)

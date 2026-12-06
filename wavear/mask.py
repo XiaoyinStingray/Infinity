@@ -57,6 +57,20 @@ class TokenLayout:
             num_tokens=cursor,
         )
 
+    @classmethod
+    def from_layout(cls, layout) -> "TokenLayout":
+        """Build from a :class:`wavear.layout.VideoLayout` (a *window*, not the
+        whole clip).  ``from_grid`` requires a permutation of every cell, which
+        a W-frame training window is not."""
+        order = tuple(layout.ranges)
+        return cls(
+            order=order,
+            cells=order,
+            ranges=dict(layout.ranges),
+            cell_index_of_token=tuple(layout.segment_of_token().tolist()),
+            num_tokens=layout.num_tokens,
+        )
+
     def cell_index(self, cell: Cell) -> int:
         return self.cells.index(cell)
 
