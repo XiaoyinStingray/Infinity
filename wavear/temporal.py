@@ -119,6 +119,9 @@ class DenseTemporal(nn.Module):
         self.alpha_l = nn.Parameter(torch.zeros(num_scales))
         #: shared role table; the adapter should be given the same object
         self.roles = roles if roles is not None else RefRoles(dim)
+        #: ``||gated ref|| / ||base||`` per scale, for PLAN §2.3 monitoring
+        self.monitor = True
+        self.last_ratio: dict[int, float] = {}
 
     def gate_short(self, k: int) -> torch.Tensor:
         return torch.tanh(self.alpha_s[k])
@@ -159,11 +162,12 @@ class DenseTemporal(nn.Module):
         if same is None:
             if sos is None:
                 raise ValueError("k=0 cell needs `sos` (same is None)")
-            out = sos
+            base = sos
+            delta = torch.zeros_like(sos)
             if short is not None:
-                out = out + g_s * (_embed(embed, short) + e_short)
+                delta = delta + g_s * (_embed(embed, short) + e_short)
             if long is not None:
-                out = out + g_l * (_embed(embed, long) + e_long)
+                delta = delta + g_l * (_embed(embed, long) + e_long)
         elif self.nm0:
             fused = same
             if short is not None:
@@ -172,19 +176,27 @@ class DenseTemporal(nn.Module):
             if long is not None:
                 _check_same_shape(long, same, "long")
                 fused = fused + g_l * long
-            out = _embed(embed, fused)
+            base = _embed(embed, fused)
+            delta = torch.zeros_like(base)
             if short is not None:
-                out = out + g_s * e_short
+                delta = delta + g_s * e_short
             if long is not None:
-                out = out + g_l * e_long
+                delta = delta + g_l * e_long
         else:
-            out = _embed(embed, same)
+            base = _embed(embed, same)
+            delta = torch.zeros_like(base)
             if short is not None:
                 _check_same_shape(short, same, "short")
-                out = out + g_s * (_embed(embed, short) + e_short)
+                delta = delta + g_s * (_embed(embed, short) + e_short)
             if long is not None:
                 _check_same_shape(long, same, "long")
-                out = out + g_l * (_embed(embed, long) + e_long)
+                delta = delta + g_l * (_embed(embed, long) + e_long)
+
+        out = base + delta
+        if self.monitor:
+            with torch.no_grad():
+                ratio = delta.detach().norm() / (base.detach().norm() + 1e-8)
+                self.last_ratio[k] = float(ratio)
 
         if extra is not None:
             out = out + extra

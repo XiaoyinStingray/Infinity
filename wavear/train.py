@@ -1,0 +1,448 @@
+"""Training entry for the v2 temporal AR probe (PLAN §5, D2/D4/D5).
+
+Loss is exactly Infinity's bit-label loss (``trainer.py:196``): reshape the head
+output to ``(B, L, d, 2)``, move the class axis in front, per-bit cross entropy,
+mean over bits, token-mean over the sequence.
+
+``k_tx`` does **not** enter the forward (the mask and the decode order do not
+depend on it): it is sampled per step only to report the rate of the
+transmitted set, which is what PLAN §3.1 means by "tx 集合只影响 rate".
+
+The module under training is anything with
+
+```text
+forward_window(codes, text, *, frames=None, cache=None) -> (logits, hidden, layout)
+```
+
+so the real ``TemporalInfinity`` and a CPU fake are interchangeable; the unit
+tests use the fake to pin the loss, slicing, rate accounting and gate logging
+without CUDA.
+
+Everything reported goes through :func:`step_metrics` and is appended to
+``exp/<run_id>/metrics.jsonl``.  ``RESULT`` is still produced by
+``tools/record_run.py`` (AGENTS: the AI does not hand-write numbers).
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import time
+from dataclasses import asdict, dataclass
+from typing import Callable, Iterable
+
+import torch
+import torch.nn.functional as F
+
+from .grid import Cell, Grid
+from .ip import IPPlan
+from .layout import VideoLayout
+from .slots import ref_slots
+from .token import ClipCodes
+
+
+# ----------------------------------------------------------------------
+# config
+# ----------------------------------------------------------------------
+@dataclass
+class TrainConfig:
+    steps: int = 100
+    window: int = 9  # W (D2)
+    batch: int = 1
+    lr: float = 1e-5
+    weight_decay: float = 0.0
+    grad_clip: float = 1.0
+    k_tx_choices: tuple[int, ...] = (0, 2, 4, 6)
+    geometry: str = "ben"
+    seed: int = 0
+    log_every: int = 1
+    freeze_trunk: bool = True
+    loss_on_tx_only: bool = False
+
+    def __post_init__(self) -> None:
+        if self.steps < 1:
+            raise ValueError("steps must be >= 1")
+        if self.window < 1:
+            raise ValueError("window must be >= 1")
+        if not self.k_tx_choices:
+            raise ValueError("k_tx_choices must not be empty")
+
+
+# ----------------------------------------------------------------------
+# loss / slicing
+# ----------------------------------------------------------------------
+def bit_cross_entropy(logits: torch.Tensor, bits: torch.Tensor) -> torch.Tensor:
+    """Per-bit CE, ``(B, L, d_bits)`` in and out.
+
+    ``logits`` is ``(B, L, 2 * d_bits)`` laid out as
+    ``[b0_class0, b0_class1, b1_class0, ...]`` (Infinity's ``use_bit_label=1``).
+    """
+    if logits.ndim != 3:
+        raise ValueError(f"logits must be (B, L, 2d), got {tuple(logits.shape)}")
+    if bits.ndim != 3:
+        raise ValueError(f"bits must be (B, L, d), got {tuple(bits.shape)}")
+    batch, length, twice = logits.shape
+    depth = bits.shape[-1]
+    if twice != 2 * depth:
+        raise ValueError(f"logits last dim {twice} != 2 * d_bits {2 * depth}")
+    return F.cross_entropy(
+        logits.reshape(batch, length, depth, 2).permute(0, 3, 1, 2),
+        bits.long(),
+        reduction="none",
+    )
+
+
+def cells_of(layout: VideoLayout) -> tuple[Cell, ...]:
+    return tuple(layout.ranges)
+
+
+def tx_cells(plan: IPPlan, layout: VideoLayout, k_tx: int) -> tuple[Cell, ...]:
+    """Cells that would be written to the stream for this ``k_tx``."""
+    out: list[Cell] = []
+    for t in layout.frames:
+        limit = plan.num_scales if plan.is_i(t) else k_tx
+        out.extend((k, t) for k in range(limit))
+    return tuple(out)
+
+
+def gather_cells(tensor: torch.Tensor, layout: VideoLayout, cells: Iterable[Cell]) -> torch.Tensor:
+    """Concatenate the token slices of ``cells`` (layout order, no gaps)."""
+    return torch.cat([tensor[:, layout.token_slice(cell)] for cell in cells], dim=1)
+
+
+def gather_targets(bits_by_cell: dict[Cell, torch.Tensor], cells: Iterable[Cell]) -> torch.Tensor:
+    return torch.cat([bits_by_cell[cell] for cell in cells], dim=1)
+
+
+# ----------------------------------------------------------------------
+# metrics
+# ----------------------------------------------------------------------
+def step_metrics(
+    *,
+    logits: torch.Tensor,
+    bits: torch.Tensor,
+    layout: VideoLayout,
+    plan: IPPlan,
+    k_tx: int,
+    height: int,
+    width: int,
+    kv_tokens: int | None = None,
+    extra: dict | None = None,
+) -> dict[str, float]:
+    """Loss / accuracy / rate numbers for one step (all floats in bpp units)."""
+    bit_loss = bit_cross_entropy(logits, bits)  # (B, L, d)
+    token_loss = bit_loss.mean(dim=-1)  # (B, L)
+    loss = token_loss.mean()
+
+    pred = logits.reshape(*logits.shape[:2], -1, 2).argmax(dim=-1)
+    correct = (pred == bits.long()).float()
+    bit_acc = correct.mean()
+    token_acc = (correct.min(dim=-1).values > 0).float().mean()
+
+    # ideal rate of the transmitted set: -log2 p(y_true), no entropy coder
+    probs = torch.softmax(logits.reshape(*logits.shape[:2], -1, 2), dim=-1)
+    true_p = probs.gather(-1, bits.long().unsqueeze(-1)).squeeze(-1).clamp_min(1e-12)
+    neg_log2 = -torch.log2(true_p)  # (B, L, d)
+
+    keep = tx_cells(plan, layout, k_tx)
+    if not keep:
+        # k_tx = 0 with no I frame in the window: nothing is transmitted
+        tx_bits = neg_log2.new_zeros(())
+        tx_tokens = 0
+    elif keep == cells_of(layout):
+        tx_bits = neg_log2.sum()
+        tx_tokens = sum(layout.grid.cell_tokens(cell[0]) for cell in keep)
+    else:
+        tx_bits = gather_cells(neg_log2, layout, keep).sum()
+        tx_tokens = sum(layout.grid.cell_tokens(cell[0]) for cell in keep)
+    pixels = height * width * len(layout.frames)
+
+    out = {
+        "loss": float(loss),
+        "bit_acc": float(bit_acc),
+        "token_acc": float(token_acc),
+        "rate_bpp_ideal": float(tx_bits) / pixels,
+        "nominal_bits": float(tx_tokens * bits.shape[-1]),
+        "nominal_bpp": float(tx_tokens * bits.shape[-1]) / pixels,
+        "tx_tokens": float(tx_tokens),
+        "tokens": float(layout.num_tokens),
+        "k_tx": float(k_tx),
+        "frames": float(len(layout.frames)),
+    }
+    if kv_tokens is not None:
+        out["kv_tokens"] = float(kv_tokens)
+        out["kv_per_query_token"] = float(kv_tokens) / max(out["tokens"], 1.0)
+    if extra:
+        out.update({key: float(value) for key, value in extra.items()})
+    return out
+
+
+def gate_stats(module) -> dict[str, float]:
+    """Gate values and the ``||g·ref|| / ||same||`` ratio (PLAN §2.3)."""
+    out: dict[str, float] = {}
+    dense = getattr(module, "dense", None)
+    if dense is not None:
+        with torch.no_grad():
+            gate_s = torch.tanh(dense.alpha_s.detach())
+            gate_l = torch.tanh(dense.alpha_l.detach())
+        out["gate_short_absmax"] = float(gate_s.abs().max())
+        out["gate_long_absmax"] = float(gate_l.abs().max())
+        ratios = getattr(dense, "last_ratio", {}) or {}
+        if ratios:
+            out["ref_same_ratio_max"] = float(max(ratios.values()))
+            out["ref_same_ratio_mean"] = float(sum(ratios.values()) / len(ratios))
+    adapters = getattr(module, "adapters", None)
+    if adapters is not None:
+        with torch.no_grad():
+            gammas = [float(adapter.gamma.detach().abs().max()) for adapter in adapters.values()]
+        if gammas:
+            out["gamma_absmax"] = max(gammas)
+            out["gamma_mean"] = sum(gammas) / len(gammas)
+    return out
+
+
+def count_kv_tokens(grid: Grid, plan: IPPlan, geometry: str) -> int:
+    """KV token budget of one P frame (reported next to bpp, PLAN §2.6)."""
+    total = 0
+    for t in range(plan.frames):
+        if plan.is_i(t):
+            continue
+        for k in range(grid.num_scales):
+            slots = ref_slots(grid, plan, (k, t), geometry=geometry)
+            total += sum(grid.cell_tokens(slot.cell[0]) for slot in slots)
+    return total
+
+
+# ----------------------------------------------------------------------
+# trainable parameters
+# ----------------------------------------------------------------------
+NEW_PARAM_OWNERS = ("dense", "roles", "adapters", "e_time", "e_type", "e_start")
+
+
+def trainable_parameters(module, freeze_trunk: bool = True):
+    """New parameters only when ``freeze_trunk``; otherwise everything."""
+    if not freeze_trunk:
+        return [param for param in module.parameters() if param.requires_grad]
+    params = []
+    seen: set[int] = set()
+    for name in NEW_PARAM_OWNERS:
+        sub = getattr(module, name, None)
+        if sub is None:
+            continue
+        candidates = [sub] if isinstance(sub, torch.nn.Parameter) else list(sub.parameters())
+        for param in candidates:
+            if not param.requires_grad or id(param) in seen:
+                continue
+            seen.add(id(param))
+            params.append(param)
+    if not params:
+        raise RuntimeError("no trainable parameters found; check the module layout")
+    return params
+
+
+# ----------------------------------------------------------------------
+# loop
+# ----------------------------------------------------------------------
+def sample_window(plan: IPPlan, cfg: TrainConfig, generator) -> tuple[int, ...]:
+    width = min(cfg.window, plan.p_per_gop)
+    start = plan.sample_start(width, generator)
+    return plan.window_at(start, width)
+
+
+def sample_k_tx(cfg: TrainConfig, generator) -> int:
+    if len(cfg.k_tx_choices) == 1:
+        return int(cfg.k_tx_choices[0])
+    index = int(torch.randint(0, len(cfg.k_tx_choices), (1,), generator=generator).item())
+    return int(cfg.k_tx_choices[index])
+
+
+def run(
+    module,
+    codes: ClipCodes,
+    text,
+    plan: IPPlan,
+    grid: Grid,
+    cfg: TrainConfig,
+    out_dir: str,
+    *,
+    height: int,
+    width: int,
+    optimizer=None,
+    device: str = "cuda",
+    log_fn: Callable[[dict], None] | None = None,
+) -> list[dict]:
+    """Train ``module`` for ``cfg.steps`` steps; append metrics to ``out_dir``."""
+    os.makedirs(out_dir, exist_ok=True)
+    metrics_path = os.path.join(out_dir, "metrics.jsonl")
+    generator = torch.Generator().manual_seed(cfg.seed)
+
+    params = trainable_parameters(module, freeze_trunk=cfg.freeze_trunk)
+    optimizer = optimizer or torch.optim.AdamW(
+        params, lr=cfg.lr, weight_decay=cfg.weight_decay
+    )
+    kv_tokens = count_kv_tokens(grid, plan, cfg.geometry)
+    history: list[dict] = []
+
+    for step in range(cfg.steps):
+        started = time.time()
+        window = sample_window(plan, cfg, generator)
+        k_tx = sample_k_tx(cfg, generator)
+
+        prefix = tuple(range(0, window[0])) if window[0] > 0 else ()
+        logits, _hidden, layout = module.forward_window(
+            codes, text, frames=window, prefix=prefix
+        )
+        bits = gather_targets(codes.bits_by_cell, cells_of(layout))
+
+        if cfg.loss_on_tx_only:
+            keep = tx_cells(plan, layout, k_tx)
+            if not keep:
+                raise ValueError(
+                    "loss_on_tx_only with an empty transmitted set; widen k_tx_choices"
+                )
+            loss_bits = bit_cross_entropy(gather_cells(logits, layout, keep), gather_targets(codes.bits_by_cell, keep))
+            loss = loss_bits.mean(dim=-1).mean()
+        else:
+            loss = bit_cross_entropy(logits, bits).mean(dim=-1).mean()
+
+        if not torch.isfinite(loss):
+            raise FloatingPointError(f"non-finite loss at step {step}: {loss}")
+
+        optimizer.zero_grad(set_to_none=True)
+        loss.backward()
+        grad_norm = torch.nn.utils.clip_grad_norm_(params, cfg.grad_clip)
+        optimizer.step()
+
+        metrics = step_metrics(
+            logits=logits.detach(),
+            bits=bits,
+            layout=layout,
+            plan=plan,
+            k_tx=k_tx,
+            height=height,
+            width=width,
+            kv_tokens=kv_tokens,
+            extra={"grad_norm": float(grad_norm), "step_time_s": time.time() - started},
+        )
+        metrics.update(gate_stats(module))
+        metrics["step"] = step
+        history.append(metrics)
+
+        if log_fn is not None:
+            log_fn(metrics)
+        if step % cfg.log_every == 0:
+            with open(metrics_path, "a", encoding="utf-8") as handle:
+                handle.write(json.dumps(metrics, ensure_ascii=False) + "\n")
+
+    return history
+
+
+# ----------------------------------------------------------------------
+# cluster entry (needs VAE + weights + frames; not covered by unit tests)
+# ----------------------------------------------------------------------
+def _load_images(path: str, height: int, width: int, device: str) -> torch.Tensor:
+    """Read a frame folder (``docs/DATA.md``: ``im000.png ...``) -> (1,T,3,H,W)."""
+    import cv2
+    import glob
+
+    files = sorted(glob.glob(os.path.join(path, "*.png")) + glob.glob(os.path.join(path, "*.jpg")))
+    if not files:
+        raise FileNotFoundError(f"no frames in {path}")
+    frames = []
+    for file in files:
+        image = cv2.imread(file)
+        if image is None:
+            raise IOError(f"cannot read {file}")
+        image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+        image = cv2.resize(image, (width, height), interpolation=cv2.INTER_AREA)
+        tensor = torch.from_numpy(image).permute(2, 0, 1).float() / 127.5 - 1.0
+        frames.append(tensor)
+    return torch.stack(frames).unsqueeze(0).to(device)
+
+
+def main(argv=None) -> int:  # pragma: no cover - cluster only
+    import argparse
+
+    from .infinity_trunk import TemporalInfinity, null_label, prepare_text
+    from .resolution import H_DIV_W_169, register_169, scales_for
+    from .token import encode_clip, scale_schedule
+
+    parser = argparse.ArgumentParser(description="v2 temporal AR probe")
+    parser.add_argument("--frames-dir", required=True, help="folder of im000.png ...")
+    parser.add_argument("--pn", default="0.25M")
+    parser.add_argument("--frames", type=int, default=None, help="clip length (default: all)")
+    parser.add_argument("--window", type=int, default=9)
+    parser.add_argument("--steps", type=int, default=20)
+    parser.add_argument("--lr", type=float, default=1e-5)
+    parser.add_argument("--k-tx", default="0,2,4")
+    parser.add_argument("--geometry", default="ben", choices=["a2", "ben"])
+    parser.add_argument("--out", required=True)
+    parser.add_argument("--h", type=int, default=None)
+    parser.add_argument("--w", type=int, default=None)
+    parser.add_argument("--model-args", default="{}")
+    parser.add_argument("--t5", default=None)
+    args = parser.parse_args(argv)
+
+    register_169()
+    schedule = scales_for(args.pn, H_DIV_W_169)
+    height, width = (args.h, args.w) if args.h and args.w else (
+        schedule[-1][1] * 16,
+        schedule[-1][2] * 16,
+    )
+
+    from tools import run_infinity
+
+    namespace = argparse.Namespace(**json.loads(args.model_args))
+    _tok, _enc = run_infinity.load_tokenizer(t5_path=args.t5)
+    vae = run_infinity.load_visual_tokenizer(namespace)
+    model = run_infinity.load_transformer(vae, namespace)
+    model.cond_drop_rate = 0.0
+
+    from .grid import Grid, Scale
+
+    grid = Grid(
+        scales=tuple(Scale(i, h, w) for i, (_, h, w) in enumerate(schedule)),
+        frames=args.frames or len(os.listdir(args.frames_dir)),
+    )
+    from .ip import IPPlan
+
+    plan = IPPlan(frames=grid.frames, num_scales=grid.num_scales, k_tx=int(args.k_tx.split(",")[0]))
+
+    images = _load_images(args.frames_dir, height, width, "cuda")[:, : grid.frames]
+    with torch.no_grad():
+        raws = []
+        for t in range(images.shape[1]):
+            raw = vae.encode_for_raw_features(images[:, t], scale_schedule=scale_schedule(grid))[0]
+            raws.append(raw.squeeze(2) if raw.dim() == 5 else raw)
+        codes = encode_clip(vae.quantizer, torch.stack(raws, dim=1), scale_schedule(grid))
+
+    module = TemporalInfinity(model, grid=grid, plan=plan, geometry=args.geometry)
+    print(json.dumps(module.self_check(), indent=2, default=str))
+    label = null_label(model, 1)
+    text = prepare_text(model, label)
+    cfg = TrainConfig(
+        steps=args.steps,
+        window=args.window,
+        lr=args.lr,
+        k_tx_choices=tuple(int(x) for x in args.k_tx.split(",")),
+        geometry=args.geometry,
+    )
+    history = run(
+        module,
+        codes,
+        text,
+        plan,
+        grid,
+        cfg,
+        args.out,
+        height=height,
+        width=width,
+        log_fn=lambda metrics: print(json.dumps(metrics, ensure_ascii=False)),
+    )
+    print(f"[train] {len(history)} steps, metrics at {args.out}/metrics.jsonl")
+    return 0
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(main())

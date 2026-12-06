@@ -50,9 +50,11 @@ from .model import (
     install_adapter_hooks,
     run_blocks,
 )
+from .infinity_trunk import TemporalInfinity, TemporalAttn, null_label, prepare_text
 from .protocol import Bitstream, Decoder, Encoder, Header, RawBitCoder
 from .temporal import DenseTemporal, RefKV, RefRoles, TemporalAdapter, refs_from_slots
 from .token import ClipCodes, bits_to_codes, codesum_at, encode_clip, encode_frame, scale_schedule
+from .train import TrainConfig, bit_cross_entropy, run, step_metrics
 from .mask import TokenLayout, cell_adjacency, token_mask, token_mask_mod
 from .resolution import H_DIV_W_169, LATENT_HW_169, register_169
 from .slots import Slot, a2_slots, ben_slots, kv_tokens, ref_slots
@@ -116,6 +118,14 @@ __all__ = [
     "Encoder",
     "Decoder",
     "RawBitCoder",
+    "TemporalInfinity",
+    "TemporalAttn",
+    "prepare_text",
+    "null_label",
+    "TrainConfig",
+    "bit_cross_entropy",
+    "step_metrics",
+    "run",
     "Slot",
     "ref_slots",
     "a2_slots",

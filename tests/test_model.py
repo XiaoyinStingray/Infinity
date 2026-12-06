@@ -227,3 +227,32 @@ def test_install_returns_handles_and_cell_slices_align() -> None:
     stacked = stack_cells(x, layout, cells)
     assert stacked.shape[1] == sum(grid.cell_tokens(k) for k, _ in cells)
     assert torch.equal(cell_hidden(x, layout, cells[0]), x[:, layout.token_slice(cells[0])])
+
+
+def test_reference_outside_the_window_requires_the_prefix_cache() -> None:
+    """D2: the window's refs to frames before it must come from the cache."""
+    from wavear.model import AdapterStep, apply_adapters
+    from wavear.slots import ref_slots
+    from wavear.temporal import TemporalAdapter
+
+    grid, plan, embed, dense, adapters, blocks, inputs, sos = build_case()
+    window = (2,)  # a P frame whose short ref (1) and long ref (0) are outside
+    layout = VideoLayout.build(grid, plan, frames=window)
+    adapter = TemporalAdapter(dim=C, num_heads=2)
+    with torch.no_grad():
+        adapter.gamma.fill_(0.5)  # otherwise gamma=0 makes the adapter a no-op
+    adapters = {0: adapter}
+    step = AdapterStep.for_frames(grid, plan, layout, window)
+    h = torch.randn(1, layout.num_tokens, C)
+
+    with pytest.raises(KeyError, match="prefix"):
+        apply_adapters(0, h, step, adapters, layout)
+
+    cache: dict = {0: {}}
+    for k in range(grid.num_scales):
+        for slot in ref_slots(grid, plan, (k, window[0])):
+            cache[0].setdefault(slot.cell, torch.zeros(1, grid.cell_tokens(slot.cell[0]), C))
+    step.cache = cache
+    out = apply_adapters(0, h, step, adapters, layout)
+    assert out.shape == h.shape
+    assert not torch.equal(out, h), "with a cache the adapter must actually run"

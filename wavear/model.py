@@ -200,6 +200,12 @@ def apply_adapters(
             if step.cache is not None:
                 hidden = step.cache.get(layer, {}).get(slot.cell)
             if hidden is None:
+                if slot.cell not in layout.ranges:
+                    raise KeyError(
+                        f"reference {slot.cell} of {cell} is neither in the window "
+                        f"{layout.frames} nor in the adapter cache; run the prefix "
+                        "frames through build_prefix_cache first (D2)"
+                    )
                 hidden = h[:, layout.token_slice(slot.cell)]
             refs.append(RefKV(hidden=hidden, slot=slot))
         q = h[:, layout.token_slice(cell)]

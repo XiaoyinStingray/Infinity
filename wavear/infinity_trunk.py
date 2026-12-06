@@ -290,6 +290,30 @@ class TemporalInfinity(nn.Module):
     # ------------------------------------------------------------------
     # forward
     # ------------------------------------------------------------------
+    @torch.no_grad()
+    def build_prefix_cache(self, codes: ClipCodes, text: TextCtx, frames) -> dict:
+        """Run the frames before the window and cache their layer-l hidden.
+
+        D2: the I frame and the P frames ahead of the window feed the adapter
+        K/V of the window, detached.  Each prefix frame is a one-frame window
+        with the growing cache, so the cached values are exactly what the fused
+        forward would see (pre-adapter hidden, see walkthrough in model.py).
+        """
+        cache: dict = {}
+        for t in tuple(frames):
+            layout = VideoLayout.build(self.grid, self.plan, (t,))
+            dtype = codes.q_by_cell[(0, t)].dtype
+            batch = codes.q_by_cell[(0, t)].shape[0]
+            x = assemble_input(
+                layout,
+                self.dense,
+                self.cell_inputs(codes, layout, batch, dtype, "cuda"),
+                embed=self.embed,
+                sos=text.sos,
+            )
+            self.forward_from_x(x, layout, text, cache=cache)
+        return cache
+
     def forward_window(
         self,
         codes: ClipCodes,
@@ -297,6 +321,7 @@ class TemporalInfinity(nn.Module):
         *,
         frames: tuple[int, ...] | None = None,
         cache: dict | None = None,
+        prefix: tuple[int, ...] | None = None,
     ):
         """Run one window (training) in a single sequence.
 
@@ -304,6 +329,8 @@ class TemporalInfinity(nn.Module):
         to slice cells out of ``logits`` / ``hidden``.
         """
         layout = VideoLayout.build(self.grid, self.plan, frames)
+        if cache is None and prefix:
+            cache = self.build_prefix_cache(codes, text, prefix)
         batch = next(iter(codes.q_by_cell.values())).shape[0]
         dtype = codes.q_by_cell[(0, 0)].dtype
         inputs = self.cell_inputs(codes, layout, batch, dtype, "cuda")
