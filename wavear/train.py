@@ -414,6 +414,13 @@ def run(
             with open(metrics_path, "a", encoding="utf-8") as handle:
                 handle.write(json.dumps(metrics, ensure_ascii=False) + "\n")
 
+        if is_main and save_dir and (step + 1) in milestones:
+            from .infinity_trunk import save_new_parameters
+
+            path = os.path.join(save_dir, f"ckpt_step{step + 1}.pth")
+            save_new_parameters(core_module(module), path, extra=asdict(cfg))
+            print(f"[train] milestone checkpoint step {step + 1} -> {path}")
+
     if is_main and save_path:
         from .infinity_trunk import save_new_parameters
 
