@@ -21,7 +21,6 @@ STEPS="${STEPS:-2000}"
 K_TX="${K_TX:-0,2,4,6}"
 GEOMETRY="${GEOMETRY:-ben}"
 LR="${LR:-1e-4}"
-SAVE_EVERY="${SAVE_EVERY:-250}"
 MAX_MINUTES="${MAX_MINUTES:-660}"
 SPLIT_FILE="${SPLIT_FILE:-${EXP}/progvc720_split.json}"
 DATASET_ROOT="${DATASET_ROOT:-/gdata1/zhaojy/datasets/progvc720}"
@@ -32,7 +31,7 @@ RESUME="${RESUME:-}"
 {
   echo "run_id=${RUN_ID}"
   echo "pn=${PN} frames=${FRAMES} window=${WINDOW} steps=${STEPS} k_tx=${K_TX}"
-  echo "lr=${LR} save_every=${SAVE_EVERY} max_minutes=${MAX_MINUTES} nproc=${NPROC}"
+  echo "lr=${LR} max_minutes=${MAX_MINUTES} nproc=${NPROC} (milestone ckpt: steps/4, /2, all)"
   echo "split=${SPLIT_FILE} root=${DATASET_ROOT}"
   echo "host=$(hostname)"; date
   nvidia-smi --query-gpu=index,name,memory.total --format=csv,noheader || true
@@ -50,11 +49,9 @@ COMMON=(
   --k-tx "${K_TX}"
   --geometry "${GEOMETRY}"
   --checkpoint-blocks
-  --save-every "${SAVE_EVERY}"
   --max-minutes "${MAX_MINUTES}"
   --out "${RUN_DIR}"
   --model-args-file "${MODEL_ARGS_FILE}"
-  --save "${RUN_DIR}/new_params.pt"
 )
 [ -n "${RESUME}" ] && COMMON+=(--resume "${RESUME}")
 

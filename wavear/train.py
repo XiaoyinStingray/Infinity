@@ -316,6 +316,8 @@ def run(
     checks: bool = True,
     save_every: int = 0,
     max_minutes: float = 0.0,
+    milestones: tuple[int, ...] = (),
+    save_dir: str | None = None,
 ) -> list[dict]:
     """Train ``module`` for ``cfg.steps`` steps; append metrics to ``out_dir``.
 
@@ -498,7 +500,9 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
     parser.add_argument("--dataset-root", default=None, help="progvc720 root (freeze split)")
     parser.add_argument("--ffmpeg", default="/gdata1/zhaojy/tools/ffmpeg/ffmpeg")
     parser.add_argument("--clip-frames", type=int, default=81, help="frames per source clip")
-    parser.add_argument("--save-every", type=int, default=0)
+    parser.add_argument("--save-every", type=int, default=0, help="debug: periodic ckpt")
+    parser.add_argument("--milestones", default=None,
+                        help="comma list; default = steps/4, steps/2, steps (§7.8)")
     parser.add_argument("--max-minutes", type=float, default=0.0)
     parser.add_argument("--dry-run", action="store_true",
                         help="load everything, encode one clip, exit before the first forward")
@@ -668,6 +672,14 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
         fixed_start=args.fixed_start,
     )
 
+    if args.milestones:
+        milestones = tuple(int(x) for x in args.milestones.split(",") if x.strip())
+    else:
+        steps = args.steps
+        milestones = tuple(sorted({max(1, steps // 4), max(1, steps // 2), steps}))
+    if is_main:
+        print(f"[train] milestone checkpoints at {milestones}")
+
     optimizer = None
     forward_call = None
     if world > 1:
@@ -693,6 +705,8 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
         forward_call=forward_call,
         save_path=args.save,
         save_every=args.save_every,
+        milestones=milestones,
+        save_dir=args.out,
         max_minutes=args.max_minutes,
         log_fn=(lambda metrics: print(json.dumps(metrics, ensure_ascii=False)))
         if is_main
