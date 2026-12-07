@@ -132,10 +132,6 @@ class LoadReport:
         }
 
 
-#: buffers that are constants derived from ``codebook_dim`` and may legitimately
-#: be absent from an older checkpoint (``BSQ`` registers ``mask``).
-_ALLOWED_MISSING = ("quantizer.lfq.mask",)
-
 #: checkpoint tensors that do not belong to the inference ``AutoEncoder``.
 #: The official VAE training state ships its VGG perceptual loss next to the
 #: encoder/decoder; the discriminator and optimizer state live at the top level.
@@ -185,7 +181,15 @@ def load_vae_2d(
 
     present = set(model.state_dict())
     loaded = set(loaded_keys)
-    missing = tuple(sorted(present - loaded))
+
+    def alias(key: str) -> str:
+        # ``AutoEncoder`` registers ``self.quantize = self.quantizer``; the
+        # state dict lists the same buffer twice.  Only ``quantizer.*`` is in
+        # the checkpoint.
+        return "quantizer." + key[len("quantize.") :] if key.startswith("quantize.") else key
+
+    missing_all = {k for k in present - loaded if alias(k) not in loaded}
+    missing = tuple(sorted(missing_all))
     allowed = tuple(k for k in missing if k in _ALLOWED_MISSING)
     missing = tuple(k for k in missing if k not in _ALLOWED_MISSING)
     leftover_keys = tuple(sorted(leftover))
