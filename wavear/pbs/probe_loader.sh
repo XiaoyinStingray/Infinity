@@ -43,7 +43,7 @@ print(f"[loader] decode: {tuple(frames.shape)} {frames.dtype} in {time.time()-t:
 
 t = time.time()
 images = frames_to_float(frames, "cuda")
-vae = load_vae(json.load(open(f"{os.path.dirname(__file__)}/model_args_vae_only.json"))["vae_path"])
+vae = load_vae(json.load(open("/ghome/zhaojy/tasks/Infinity/wavear/pbs/model_args_vae_only.json"))["vae_path"])
 print(f"[loader] vae loaded in {time.time()-t:.1f}s")
 
 t = time.time()
