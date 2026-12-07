@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 
 import torch
@@ -87,9 +88,12 @@ def _load(args):
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--step", default="register",
-                        choices=["register", "selfcheck", "iframe", "longclip"])
+                        choices=["register", "selfcheck", "iframe", "longclip", "acc"])
     parser.add_argument("--random", action="store_true", help="random small trunk")
     parser.add_argument("--model-type", default="infinity_layer12_po2")
+    parser.add_argument("--split-file", default="/gdata1/zhaojy/exp/ProjectInfinity/progvc720_split.json")
+    parser.add_argument("--ffmpeg", default="/gdata1/zhaojy/tools/ffmpeg/ffmpeg")
+    parser.add_argument("--clip-frames", type=int, default=81)
     parser.add_argument("--pn", default="0.25M")
     parser.add_argument("--frames", type=int, default=3)
     parser.add_argument("--gop", type=int, default=None)
@@ -130,6 +134,39 @@ def main(argv=None) -> int:
     for key, value in info.items():
         print(f"[selfcheck] {key} = {value}")
     if args.step == "selfcheck":
+        return 0
+
+    if args.step == "acc":
+        # Is the (correctly loaded) frozen 2B actually good on this data?
+        # Runs one real I frame and reports per-scale bit accuracy.  A random
+        # block stack gives 50% here, which is how the key-mismatch bug showed.
+        from .data import ClipSampler, decode_clip, frames_to_float, load_split
+        from .layout import VideoLayout
+        from .token import ClipCodes, encode_clip, scale_schedule as sched_fn
+
+        split = load_split(args.split_file)
+        split.setdefault("clip_frames", args.clip_frames)
+        sampler = ClipSampler(split, "train", frames=args.frames, seed=0)
+        clip, start = sampler.sample()
+        frames_u8 = decode_clip(clip, args.frames, start, ffmpeg=args.ffmpeg)
+        with torch.no_grad():
+            raws = []
+            for t in range(frames_u8.shape[0]):
+                raw = vae.encode_for_raw_features(
+                    frames_to_float(frames_u8, "cuda")[:, t], scale_schedule=sched_fn(grid)
+                )[0]
+                raws.append(raw.squeeze(2) if raw.dim() == 5 else raw)
+            codes = encode_clip(vae.quantizer, torch.stack(raws, dim=1), sched_fn(grid))
+        label = null_label(model, 1)
+        text = prepare_text(model, label)
+        logits, _, layout = temporal.forward_window(codes, text, frames=(0,), per_frame=False)
+        print(f"[acc] clip={os.path.basename(clip)} start={start} tokens={layout.num_tokens}")
+        for k in range(grid.num_scales):
+            sl = layout.token_slice((k, 0))
+            lg = logits[:, sl].reshape(1, -1, 32, 2)
+            bt = codes.bits_by_cell[(k, 0)].reshape(1, -1, 32)
+            acc = (lg.argmax(-1) == bt.long()).float().mean().item()
+            print(f"[acc] scale {k:2d}  N={sl.stop - sl.start:5d}  bit_acc={acc:.3f}")
         return 0
 
     if args.step == "longclip":
