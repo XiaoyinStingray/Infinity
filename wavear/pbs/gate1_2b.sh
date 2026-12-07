@@ -11,5 +11,4 @@ export PYTHONPATH="${REPO}:${PYTHONPATH:-}"
 export CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-0}
 /opt/conda/bin/python3 -u -m wavear.g121_check \
   --step iframe --pn "${PN:-0.06M}" \
-  --model-args-file "${REPO}/wavear/pbs/model_args_2b.json" 2>&1 | \
-  grep -vE "^(  |\[Loading|\[create|\[you|\[constructor|\[the|==)" | tail -30
+  --model-args-file "${REPO}/wavear/pbs/model_args_2b.json" 2>&1 | tail -45
