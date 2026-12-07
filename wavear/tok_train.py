@@ -536,6 +536,11 @@ def main(argv: Iterable[str] | None = None) -> int:
         if args.dry_run:
             break
 
+    if args.dry_run:
+        say("dry-run: skipping final validation")
+        log.close()
+        return 0
+
     # final validation (bits-only), fixed val clips
     val_rows = []
     val_frames = max(1, min(args.eval_frames, total_frames))
