@@ -79,6 +79,27 @@ def inflate_args(args2d, *, use_checkpoint: bool = True):
     return args
 
 
+def set_temporal_chunk(model: nn.Module, chunk: int) -> int:
+    """Limit the temporal chunk of every 3D ``Conv`` (cuDNN workspace fix).
+
+    ``infinity.models.bsq_vae.conv.Conv`` already processes the temporal axis
+    in ``slice_seq_len`` chunks with causal context.  The default 17 makes a
+    W=8 clip one chunk, and cuDNN may pick an algorithm with a >100 GiB
+    workspace at 720p.  A small chunk is mathematically identical and keeps
+    the workspace at the W=2 scale.  Returns the number of modules patched.
+    """
+    from infinity.models.bsq_vae.conv import Conv
+
+    if chunk < 1:
+        raise ValueError(f"temporal chunk must be >= 1, got {chunk}")
+    patched = 0
+    for module in model.modules():
+        if isinstance(module, Conv) and getattr(module, "cnn_type", None) == "3d":
+            module.slice_seq_len = int(chunk)
+            patched += 1
+    return patched
+
+
 def build_vae_3d(args3d, *, trainable: bool = True) -> nn.Module:
     """Build the inflated model **without** weights (call :func:`load_inflated`)."""
     from infinity.models.bsq_vae.flux_vqgan import AutoEncoder

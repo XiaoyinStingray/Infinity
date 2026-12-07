@@ -7,6 +7,7 @@ import torch
 
 from wavear.tok_inflate import (
     build_vae_3d,
+    set_temporal_chunk,
     causal_check,
     i_frame_equivalence,
     inflate_args,
@@ -94,3 +95,19 @@ def test_inflated_encoder_still_takes_a_clip() -> None:
         codes, _ = quantize_latents(vae3d, latents, TINY_SCHEDULE)
     assert latents.shape == (1, 8, 3, 4, 4)
     assert set(codes.q_by_cell) == {(k, t) for k in range(3) for t in range(3)}
+
+
+def test_temporal_chunk_is_equivalent() -> None:
+    """Chunking the 3D conv temporal axis must not change the output."""
+    _, vae3d, _ = tiny_pair()
+    frames = rand_frames(batch=1, frames=4)
+    z = torch.randn(1, 8, 4, 4, 4)
+    with torch.no_grad():
+        ref_h = vae3d.encoder(frames)
+        ref_y = vae3d.decoder(z)
+        patched = set_temporal_chunk(vae3d, 2)
+        got_h = vae3d.encoder(frames)
+        got_y = vae3d.decoder(z)
+    assert patched > 0
+    assert torch.allclose(ref_h, got_h, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(ref_y, got_y, atol=1e-5, rtol=1e-5)

@@ -20,6 +20,7 @@ ARGS=(
   --lr-min "${LR_MIN:-1e-6}"
   --warmup "${WARMUP:-200}"
   --amp "${AMP:-bf16}"
+  --temporal-chunk "${TEMPORAL_CHUNK:-2}"
   --rec "${REC:-1.0}"
   --perc "${PERC:-0.1}"
   --temporal-l1 "${TEMPORAL_L1:-0.5}"

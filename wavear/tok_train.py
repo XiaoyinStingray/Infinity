@@ -25,7 +25,7 @@ import numpy as np
 import torch
 
 from .data import ClipSampler, decode_clip, frames_to_float, load_split
-from .tok_inflate import build_vae_3d, inflate_args, load_inflated
+from .tok_inflate import build_vae_3d, inflate_args, load_inflated, set_temporal_chunk
 from .tok_loss import (
     entropy_loss,
     gop_pair_mask,
@@ -423,6 +423,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--lr-min", type=float, default=1e-6)
     parser.add_argument("--warmup", type=int, default=200)
     parser.add_argument("--amp", choices=("bf16", "fp32"), default="bf16")
+    parser.add_argument("--temporal-chunk", type=int, default=2,
+                        help="3D conv temporal chunk (cuDNN workspace); 2 = W=2-like")
     parser.add_argument("--rec", type=float, default=1.0)
     parser.add_argument("--perc", type=float, default=0.0)
     parser.add_argument("--temporal-l1", type=float, default=0.0)
@@ -518,7 +520,9 @@ def main(argv: Iterable[str] | None = None) -> int:
     args3d = inflate_args(vae2d.args, use_checkpoint=True)
     vae3d = build_vae_3d(args3d, trainable=True).to(args.device)
     inflate = load_inflated(vae2d, vae3d)
-    say(json.dumps({"load": report.as_dict(), "inflate": inflate.as_dict()}))
+    n_chunk = set_temporal_chunk(vae3d, args.temporal_chunk)
+    say(json.dumps({"load": report.as_dict(), "inflate": inflate.as_dict(),
+                    "temporal_chunk": args.temporal_chunk, "conv3d_patched": n_chunk}))
 
     dists = try_dists(args.device)
 
