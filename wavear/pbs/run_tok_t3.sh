@@ -28,6 +28,7 @@ ARGS=(
   --temporal-latent "${TEMPORAL_LATENT:-0.0}"
   --entropy "${ENTROPY:-0.0}"
   --eval-frames "${EVAL_FRAMES:-8}"
+  --val-every "${VAL_EVERY:-250}"
   --max-minutes "${MAX_MINUTES:-660}"
   --seed "${SEED:-0}"
 )
