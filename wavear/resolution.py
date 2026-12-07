@@ -96,6 +96,22 @@ def register_169(pns: Iterable[str] | None = None) -> float:
     bucket = dr.dynamic_resolution_h_w.setdefault(H_DIV_W_169, {})
     for pn in pns:
         bucket.setdefault(pn, entry_169(pn))
+
+    # ``h_div_w_templates`` is a numpy copy made at import time; without it
+    # ``compile_flex_attn`` maps 0.5625 to 0.5 via argmin and silently builds
+    # block masks for the wrong ladder.  Patch every module that bound the name.
+    import sys
+
+    import numpy as np
+
+    templates = dr.h_div_w_templates
+    if not bool(np.isclose(templates, H_DIV_W_169).any()):
+        templates = np.append(templates, H_DIV_W_169)
+    dr.h_div_w_templates = templates
+    for name in ("infinity.models.infinity", "infinity.utils.arg_util"):
+        module = sys.modules.get(name)
+        if module is not None and hasattr(module, "h_div_w_templates"):
+            module.h_div_w_templates = templates
     return H_DIV_W_169
 
 

@@ -563,6 +563,13 @@ class TemporalInfinity(nn.Module):
                 dtype=x_stock.dtype
             )
 
+        # the stock path needs both the tiled RoPE key and an attn_fn for this
+        # exact schedule (compile_flex_attn snaps train_h_div_w_list through
+        # h_div_w_templates, which does not know 0.5625)
+        self.register_rope(layout)
+        key = tuple(schedule)
+        if key not in self.model.attn_fn_compile_dict:
+            self.model.attn_fn_compile_dict[key] = self.build_attn(layout, batch)
         logits_stock = self.model(label, x_wo_prefix, schedule)
         logits_ours, _, _ = self.forward_from_x(x_ours, layout, text)
         return {
