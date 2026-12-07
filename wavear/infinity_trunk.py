@@ -219,6 +219,7 @@ class TemporalInfinity(nn.Module):
         geometry: str = "ben",
         adapter_layers: tuple[int, ...] | None = None,
         adapter_every: int = 4,
+        checkpoint_blocks: bool = False,
     ) -> None:
         super().__init__()
         self.model = model
@@ -240,6 +241,7 @@ class TemporalInfinity(nn.Module):
         if not adapter_layers:
             raise ValueError("at least one adapter layer is required")
         self.bf16 = bool(getattr(model, "_wavear_bf16", False))
+        self.checkpoint_blocks = checkpoint_blocks
         self.adapter_layers = tuple(sorted(adapter_layers))
         max_dt = max(plan.etime_size, 1)
         self.adapters = nn.ModuleDict(
@@ -473,9 +475,14 @@ class TemporalInfinity(nn.Module):
         ca_kv = text.ca_kv
 
         with self.autocast(), adapter_hooks(blocks, self._adapter_by_layer, step, layout):
-            h = x
-            for block in blocks:
-                h = call_block(block, h, cond, ca_kv, attn, schedule, rope)
+            h = run_blocks(
+                x,
+                blocks,
+                step_fn=lambda block, tensor: call_block(
+                    block, tensor, cond, ca_kv, attn, schedule, rope
+                ),
+                checkpoint_blocks=self.checkpoint_blocks,
+            )
         logits = self.model.get_logits(h, text.cond_BD)
         return logits, h, layout
 

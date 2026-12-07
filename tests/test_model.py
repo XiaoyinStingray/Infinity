@@ -256,3 +256,23 @@ def test_reference_outside_the_window_requires_the_prefix_cache() -> None:
     out = apply_adapters(0, h, step, adapters, layout)
     assert out.shape == h.shape
     assert not torch.equal(out, h), "with a cache the adapter must actually run"
+
+
+def test_checkpointed_blocks_match_and_backward() -> None:
+    """720p needs per-block checkpointing; it must not change the result."""
+    from wavear.model import run_blocks
+
+    torch.manual_seed(0)
+    blocks = [nn.Linear(C, C) for _ in range(4)]
+    for block in blocks:
+        nn.init.normal_(block.weight, std=0.1)
+    x = torch.randn(1, 6, C, requires_grad=True)
+
+    plain = run_blocks(x, blocks)
+    x2 = x.detach().clone().requires_grad_(True)
+    ckpt = run_blocks(x2, blocks, checkpoint_blocks=True)
+    assert torch.allclose(plain, ckpt, atol=1e-6)
+
+    plain.sum().backward()
+    ckpt.sum().backward()
+    assert torch.allclose(x.grad, x2.grad, atol=1e-6)

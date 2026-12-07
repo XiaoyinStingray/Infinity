@@ -504,6 +504,8 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
                         help="Gate-0 end-to-end gradient check: also train the trunk")
     parser.add_argument("--fixed-start", type=int, default=None,
                         help="pin the window start (single-batch overfit)")
+    parser.add_argument("--checkpoint-blocks", action="store_true",
+                        help="gradient checkpointing per block (needed for 720p)")
     parser.add_argument("--train-head", action="store_true",
                         help="Gate 0: unfreeze only the head (stable overfit)")
     args = parser.parse_args(argv)
@@ -555,7 +557,13 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
             sub = getattr(model, module_name, None)
             if sub is not None:
                 sub.requires_grad_(True)
-    module = TemporalInfinity(model, grid=grid, plan=plan, geometry=args.geometry).to("cuda")
+    module = TemporalInfinity(
+        model,
+        grid=grid,
+        plan=plan,
+        geometry=args.geometry,
+        checkpoint_blocks=args.checkpoint_blocks,
+    ).to("cuda")
     print(f"[train] new params: {sum(p.numel() for p in module.parameters() if p.requires_grad):,}")
     if args.resume:
         report = load_new_parameters(module, args.resume)

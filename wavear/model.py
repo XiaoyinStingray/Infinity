@@ -286,9 +286,25 @@ class adapter_hooks:  # noqa: N801 - context manager
         self._handles = None
 
 
-def run_blocks(h: torch.Tensor, blocks: Iterable[Callable[[torch.Tensor], torch.Tensor]]):
+def run_blocks(
+    h: torch.Tensor,
+    blocks: Iterable,
+    *,
+    step_fn: Callable | None = None,
+    checkpoint_blocks: bool = False,
+):
+    """Run the block stack, optionally checkpointing each block.
+
+    ``step_fn(block, h) -> h`` defaults to ``block(h)``; the Infinity wrapper
+    passes a closure with the frozen kwargs.  Checkpointing is what makes a
+    720p window fit in 80G: without it every layer keeps its activations.
+    """
+    step = step_fn or (lambda block, tensor: block(tensor))
     for block in blocks:
-        h = block(h)
+        if checkpoint_blocks and torch.is_grad_enabled() and h.requires_grad:
+            h = torch.utils.checkpoint.checkpoint(step, block, h, use_reentrant=False)
+        else:
+            h = step(block, h)
     return h
 
 
