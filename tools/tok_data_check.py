@@ -97,6 +97,8 @@ def main(argv=None) -> int:
 
 
 def _overlap(split: dict, test_list: str | None) -> dict:
+    from wavear.data import find_overlap, list_test_files
+
     if not test_list:
         return {"overlap": "not_checked", "overlap_count": 0}
     root = Path(test_list)
