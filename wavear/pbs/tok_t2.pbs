@@ -14,5 +14,5 @@ mkdir -p /gdata1/zhaojy/exp/ProjectInfinity/logs
 
 startdocker -P /ghome/zhaojy -D /gdata1/zhaojy/ \
   -u "--shm-size 32G -e HOME=/gdata1/zhaojy -e USER=zhaojy -e LOGNAME=zhaojy -e TORCH_EXTENSIONS_DIR=/gdata1/zhaojy/.cache/torch_extensions" \
-  -c "bash /ghome/zhaojy/tasks/Infinity/wavear/pbs/run_tok_t2.sh" \
+  -c "bash $PBS_O_WORKDIR/wavear/pbs/run_tok_t2.sh" \
   bit:5000/xiongzw_py310_torch26

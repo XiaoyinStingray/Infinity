@@ -37,6 +37,8 @@ def get_args(argv=None):
     p.add_argument("--frames", default="1,8,33")
     p.add_argument("--step-frames", type=int, default=8)
     p.add_argument("--i-period", type=int, default=4)
+    p.add_argument("--causal-size", type=int, default=128,
+                   help="center crop for the causality gate (0 = full 720p)")
     p.add_argument("--out", default="exp/tok_t3_smoke/smoke.json")
     return p.parse_args(argv)
 
@@ -75,7 +77,7 @@ def main(argv=None) -> int:
 
     total = max([int(x) for x in args.frames.split(",")] + [4, args.step_frames])
     if args.clip:
-        raw = decode_clip(args.clip, total, args.t0)
+        raw = decode_clip(args.clip, total, args.t0, seek=args.t0 > 0)
         payload["clip"] = args.clip
     else:
         raw = torch.randint(0, 256, (total, 3, 720, 1280), dtype=torch.uint8)
@@ -119,10 +121,14 @@ def main(argv=None) -> int:
     if device.type == "cuda":
         torch.cuda.empty_cache()
 
-    # 3) causality (randomised temporal slices, on a copy)
+    # 3) causality (randomised temporal slices, restored afterwards)
     try:
-        frames4 = all_frames[:, :, :4]
-        result = causal_check(vae3d, frames4, t0=2, schedule=schedule, randomize=True)
+        frames4, causal_schedule, crop = _causal_crop(all_frames[:, :, :4], args.causal_size)
+        result = causal_check(
+            vae3d, frames4, t0=2, schedule=causal_schedule, randomize=True
+        )
+        result["crop"] = crop
+        result["schedule"] = causal_schedule
         payload["causal"] = result
         gate_causal = bool(result["ok"])
     except Exception as exc:  # noqa: BLE001
@@ -162,6 +168,25 @@ def main(argv=None) -> int:
     _write(args.out, payload)
     print(json.dumps(payload, indent=2, default=str))
     return 0 if payload["ok"] else 1
+
+
+def _causal_crop(frames, size: int):
+    """Center crop for the causality gate; smaller sizes need a smaller ladder."""
+    if not size:
+        from wavear.tok_vae import schedule_169
+
+        return frames, schedule_169(), None
+    if size >= min(frames.shape[-2:]):
+        raise ValueError("--causal-size must be smaller than the frame, or 0")
+    if size < 32 or size % 16:
+        raise ValueError("--causal-size must be 0 or a multiple of 16 >= 32")
+    h, w = frames.shape[-2:]
+    y0, x0 = (h - size) // 2, (w - size) // 2
+    latent = size // 16
+    if latent < 1 or (latent & (latent - 1)):
+        raise ValueError("crop latent side must be a power of two")
+    schedule = tuple((1, 2**i, 2**i) for i in range(int(latent).bit_length()))
+    return frames[..., y0 : y0 + size, x0 : x0 + size], schedule, [size, y0, x0]
 
 
 def _memory_probe(vae3d, frames, schedule, device, *, amp, train_step: bool) -> dict:

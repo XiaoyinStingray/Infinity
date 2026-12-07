@@ -88,7 +88,7 @@ def main(argv=None) -> int:
             start = int(rng.integers(0, max(81 - args.frames, 1)))
         else:
             start = 0
-        raw = decode_clip(clip, args.frames, start)
+        raw = decode_clip(clip, args.frames, start, seek=start > 0)
         frames = to_bcthw(frames_to_float(raw, device=args.device))
         with torch.no_grad():
             codes, _ = encode_clip(vae, frames, schedule, temporal=False)

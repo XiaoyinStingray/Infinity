@@ -65,7 +65,7 @@ def main(argv=None) -> int:
 
     rows = []
     for i, clip in enumerate(clips):
-        raw = decode_clip(clip, args.frames, args.start)
+        raw = decode_clip(clip, args.frames, args.start, seek=args.start > 0)
         frames = to_bcthw(frames_to_float(raw, device=args.device))
         rows.extend(
             ladder_for_clip(

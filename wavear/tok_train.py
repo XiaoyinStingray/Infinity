@@ -75,6 +75,7 @@ class TrainConfig:
     val_every: int = 250
     val_clips: int = 8
     seed: int = 0
+    detach_ctx: bool = True
 
     def __post_init__(self) -> None:
         if self.steps < 1 or self.window < 1:
@@ -124,6 +125,18 @@ class TrainConfig:
 # ----------------------------------------------------------------------
 # one training step
 # ----------------------------------------------------------------------
+def detach_context(frames: torch.Tensor, ctx: int) -> torch.Tensor:
+    """Truncated BPTT: context frames enter the forward as constants.
+
+    Detaching the **input pixels** (not a hidden state, which the module does
+    not expose) stops the gradient at the window boundary while the causal
+    convs still consume the context values.  ``ctx=0`` is a no-op.
+    """
+    if ctx <= 0:
+        return frames
+    return torch.cat([frames[:, :, :ctx].detach(), frames[:, :, ctx:]], dim=2)
+
+
 def train_step(
     vae,
     frames: torch.Tensor,
@@ -137,8 +150,9 @@ def train_step(
     """Forward / backward / step on one causal window.
 
     ``frames`` is ``(1, 3, ctx + window, H, W)``.  The first ``ctx`` frames are
-    context only (not in the loss); the model still backprops through them
-    (truncated-BPTT is a Phase-B option, not silently assumed).
+    context only (not in the loss) and are detached at the input pixels
+    (``detach_ctx=True``), which is truncated BPTT; with ``detach_ctx=False``
+    the gradient flows through them (recorded, not silent).
     """
     ctx = cfg.ctx if ctx is None else ctx
     if frames.ndim != 5 or frames.shape[0] != 1:
@@ -152,7 +166,8 @@ def train_step(
     vae.train()
     optimizer.zero_grad(set_to_none=True)
 
-    latents = encode_latents(vae, frames, temporal=True, autocast_dtype=cfg.amp_dtype)
+    frames_in = detach_context(frames, ctx) if cfg.detach_ctx else frames
+    latents = encode_latents(vae, frames_in, temporal=True, autocast_dtype=cfg.amp_dtype)
     codes, residuals = quantize_latents(
         vae, latents, schedule, return_residuals=bool(cfg.entropy)
     )
@@ -162,7 +177,7 @@ def train_step(
     summed = sum_codes(q_frames, schedule)
     recon = decode(vae, summed, temporal=True, autocast_dtype=cfg.amp_dtype)
 
-    gt = frames[:, :, ctx:]
+    gt = frames[:, :, ctx:].detach()
     rec = recon[:, :, ctx:]
     weights = cfg.weights()
     parts: dict[str, torch.Tensor] = {}
@@ -254,6 +269,7 @@ def eval_clip(
     )
     out = metrics.as_dict()
     out.update(rate.as_dict())
+    out["rate_scope"] = "full_scale"  # T3 transmits every scale; prefix-only is T4
     return out
 
 
@@ -277,11 +293,23 @@ def load_window(
     *,
     device: str | torch.device = "cuda",
     total_frames: int = 81,
+    t0: int | None = None,
+    seek: bool = True,
 ) -> tuple[torch.Tensor, int]:
-    """Decode one window with context; returns ``(1,3,ctx+window,H,W)``."""
-    start, offset = window_indices(total_frames, window, ctx, rng)
+    """Decode one window with context; returns ``(1,3,ctx+window,H,W)``.
+
+    ``t0`` pins the window start (the sampler's draw) instead of re-drawing.
+    ``seek`` decodes from ``start`` instead of frame 0 (P2-12 throughput).
+    """
+    if t0 is None:
+        start, offset = window_indices(total_frames, window, ctx, rng)
+    else:
+        if not 0 <= t0 <= total_frames - window:
+            raise ValueError(f"t0={t0} outside [0, {total_frames - window}]")
+        start = max(0, t0 - ctx)
+        offset = t0 - start
     n = offset + window
-    raw = decode_clip(clip_path, n, start)
+    raw = decode_clip(clip_path, n, start, seek=seek and start > 0)
     return to_bcthw(frames_to_float(raw, device=device)), offset
 
 
@@ -315,7 +343,9 @@ def load_checkpoint(path: Path, vae, optimizer=None) -> dict:
 # ----------------------------------------------------------------------
 # main
 # ----------------------------------------------------------------------
-def _split_guard(split: dict) -> None:
+def _split_guard(split: dict, *, test_list: str | None = None, formal: bool = False) -> dict:
+    from .data import find_overlap, list_test_files
+
     if split.get("source") != "progvc720":
         raise ValueError(f"unexpected split source {split.get('source')!r}")
     train, val = set(split["train"]), set(split["val"])
@@ -324,6 +354,21 @@ def _split_guard(split: dict) -> None:
         raise ValueError(f"train/val overlap: {sorted(overlap)[:3]}")
     if not train or not val:
         raise ValueError("empty train or val split")
+    prog = list(train) + list(val)
+    if test_list:
+        report = find_overlap(prog, list_test_files(test_list))
+        if report["count"]:
+            raise ValueError(
+                f"progvc720 overlaps test set ({report['count']} clips, e.g. "
+                f"{report['examples'][:3]}); refusing to train (AGENTS §7.5)"
+            )
+        return report
+    if formal:
+        raise ValueError(
+            "a formal run needs --test-list (UVG / HEVC-B) for the no-overlap "
+            "check; pass FORMAL=0 only for a smoke that will not be reported"
+        )
+    return {"overlap": "not_checked", "count": 0, "examples": []}
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -348,6 +393,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--entropy-gamma", type=float, default=1.0)
     parser.add_argument("--i-period", type=int, default=None, help="default: one GOP/clip")
     parser.add_argument("--eval-frames", type=int, default=33)
+    parser.add_argument("--test-list", default=None, help="UVG / HEVC-B list or dir")
+    parser.add_argument("--formal", action="store_true", help="require LPIPS + no-overlap")
+    parser.add_argument("--ctx-backprop", action="store_true", help="do NOT detach ctx")
     parser.add_argument("--resume", default=None)
     parser.add_argument("--max-minutes", type=float, default=0.0)
     parser.add_argument("--dry-run", action="store_true", help="1 step, no checkpoint")
@@ -373,11 +421,22 @@ def main(argv: Iterable[str] | None = None) -> int:
         entropy=args.entropy,
         entropy_gamma=args.entropy_gamma,
         seed=args.seed,
+        detach_ctx=not args.ctx_backprop,
     )
     cfg.weights().check()
+    if args.formal and (cfg.perc <= 0 or cfg.temporal_perc <= 0):
+        raise SystemExit(
+            "T3-v1 formal requires LPIPS: set --perc > 0 and --temporal-perc > 0 "
+            "(DESIGN_REPLY §1).  Install `lpips` first; do not report a no-LPIPS "
+            "run as T3-v1."
+        )
     split = load_split(args.split)
-    _split_guard(split)
+    overlap = _split_guard(split, test_list=args.test_list, formal=args.formal)
     total_frames = int(split.get("clip_frames", 81))
+    perceptual = None
+    if cfg.perc or cfg.temporal_perc:
+        # fail before loading 1.5 GB when lpips is missing
+        perceptual = Perceptual(device=args.device)
     if args.i_period is not None and args.i_period < total_frames:
         raise NotImplementedError(
             "periodic I frames inside a training window are not implemented; "
@@ -396,7 +455,8 @@ def main(argv: Iterable[str] | None = None) -> int:
         print(message, flush=True)
         log.write(message + "\n")
 
-    say(json.dumps({"config": asdict(cfg), "split": args.split, "vae": args.vae}))
+    say(json.dumps({"config": asdict(cfg), "split": args.split, "vae": args.vae,
+                    "overlap": overlap, "formal": bool(args.formal)}))
 
     # model: 2D load -> 3D inflation (last temporal slice)
     from .tok_vae import load_vae_2d
@@ -413,9 +473,6 @@ def main(argv: Iterable[str] | None = None) -> int:
     inflate = load_inflated(vae2d, vae3d)
     say(json.dumps({"load": report.as_dict(), "inflate": inflate.as_dict()}))
 
-    perceptual = None
-    if cfg.perc or cfg.temporal_perc:
-        perceptual = Perceptual(device=args.device)
     dists = try_dists(args.device)
 
     optimizer = torch.optim.AdamW(
@@ -430,7 +487,7 @@ def main(argv: Iterable[str] | None = None) -> int:
         say(f"resumed from {args.resume} at step {start_step}")
 
     rng = np.random.default_rng(cfg.seed)
-    sampler = ClipSampler(split, root_key="train", frames=total_frames, seed=cfg.seed)
+    sampler = ClipSampler(split, root_key="train", frames=cfg.window, seed=cfg.seed)
     milestones = set(cfg.milestones())
     started = time.time()
     if torch.cuda.is_available():
@@ -439,9 +496,15 @@ def main(argv: Iterable[str] | None = None) -> int:
         if args.max_minutes and (time.time() - started) / 60 > args.max_minutes:
             say(f"wall guard: stopping at step {step}")
             break
-        clip_path, _ = sampler.sample()
+        clip_path, t0 = sampler.sample()
         frames, offset = load_window(
-            clip_path, cfg.window, cfg.ctx, rng, device=args.device, total_frames=total_frames
+            clip_path,
+            cfg.window,
+            cfg.ctx,
+            rng,
+            device=args.device,
+            total_frames=total_frames,
+            t0=t0,
         )
         for group in optimizer.param_groups:
             group["lr"] = cfg.lr_at(step)

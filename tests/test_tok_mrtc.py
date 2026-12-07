@@ -42,6 +42,7 @@ def test_prefix_plan_counts_and_cells() -> None:
     assert len(plan.tx_cells(0)) == 3
     assert plan.tx_cells(1) == ((0, 1),)
     assert plan.suffix_cells(1) == ((1, 1), (2, 1))
+    assert plan.suffix_cells(0) == ()
     assert plan.is_tx((2, 0)) and not plan.is_tx((1, 1))
 
 
@@ -142,8 +143,45 @@ def test_weights_validation() -> None:
         MrtcWeights(l1=-1.0).check()
 
 
+def test_mrtc_targets_a_p_frame_only() -> None:
+    vae = tiny_2d()
+    frames = rand_frames(batch=1, frames=3)
+    latents = encode_latents(vae, frames, temporal=False)
+    codes, _ = quantize_latents(vae, latents, TINY_SCHEDULE)
+    plan = gop_plan(tiny_grid(3), k_tx=1, i_period=3)
+    ar = TeacherForcedFrame(logits_by_cell=_toy_logits(codes))
+    obj = MrtcObjective(vae, TINY_SCHEDULE, temporal=False, i_period=3)
+    with pytest.raises(ValueError):
+        obj.step(
+            codes=codes,
+            target_frame=0,
+            ar=ar,
+            gt_frames=frames,
+            plan=plan,
+            lambda_star=0.1,
+            weights=MrtcWeights(l1=1.0),
+        )
+
+
+def test_temporal_is_required_at_construction() -> None:
+    with pytest.raises(TypeError):
+        MrtcObjective(tiny_2d(), TINY_SCHEDULE)  # type: ignore[call-arg]
+
+
+def test_delete_ctx_is_detached() -> None:
+    from wavear.tok_train import detach_context
+
+    frames = torch.randn(1, 3, 4, 16, 16, requires_grad=True)
+    out = detach_context(frames, 2)
+    assert out.shape == frames.shape
+    out.sum().backward()
+    assert frames.grad is not None
+    assert frames.grad[:, :, :2].abs().sum().item() == 0.0
+    assert frames.grad[:, :, 2:].abs().sum().item() > 0.0
+
+
 def test_decode_window_respects_gop_and_ctx() -> None:
-    obj = MrtcObjective(tiny_2d(), TINY_SCHEDULE, i_period=4, ctx=2)
+    obj = MrtcObjective(tiny_2d(), TINY_SCHEDULE, temporal=False, i_period=4, ctx=2)
     plan = gop_plan(tiny_grid(8), k_tx=1, i_period=4)
     assert obj.decode_frames(plan, 1) == (0, 1)
     assert obj.decode_frames(plan, 3) == (1, 2, 3)

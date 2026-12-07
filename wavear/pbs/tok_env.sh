@@ -1,8 +1,16 @@
 # Shared paths for the tokenizer scripts (source this, do not execute it).
 # Start scripts set HOME / TORCH_EXTENSIONS_DIR (AGENTS §6, CLUSTER §3.1).
+# The repo root is resolved from this file, so it works for both
+# /ghome/zhaojy/tasks/Infinity and any renamed checkout; override with REPO=.
 
-REPO=${REPO:-/ghome/zhaojy/tasks/Infinity}
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+REPO=${REPO:-$(cd "${HERE}/../.." && pwd)}
 EXP=${EXP:-/gdata1/zhaojy/exp/ProjectInfinity}
+
+if [ ! -f "${REPO}/wavear/tok_train.py" ]; then
+  echo "[tok] REPO=${REPO} does not look like the project repo" >&2
+  exit 2
+fi
 
 VAE=${VAE:-/gdata1/zhaojy/models/hf/hub/models--FoundationVision--Infinity/snapshots/e7108923249fb3c836ebfbc3f4b4d318d6131293/infinity_vae_d32reg.pth}
 SPLIT=${SPLIT:-${EXP}/progvc720_split.json}

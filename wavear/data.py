@@ -28,6 +28,7 @@ import os
 import re
 import subprocess
 from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -96,6 +97,45 @@ def freeze_split(
 def load_split(path: str) -> dict:
     with open(path, encoding="utf-8") as handle:
         return json.load(handle)
+
+
+#: file types that count as test videos when a directory is passed
+TEST_EXTS = (".mp4", ".mkv", ".webm", ".yuv", ".avi", ".mov")
+
+
+def clip_key(path: str) -> str:
+    """Basename without extension, used for the test-overlap check."""
+    return os.path.splitext(os.path.basename(path))[0]
+
+
+def list_test_files(path: str) -> list[str]:
+    """A text list of paths, or every video file under a directory."""
+    root = Path(path)
+    if not root.exists():
+        raise FileNotFoundError(path)
+    if root.is_dir():
+        return [
+            str(p) for p in root.rglob("*") if p.suffix.lower() in TEST_EXTS
+        ]
+    return [
+        line.strip()
+        for line in root.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+
+
+def find_overlap(prog_paths: list[str], test_paths: list[str]) -> dict:
+    """Clip-name intersection between the training corpus and the test set."""
+    prog = {clip_key(p) for p in prog_paths}
+    test = {clip_key(p) for p in test_paths}
+    inter = sorted(prog & test)
+    return {
+        "prog_clips": len(prog),
+        "test_clips": len(test),
+        "count": len(inter),
+        "examples": inter[:5],
+        "overlap": "clean" if not inter else "LEAK",
+    }
 
 
 # ----------------------------------------------------------------------
@@ -208,33 +248,51 @@ def decode_clip(
     height: int = HEIGHT,
     width: int = WIDTH,
     require_720p: bool = True,
+    seek: bool = False,
 ) -> torch.Tensor:
     """Decode ``frames`` from ``start`` as ``(T, 3, H, W)`` uint8.
 
     ``require_720p`` (default) asserts the **source** is 1280x720 / 16 fps
     before any scaling; test sets (UVG 1080p) must pass ``require_720p=False``
     and record the resize.  The ffmpeg scale filter then only normalises SAR.
+
+    ``seek`` uses input seeking (``-ss start/fps``) instead of decoding from
+    frame 0; it is exact for CFR 16 fps media (verify against ``seek=False``
+    when a new corpus is added).
     """
     if frames < 1 or start < 0:
         raise ValueError(f"bad window frames={frames} start={start}")
     if require_720p:
         assert_source_720p(path, ffmpeg=ffmpeg)
-    cmd = [
-        ffmpeg, "-hide_banner", "-loglevel", "error",
+    do_seek = bool(seek and start > 0)
+    cmd = [ffmpeg, "-hide_banner", "-loglevel", "error"]
+    if do_seek:
+        cmd += ["-ss", f"{start / FPS:.6f}"]
+    cmd += [
         "-i", path,
         "-vf", f"scale={width}:{height}:flags=bicubic,setsar=1",
-        "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
     ]
+    if do_seek:
+        cmd += ["-frames:v", str(frames)]
+    cmd += ["-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
     raw = subprocess.run(cmd, check=True, capture_output=True).stdout
     frame_bytes = height * width * 3
     available = len(raw) // frame_bytes
-    if available < start + frames:
-        raise ValueError(
-            f"{path}: needed {start + frames} frames, decoded {available} "
-            f"({len(raw)} bytes)"
-        )
-    buffer = np.frombuffer(raw, dtype=np.uint8, count=available * frame_bytes)
-    buffer = buffer.reshape(available, height, width, 3)[start : start + frames]
+    if do_seek:
+        if available < frames:
+            raise ValueError(
+                f"{path}: seek {start} needed {frames} frames, decoded {available}"
+            )
+        buffer = np.frombuffer(raw, dtype=np.uint8, count=frames * frame_bytes)
+        buffer = buffer.reshape(frames, height, width, 3)
+    else:
+        if available < start + frames:
+            raise ValueError(
+                f"{path}: needed {start + frames} frames, decoded {available} "
+                f"({len(raw)} bytes)"
+            )
+        buffer = np.frombuffer(raw, dtype=np.uint8, count=available * frame_bytes)
+        buffer = buffer.reshape(available, height, width, 3)[start : start + frames]
     return torch.from_numpy(buffer.copy()).permute(0, 3, 1, 2).contiguous()
 
 

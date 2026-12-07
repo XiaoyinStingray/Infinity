@@ -45,15 +45,17 @@ def test_t1_equivalence_latent_bits_pixels() -> None:
     vae2d, vae3d, _ = tiny_pair()
     frame = torch.randn(2, 3, 16, 16) * 0.5
     result = t1_equivalence(vae2d, vae3d, frame, TINY_SCHEDULE)
-    assert result["bits_mismatch"] == 0
+    assert result["bits_mismatch_stable"] == 0
+    assert result["bits_mismatch_raw"] == 0
     assert result["latent_rel"] <= result["latent_tol"]
-    assert result["pixel_max_abs"] <= result["pixel_tol"]
+    assert result["pixel_mean_abs"] <= result["pixel_mean_tol"]
     assert result["ok"], result
 
 
 def test_causality_is_real_after_randomizing_temporal_slices() -> None:
     _, vae3d, _ = tiny_pair()
-    assert randomize_temporal_slices(vae3d, seed=0) > 0
+    backups = randomize_temporal_slices(vae3d, seed=0)
+    assert len(backups) > 0
     frames = rand_frames(batch=1, frames=4)
     result = causal_check(vae3d, frames, t0=2, schedule=TINY_SCHEDULE, randomize=False)
     assert result["bits_mismatch"] == 0
@@ -63,7 +65,7 @@ def test_causality_is_real_after_randomizing_temporal_slices() -> None:
     assert result["ok"], result
 
 
-def test_causal_check_randomizes_a_copy_not_the_model() -> None:
+def test_causal_check_restores_the_model() -> None:
     _, vae3d, _ = tiny_pair()
     before = {k: v.detach().clone() for k, v in vae3d.state_dict().items()}
     frames = rand_frames(batch=1, frames=4)
@@ -79,7 +81,8 @@ def test_i_frame_matches_2d_vae_with_periodic_i() -> None:
     frames = rand_frames(batch=1, frames=4)
     result = i_frame_equivalence(vae2d, vae3d, frames, i_period=2, schedule=TINY_SCHEDULE)
     assert result["i_frames"] == 2
-    assert result["bits_mismatch"] == 0
+    assert result["reset_bits_mismatch"] == 0
+    assert result["vs2d_bits_mismatch_stable"] == 0
     assert result["ok"], result
 
 

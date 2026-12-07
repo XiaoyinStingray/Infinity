@@ -77,7 +77,7 @@ def main(argv=None) -> int:
         if args.frames < 1:
             raise ValueError("--frames must be >= 1")
         raw = decode_clip(
-            args.clip, args.frames, args.t0, require_720p=args.require_720p
+            args.clip, args.frames, args.t0, require_720p=args.require_720p, seek=args.t0 > 0
         )
     else:
         raw = torch.randint(

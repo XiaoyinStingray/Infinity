@@ -1,10 +1,12 @@
 #!/bin/bash
 # T3-v1 temporal-aware fine-tune: W=8 + ctx=2, one A800, 5k steps.
-# T3-v1 loss = L1 + temporal L1 (GAN/LeCAM off, DESIGN_REPLY §1);
-# LPIPS can be enabled once the package is installed, via PERC=0.1 TEMPORAL_PERC=0.1.
+# T3-v1 loss = L1 + LPIPS + temporal (GAN/LeCAM off, DESIGN_REPLY §1).
+# A formal run requires TEST_LIST (UVG / HEVC-B) for the no-overlap check and
+# the `lpips` package; set FORMAL=0 only for a smoke that will not be reported.
 set -euo pipefail
 source "$(dirname "$0")/tok_env.sh"
 
+FORMAL=${FORMAL:-1}
 OUT=${OUT:-${EXP}/tok_t3_v1}
 mkdir -p "${OUT}"
 ARGS=(
@@ -19,15 +21,22 @@ ARGS=(
   --warmup "${WARMUP:-200}"
   --amp "${AMP:-bf16}"
   --rec "${REC:-1.0}"
-  --perc "${PERC:-0.0}"
+  --perc "${PERC:-0.1}"
   --temporal-l1 "${TEMPORAL_L1:-0.5}"
-  --temporal-perc "${TEMPORAL_PERC:-0.0}"
+  --temporal-perc "${TEMPORAL_PERC:-0.1}"
   --temporal-latent "${TEMPORAL_LATENT:-0.0}"
   --entropy "${ENTROPY:-0.0}"
   --eval-frames "${EVAL_FRAMES:-33}"
   --max-minutes "${MAX_MINUTES:-660}"
   --seed "${SEED:-0}"
 )
+if [ "${FORMAL}" = "1" ]; then
+  if [ -z "${TEST_LIST:-}" ]; then
+    echo "[tok] formal run needs TEST_LIST (UVG / HEVC-B); set FORMAL=0 for a smoke" >&2
+    exit 2
+  fi
+  ARGS+=(--formal --test-list "${TEST_LIST}")
+fi
 if [ -n "${RESUME:-}" ]; then
   ARGS+=(--resume "${RESUME}")
 fi

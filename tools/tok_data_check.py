@@ -36,7 +36,10 @@ def main(argv=None) -> int:
     args = get_args(argv)
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-    from wavear.data import DEFAULT_FFMPEG, load_split, probe_video, sha256_file, split_checksum
+    from wavear.data import (
+        DEFAULT_FFMPEG, find_overlap, list_test_files, load_split, probe_video,
+        sha256_file, split_checksum,
+    )
 
     split_path = Path(args.split)
     if not split_path.exists():
@@ -99,31 +102,15 @@ def _overlap(split: dict, test_list: str | None) -> dict:
     root = Path(test_list)
     if not root.exists():
         return {"overlap": f"test-list missing: {test_list}", "overlap_count": 0}
-    if root.is_dir():
-        files = [
-            str(p) for p in root.rglob("*") if p.suffix.lower() in VIDEO_EXTS
-        ]
-    else:
-        files = [
-            line.strip()
-            for line in root.read_text(encoding="utf-8").splitlines()
-            if line.strip()
-        ]
+    files = list_test_files(test_list)
     prog = [str(p) for key in ("train", "val") for p in split.get(key, [])]
-
-    def key(path: str) -> str:
-        name = os.path.basename(path)
-        return os.path.splitext(name)[0]
-
-    prog_keys = {key(p) for p in prog}
-    test_keys = {key(p) for p in files}
-    inter = sorted(prog_keys & test_keys)
+    report = find_overlap(prog, files)
     return {
         "test_list": test_list,
-        "test_clips": len(files),
-        "overlap_count": len(inter),
-        "overlap_examples": inter[:5],
-        "overlap": "clean" if not inter else "LEAK",
+        "test_clips": report["test_clips"],
+        "overlap_count": report["count"],
+        "overlap_examples": report["examples"],
+        "overlap": report["overlap"],
     }
 
 
