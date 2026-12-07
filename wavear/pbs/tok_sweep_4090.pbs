@@ -9,7 +9,7 @@
 #PBS -N toksweep
 #PBS -o /gdata1/zhaojy/exp/ProjectInfinity/logs/toksweep.${PBS_JOBID}.out
 #PBS -e /gdata1/zhaojy/exp/ProjectInfinity/logs/toksweep.${PBS_JOBID}.err
-#PBS -l nodes=1:gpus=1:s
+#PBS -l nodes=1:gpus=1:e
 #PBS -l walltime=03:00:00
 #PBS -r y
 
