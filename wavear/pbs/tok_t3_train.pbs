@@ -13,13 +13,14 @@ cd $PBS_O_WORKDIR
 ulimit -c 0 2>/dev/null || true
 mkdir -p /gdata1/zhaojy/exp/ProjectInfinity/logs
 
-# qsub -v TEST_LIST=/gdata1/.../uvg_hevc_b.txt  (required by FORMAL=1)
-TEST_ENV=""
-[ -n "${TEST_LIST:-}" ] && TEST_ENV="-e TEST_LIST=${TEST_LIST}"
-RESUME_ENV=""
-[ -n "${RESUME:-}" ] && RESUME_ENV="-e RESUME=${RESUME}"
+# qsub -v TEST_LIST=/gdata1/zhaojy/datasets/test [WINDOW=8 CTX=2 STEPS=5000 ...]
+# Every listed variable is forwarded into the container only when set.
+EXTRA_ENV=""
+for v in WINDOW CTX STEPS OUT MAX_MINUTES PERC TEMPORAL_L1 TEMPORAL_PERC TEST_LIST RESUME; do
+  if [ -n "${!v:-}" ]; then EXTRA_ENV="${EXTRA_ENV} -e ${v}=${!v}"; fi
+done
 
 startdocker -P /ghome/zhaojy -D /gdata1/zhaojy/ \
-  -u "--shm-size 32G -e HOME=/gdata1/zhaojy -e USER=zhaojy -e LOGNAME=zhaojy -e TORCH_EXTENSIONS_DIR=/gdata1/zhaojy/.cache/torch_extensions ${TEST_ENV} ${RESUME_ENV}" \
+  -u "--shm-size 32G -e HOME=/gdata1/zhaojy -e USER=zhaojy -e LOGNAME=zhaojy -e TORCH_EXTENSIONS_DIR=/gdata1/zhaojy/.cache/torch_extensions ${EXTRA_ENV}" \
   -c "bash $PBS_O_WORKDIR/wavear/pbs/run_tok_t3.sh" \
   bit:5000/xiongzw_py310_torch26
