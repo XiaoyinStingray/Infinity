@@ -113,6 +113,7 @@ class LoadReport:
     loaded: int
     missing: tuple[str, ...]
     unexpected: tuple[str, ...]
+    ignored: tuple[str, ...] = ()
     allowed_missing: tuple[str, ...] = ()
 
     @property
@@ -125,6 +126,7 @@ class LoadReport:
             "loaded": self.loaded,
             "missing": list(self.missing),
             "unexpected": list(self.unexpected),
+            "ignored": list(self.ignored),
             "allowed_missing": list(self.allowed_missing),
             "ok": self.ok,
         }
@@ -133,6 +135,11 @@ class LoadReport:
 #: buffers that are constants derived from ``codebook_dim`` and may legitimately
 #: be absent from an older checkpoint (``BSQ`` registers ``mask``).
 _ALLOWED_MISSING = ("quantizer.lfq.mask",)
+
+#: checkpoint tensors that do not belong to the inference ``AutoEncoder``.
+#: The official VAE training state ships its VGG perceptual loss next to the
+#: encoder/decoder; the discriminator and optimizer state live at the top level.
+_ALLOWED_UNEXPECTED_PREFIXES = ("perceptual_model.",)
 
 
 def load_vae_2d(
@@ -181,12 +188,17 @@ def load_vae_2d(
     missing = tuple(sorted(present - loaded))
     allowed = tuple(k for k in missing if k in _ALLOWED_MISSING)
     missing = tuple(k for k in missing if k not in _ALLOWED_MISSING)
-    unexpected = tuple(sorted(leftover))
+    leftover_keys = tuple(sorted(leftover))
+    ignored = tuple(
+        k for k in leftover_keys if k.startswith(_ALLOWED_UNEXPECTED_PREFIXES)
+    )
+    unexpected = tuple(k for k in leftover_keys if not k.startswith(_ALLOWED_UNEXPECTED_PREFIXES))
     report = LoadReport(
         path=path,
         loaded=len(loaded & present),
         missing=missing,
         unexpected=unexpected,
+        ignored=ignored,
         allowed_missing=allowed,
     )
 
