@@ -1,5 +1,9 @@
 #!/bin/bash
 # Same payload, submitted with `qsub -q batch` (routing experiment).
+# RESULT (2026-12-07): REJECTED --
+#   qsub: submit error (Access from host not allowed, or unknown host
+#   MSG=host ACL rejected the submitting host: user zhaojy@gwork, queue batch)
+# So `-q` is not a way around mcc routing; plain `qsub` is the only form.
 # Separate RUN name so it cannot clobber the other queued job's directory.
 #PBS -N wavear720qb
 #PBS -o /gdata1/zhaojy/exp/ProjectInfinity/logs/wavear720qb.${PBS_JOBID}.out
