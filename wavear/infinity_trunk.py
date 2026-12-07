@@ -243,6 +243,7 @@ class TemporalInfinity(nn.Module):
             raise ValueError("at least one adapter layer is required")
         self.bf16 = bool(getattr(model, "_wavear_bf16", False))
         self.checkpoint_blocks = checkpoint_blocks
+        self._block_index = {id(b): i for i, b in enumerate(model.unregistered_blocks)}
         #: run a window frame by frame (720p needs it: a fused 87k-token
         #: sequence makes uncompiled flex_attention materialise its scores)
         self.per_frame = per_frame
@@ -403,6 +404,12 @@ class TemporalInfinity(nn.Module):
     # ------------------------------------------------------------------
     # forward
     # ------------------------------------------------------------------
+    def _layer_of(self, block):
+        index = self._block_index.get(id(block))
+        if index is None:
+            raise KeyError("block is not part of this trunk")
+        return index
+
     @torch.no_grad()
     def build_prefix_cache(self, codes: ClipCodes, text: TextCtx, frames) -> dict:
         """Run the frames before the window and cache their layer-l hidden.
@@ -485,12 +492,23 @@ class TemporalInfinity(nn.Module):
         cond = text.cond_BD_or_gss
         ca_kv = text.ca_kv
 
-        with self.autocast(), adapter_hooks(blocks, self._adapter_by_layer, step, layout):
+        with self.autocast():
             h = run_blocks(
                 x,
                 blocks,
                 step_fn=lambda block, tensor: call_block(
-                    block, tensor, cond, ca_kv, attn, schedule, rope
+                    block,
+                    tensor,
+                    cond,
+                    ca_kv,
+                    attn,
+                    schedule,
+                    rope,
+                    step=step,
+                    adapters=self._adapter_by_layer,
+                    layout=layout,
+                    layer=self._layer_of(block),
+                    checkpoint_blocks=self.checkpoint_blocks,
                 ),
                 checkpoint_blocks=self.checkpoint_blocks,
             )
@@ -650,16 +668,46 @@ class TemporalInfinity(nn.Module):
         }
 
 
-def call_block(block, h, cond, ca_kv, attn, schedule, rope):
-    """One block of the frozen trunk, with whatever the hook adds inside."""
-    return block(
-        x=h,
-        cond_BD=cond,
-        ca_kv=ca_kv,
-        attn_bias_or_two_vector=None,
+def call_block(
+    block,
+    h,
+    cond,
+    ca_kv,
+    attn,
+    schedule,
+    rope,
+    *,
+    step=None,
+    adapters=None,
+    layout=None,
+    layer=None,
+    checkpoint_blocks: bool = False,
+):
+    """One block of the frozen trunk, with the adapter between SA and FFN.
+
+    Uses the verbatim block copy in ``wavear/block.py`` (hooks are incompatible
+    with gradient checkpointing, see that module's docstring).
+    """
+    from .block import cross_attn_block
+    from .model import apply_adapters
+
+    after_sa = None
+    if adapters and layer is not None and layer in adapters and step is not None:
+        def after_sa(h_sa, _layer=layer):
+            return apply_adapters(_layer, h_sa, step, adapters, layout)
+
+    return cross_attn_block(
+        block,
+        h,
+        cond,
+        ca_kv,
         attn_fn=attn,
         scale_schedule=schedule,
         rope2d_freqs_grid=rope,
+        after_sa=after_sa,
+        # block-level checkpointing is done by run_blocks(); only the SA+adapter
+        # would be checkpointed here, which would double the recompute
+        checkpoint_sa=False,
     )
 
 
