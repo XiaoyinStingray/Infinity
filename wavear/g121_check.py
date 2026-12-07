@@ -141,6 +141,7 @@ def main(argv=None) -> int:
         # Runs one real I frame and reports per-scale bit accuracy.  A random
         # block stack gives 50% here, which is how the key-mismatch bug showed.
         from .data import ClipSampler, decode_clip, frames_to_float, load_split
+        from .infinity_trunk import null_label, prepare_text
         from .layout import VideoLayout
         from .token import ClipCodes, encode_clip, scale_schedule as sched_fn
 
