@@ -8,8 +8,9 @@ EXP=/gdata1/zhaojy/exp/ProjectInfinity
 export PYTHONPATH="${REPO}:${PYTHONPATH:-}"
 cd "${REPO}"
 
-RUN_ID="${RUN_ID:-$(date +%Y%m%d_%H%M%S)_ar_720p}"
-RUN_DIR="${EXP}/${RUN_ID}"
+CAMPAIGN="${CAMPAIGN:-v1_720p_probe}"
+RUN="${RUN:-r01}"
+RUN_DIR="${EXP}/ar/${CAMPAIGN}/${RUN}"
 mkdir -p "${RUN_DIR}"
 
 PY=/opt/conda/bin/python
@@ -29,7 +30,7 @@ MODEL_ARGS_FILE="${MODEL_ARGS_FILE:-${REPO}/wavear/pbs/model_args_2b.json}"
 RESUME="${RESUME:-}"
 
 {
-  echo "run_id=${RUN_ID}"
+  echo "campaign=${CAMPAIGN} run=${RUN}"
   echo "pn=${PN} frames=${FRAMES} window=${WINDOW} steps=${STEPS} k_tx=${K_TX}"
   echo "lr=${LR} max_minutes=${MAX_MINUTES} nproc=${NPROC} (milestone ckpt: steps/4, /2, all)"
   echo "split=${SPLIT_FILE} root=${DATASET_ROOT}"
