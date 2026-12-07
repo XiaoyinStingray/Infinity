@@ -139,3 +139,12 @@ def test_5d_latent_is_required() -> None:
     vae = tiny_2d()
     with pytest.raises(ValueError):
         quantize_latents(vae, torch.randn(1, 8, 4, 4), TINY_SCHEDULE)
+
+
+def test_load_audit_ignores_quantize_alias() -> None:
+    from wavear.tok_vae import _filter_missing
+
+    present = {"quantizer.lfq.mask", "quantize.lfq.mask", "encoder.conv_in.conv.weight"}
+    loaded = {"quantizer.lfq.mask", "encoder.conv_in.conv.weight"}
+    assert _filter_missing(present, loaded) == ()
+    assert _filter_missing(present | {"decoder.x"}, loaded) == ("decoder.x",)

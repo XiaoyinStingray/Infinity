@@ -138,6 +138,21 @@ class LoadReport:
 _ALLOWED_UNEXPECTED_PREFIXES = ("perceptual_model.",)
 
 
+def _filter_missing(present: set[str], loaded: set[str]) -> tuple[str, ...]:
+    """Model keys not written by ``load_cnn``, ignoring the quantizer alias.
+
+    ``AutoEncoder`` registers ``self.quantize = self.quantizer``, so the state
+    dict lists the quantizer buffer twice (``quantize.lfq.mask`` and
+    ``quantizer.lfq.mask``) while the checkpoint only stores ``quantizer.*``.
+    """
+
+    def alias(key: str) -> str:
+        return "quantizer." + key[len("quantize.") :] if key.startswith("quantize.") else key
+
+    missing = sorted(k for k in present - loaded if alias(k) not in loaded)
+    return tuple(missing)
+
+
 def load_vae_2d(
     path: str,
     *,
@@ -181,17 +196,8 @@ def load_vae_2d(
 
     present = set(model.state_dict())
     loaded = set(loaded_keys)
-
-    def alias(key: str) -> str:
-        # ``AutoEncoder`` registers ``self.quantize = self.quantizer``; the
-        # state dict lists the same buffer twice.  Only ``quantizer.*`` is in
-        # the checkpoint.
-        return "quantizer." + key[len("quantize.") :] if key.startswith("quantize.") else key
-
-    missing_all = {k for k in present - loaded if alias(k) not in loaded}
-    missing = tuple(sorted(missing_all))
-    allowed = tuple(k for k in missing if k in _ALLOWED_MISSING)
-    missing = tuple(k for k in missing if k not in _ALLOWED_MISSING)
+    missing = _filter_missing(present, loaded)
+    allowed: tuple[str, ...] = ()
     leftover_keys = tuple(sorted(leftover))
     ignored = tuple(
         k for k in leftover_keys if k.startswith(_ALLOWED_UNEXPECTED_PREFIXES)
