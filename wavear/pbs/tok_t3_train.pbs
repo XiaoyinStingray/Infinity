@@ -6,7 +6,7 @@
 #PBS -o /gdata1/zhaojy/exp/ProjectInfinity/logs/tokt3.${PBS_JOBID}.out
 #PBS -e /gdata1/zhaojy/exp/ProjectInfinity/logs/tokt3.${PBS_JOBID}.err
 #PBS -l nodes=1:gpus=1:S
-#PBS -l walltime=24:00:00
+#PBS -l walltime=96:00:00
 #PBS -r y
 
 cd $PBS_O_WORKDIR
