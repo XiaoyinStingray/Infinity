@@ -347,29 +347,31 @@ class TemporalInfinity(nn.Module):
             return None
         return FrameRope(self._per_frame_rope, self.grid)
 
-    def build_attn(self, layout: VideoLayout, batch: int) -> TemporalAttn:
+    def build_attn(self, layout: VideoLayout, batch: int):
+        """Block-causal attention for this exact layout (no dense mask).
+
+        The layout is frame-major, scale-major, so a scale block's allowed KV is
+        its contiguous prefix -- see ``wavear/attn.py``.
+        """
+        from .attn import BlockCausalAttn
         from .context import assert_frame_local, same_frame_context
-        from .mask import TokenLayout, cell_adjacency, token_mask_mod
+        from .mask import TokenLayout, cell_adjacency
 
         order = tuple(layout.ranges)  # window cells, in layout order
         layout_for_mask = TokenLayout.from_layout(layout)
         adjacency = cell_adjacency(self.grid, order, same_frame_context)
         assert_frame_local(adjacency, order)  # runtime guard, not only in tests
         length = layout_for_mask.num_tokens
-        cached = self._attn_cache.get((length, batch))
-        if cached is not None:
-            return cached
-        mask_mod = token_mask_mod(layout_for_mask, adjacency, device="cuda")
-        attn = TemporalAttn(
-            mask_mod,
-            batch=batch,
-            heads=int(self.model.num_heads),
-            length=length,
-            device="cuda",
-        )
-        self._attn_cache[(length, batch)] = attn
-        return attn
-
+        if len(layout.frames) != 1:
+            raise ValueError(
+                "prefix-based block-causal attention is per frame; a fused "
+                f"multi-frame layout {layout.frames} would leak across frames. "
+                "Run with --per-frame."
+            )
+        block_sizes = tuple(self.grid.cell_tokens(k) for k in range(self.grid.num_scales))
+        if length != sum(block_sizes):
+            raise AssertionError(f"layout has {length} tokens, blocks sum to {sum(block_sizes)}")
+        return BlockCausalAttn(block_sizes)
     # ------------------------------------------------------------------
     # inputs
     # ------------------------------------------------------------------
