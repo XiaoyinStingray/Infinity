@@ -283,21 +283,23 @@ def test_per_frame_cache_keeps_the_chain_rule() -> None:
     from wavear.model import AdapterStep, apply_adapters
     from wavear.temporal import TemporalAdapter
 
-    grid = Grid(scales=(Scale(0, 1, 1), Scale(1, 2, 2)), frames=3)
-    plan = IPPlan(frames=3, num_scales=2, k_tx=0)
+    grid = Grid(scales=(Scale(0, 1, 1), Scale(1, 2, 2)), frames=5)
+    plan = IPPlan(frames=5, num_scales=2, k_tx=0)  # one GOP: t=0 is I
     adapter = TemporalAdapter(dim=8, num_heads=2, max_dt=32)
     with torch.no_grad():
         adapter.gamma.fill_(0.5)
     adapters = {0: adapter}
-    cache: dict = {}
+    # the I frame is the long ref of every P frame; it sits outside the window
+    cache: dict = {
+        0: {(k, t): torch.zeros(1, grid.cell_tokens(k), 8) for k in range(2) for t in (0, 1)}
+    }  # frames 0-1 are the prefix (detached), like build_prefix_cache produces
 
-    # frame 2 first, then frame 3 reads it from the cache
     layout2 = VideoLayout.build(grid, plan, (2,))
     h2 = torch.randn(1, layout2.num_tokens, 8, requires_grad=True)
     step2 = AdapterStep.for_frames(grid, plan, layout2, (2,), cache=cache)
     step2.capture_detach = False
     apply_adapters(0, h2, step2, adapters, layout2)
-    assert cache[0], "nothing was captured"
+    assert (2, 2) in cache[0], "frame 2's hidden was not captured"
 
     layout3 = VideoLayout.build(grid, plan, (3,))
     h3 = torch.randn(1, layout3.num_tokens, 8, requires_grad=True)
