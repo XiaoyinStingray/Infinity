@@ -522,17 +522,17 @@ class TemporalInfinity(nn.Module):
                     "would crash (seen with 129-frame single-GOP clips)"
                 )
         info["adapter_max_dt"] = {name: a.max_dt for name, a in self.adapters.items()}
-        info["adapter_rope"] = self._per_frame_rope is not None
-        if not info["adapter_rope"]:
-            print("[self_check] WARNING: adapter runs without 2D RoPE (content-only)")
 
         width = min(2, self.plan.p_per_gop)
         layout = VideoLayout.build(self.grid, self.plan, self.plan.window_at(0, width))
         key = self.register_rope(layout)
         info["rope_key_registered"] = str(key) in model.rope2d_freqs_grid
+        info["adapter_rope"] = self._per_frame_rope is not None
         info["window_tokens"] = layout.num_tokens
         if not info["rope_key_registered"]:
             raise AssertionError("RoPE cache was not registered for the window key")
+        if not info["adapter_rope"]:
+            print("[self_check] WARNING: adapter runs without 2D RoPE (content-only)")
         return info
 
     @torch.no_grad()

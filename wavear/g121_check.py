@@ -193,10 +193,21 @@ def main(argv=None) -> int:
     report = temporal.compare_i_frame_with_stock(codes, text, label)
     for key, value in report.items():
         print(f"[iframe] {key} = {value}")
-    if report["input_max_abs"] != 0.0:
+    # Tolerances, not exact zero: the stock path embeds the whole concatenated
+    # code-sum in one word_embed call while we embed per cell, so float32
+    # accumulation order differs by ~1e-7; bf16 blocks then give ~1e-3 relative
+    # logit noise.  Anything above that is a real wiring bug.
+    input_ok = report["input_max_abs"] <= 1e-5
+    rel = report["logit_max_abs"] / max(report["logit_scale"], 1e-9)
+    logit_ok = rel <= 1e-2
+    print(f"[iframe] relative logit diff = {rel:.3e} (tolerance 1e-2)")
+    if not input_ok:
         print("[iframe] FAIL: assembled input differs from the stock path", file=sys.stderr)
         return 2
-    print("[iframe] OK: input is bit-identical; compare logit_max_abs to logit_scale")
+    if not logit_ok:
+        print("[iframe] FAIL: logits differ beyond bf16 noise", file=sys.stderr)
+        return 3
+    print("[iframe] PASS: input matches (~1e-7) and logits match within bf16 noise")
     return 0
 
 
