@@ -275,6 +275,15 @@ def _check_frames(frames: torch.Tensor) -> None:
         raise ValueError(f"frames must have 3 channels, got {frames.shape[1]}")
 
 
+def to_bcthw(frames_btchw: torch.Tensor) -> torch.Tensor:
+    """``(B,T,3,H,W)`` (``wavear.data.frames_to_float``) -> ``(B,3,T,H,W)``."""
+    if frames_btchw.ndim != 5 or frames_btchw.shape[2] != 3:
+        raise ValueError(
+            f"expected (B,T,3,H,W), got {tuple(frames_btchw.shape)}"
+        )
+    return frames_btchw.permute(0, 2, 1, 3, 4).contiguous()
+
+
 def encode_latents(
     vae: nn.Module,
     frames: torch.Tensor,

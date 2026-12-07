@@ -45,6 +45,7 @@ from .tok_vae import (
     quantize_latents,
     schedule_169,
     sum_codes,
+    to_bcthw,
 )
 
 
@@ -281,7 +282,7 @@ def load_window(
     start, offset = window_indices(total_frames, window, ctx, rng)
     n = offset + window
     raw = decode_clip(clip_path, n, start)
-    return frames_to_float(raw, device=device), offset
+    return to_bcthw(frames_to_float(raw, device=device)), offset
 
 
 # ----------------------------------------------------------------------
@@ -474,7 +475,7 @@ def main(argv: Iterable[str] | None = None) -> int:
     val_frames = max(1, min(args.eval_frames, total_frames))
     for clip_path in split["val"][: cfg.val_clips]:
         raw = decode_clip(clip_path, val_frames)
-        frames = frames_to_float(raw, device=args.device)
+        frames = to_bcthw(frames_to_float(raw, device=args.device))
         val_rows.append(
             eval_clip(
                 vae3d,

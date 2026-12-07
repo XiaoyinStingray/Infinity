@@ -19,6 +19,7 @@ from wavear.tok_vae import (
     schedule_169,
     sum_codes,
     sum_codes_from_cells,
+    to_bcthw,
     unpack_bits,
 )
 
@@ -148,3 +149,12 @@ def test_load_audit_ignores_quantize_alias() -> None:
     loaded = {"quantizer.lfq.mask", "encoder.conv_in.conv.weight"}
     assert _filter_missing(present, loaded) == ()
     assert _filter_missing(present | {"decoder.x"}, loaded) == ("decoder.x",)
+
+
+def test_to_bcthw_layout() -> None:
+    x = torch.randn(2, 5, 3, 4, 6)
+    y = to_bcthw(x)
+    assert y.shape == (2, 3, 5, 4, 6)
+    assert torch.equal(y[:, :, 0], x[:, 0])
+    with pytest.raises(ValueError):
+        to_bcthw(torch.randn(1, 3, 4, 4, 4))

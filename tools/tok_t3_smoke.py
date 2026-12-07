@@ -62,6 +62,7 @@ def main(argv=None) -> int:
         quantize_latents,
         schedule_169,
         sum_codes,
+        to_bcthw,
     )
 
     device = torch.device(args.device)
@@ -79,7 +80,7 @@ def main(argv=None) -> int:
     else:
         raw = torch.randint(0, 256, (total, 3, 720, 1280), dtype=torch.uint8)
         payload["source"] = "synthetic-random"
-    all_frames = frames_to_float(raw, device=device)
+    all_frames = to_bcthw(frames_to_float(raw, device=device))
 
     vae2d, report = load_vae_2d(args.vae, test_mode=True)
     payload["load"] = report.as_dict()

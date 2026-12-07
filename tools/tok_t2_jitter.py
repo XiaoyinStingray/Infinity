@@ -47,7 +47,7 @@ def main(argv=None) -> int:
 
     from wavear.data import decode_clip, frames_to_float, load_split
     from wavear.tok_jitter import JitterAccumulator, accumulate_clip, merge_state_dicts, summary
-    from wavear.tok_vae import encode_clip, load_vae_2d, schedule_169
+    from wavear.tok_vae import encode_clip, load_vae_2d, schedule_169, to_bcthw
 
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -89,7 +89,7 @@ def main(argv=None) -> int:
         else:
             start = 0
         raw = decode_clip(clip, args.frames, start)
-        frames = frames_to_float(raw, device=args.device)
+        frames = to_bcthw(frames_to_float(raw, device=args.device))
         with torch.no_grad():
             codes, _ = encode_clip(vae, frames, schedule, temporal=False)
         accumulate_clip(acc, codes)

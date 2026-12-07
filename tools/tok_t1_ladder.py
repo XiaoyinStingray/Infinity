@@ -45,7 +45,7 @@ def main(argv=None) -> int:
     from wavear.data import decode_clip, frames_to_float, load_split
     from wavear.tok_ladder import aggregate_ladder, check_k_txs, ladder_for_clip
     from wavear.tok_metrics import Perceptual, Dists
-    from wavear.tok_vae import load_vae_2d, schedule_169
+    from wavear.tok_vae import load_vae_2d, schedule_169, to_bcthw
 
     split = load_split(args.split)
     clips = list(split[args.split_key])[: args.max_clips]
@@ -66,7 +66,7 @@ def main(argv=None) -> int:
     rows = []
     for i, clip in enumerate(clips):
         raw = decode_clip(clip, args.frames, args.start)
-        frames = frames_to_float(raw, device=args.device)
+        frames = to_bcthw(frames_to_float(raw, device=args.device))
         rows.extend(
             ladder_for_clip(
                 vae,

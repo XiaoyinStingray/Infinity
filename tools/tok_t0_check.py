@@ -51,6 +51,7 @@ def main(argv=None) -> int:
         q_roundtrip_error,
         schedule_169,
         sum_codes_from_cells,
+        to_bcthw,
     )
 
     report_path = Path(args.out)
@@ -83,7 +84,7 @@ def main(argv=None) -> int:
             0, 256, (args.frames, 3, 720, 1280), dtype=torch.uint8
         )
         payload["source"] = "synthetic-random"
-    frames = frames_to_float(raw, device=args.device)
+    frames = to_bcthw(frames_to_float(raw, device=args.device))
 
     with torch.no_grad():
         codes, latents = encode_clip(vae, frames, schedule, temporal=False)
