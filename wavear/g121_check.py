@@ -61,15 +61,27 @@ def _plan(pn: str, frames: int, gop: int, k_tx: int):
 
 
 def _load(args):
-    """Construct Infinity through the repo's loader (same route as reproduce.py)."""
-    from tools import run_infinity  # heavy: needs timm/flash_attn/cuda
+    """Load VAE + trunk ourselves.
 
-    namespace = argparse.Namespace(**json.loads(args.model_args))
-    text_tokenizer, text_encoder = run_infinity.load_tokenizer(t5_path=args.t5)
-    vae = run_infinity.load_visual_tokenizer(namespace)
-    model = run_infinity.load_transformer(vae, namespace)
-    model.cond_drop_rate = 0.0
-    return model, vae, text_tokenizer, text_encoder
+    ``tools.run_infinity`` imports ``cv2`` at module scope and the cluster image
+    has no libGL, so importing it fails before any weight is touched.
+    """
+    from .infinity_trunk import load_infinity_checkpoint, load_vae
+
+    model_args = json.loads(open(args.model_args_file).read())
+    vae = load_vae(
+        model_args["vae_path"],
+        model_args.get("vae_type", 32),
+        model_args.get("apply_spatial_patchify", 0),
+    )
+    model = load_infinity_checkpoint(
+        vae,
+        model_args["model_path"],
+        model_type=model_args.get("model_type", "infinity_2b"),
+        pn=model_args.get("pn", args.pn),
+        bf16=bool(model_args.get("bf16", 1)),
+    )
+    return model, vae, None, None
 
 
 def main(argv=None) -> int:
