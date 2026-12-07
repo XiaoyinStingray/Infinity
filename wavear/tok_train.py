@@ -577,6 +577,28 @@ def main(argv: Iterable[str] | None = None) -> int:
             fp.write(json.dumps(stats) + "\n")
         if step % cfg.log_every == 0 or step + 1 == cfg.steps:
             say(json.dumps(stats))
+        if (
+            not args.dry_run
+            and cfg.val_every
+            and step > 0
+            and step % cfg.val_every == 0
+        ):
+            if torch.cuda.is_available():
+                optimizer.zero_grad(set_to_none=True)
+                torch.cuda.empty_cache()
+            val_summary, _ = validate_run(
+                vae3d,
+                split,
+                schedule,
+                device=args.device,
+                eval_frames=args.eval_frames,
+                val_clips=cfg.val_clips,
+                perceptual=perceptual,
+                dists=dists,
+            )
+            with metrics_path.open("a", encoding="utf-8") as fp:
+                fp.write(json.dumps({"step": step, "val": val_summary}) + "\n")
+            say(json.dumps({"step": step, "val": val_summary}))
         if step + 1 in milestones and not args.dry_run and not args.no_checkpoints:
             path = out / f"ckpt_step{step + 1}.pth"
             save_checkpoint(path, vae3d, optimizer, step + 1, cfg, {"split": args.split})
