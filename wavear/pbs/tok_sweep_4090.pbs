@@ -1,0 +1,23 @@
+#!/bin/bash
+# T3-v1 lambda_t sweep on one dedicated 4090D (24 GB, 1:s).
+# Three short runs: control (temporal=0), 0.5x, 1x; W=2, no checkpoints.
+# Submit from the repo root:
+#   ssh ghead
+#   cd /ghome/zhaojy/tasks/Infinity
+#   qsub -q batch wavear/pbs/tok_sweep_4090.pbs
+# Output: /gdata1/zhaojy/exp/ProjectInfinity/tokenizer/t3_lambda_sweep_v1/r01..r03
+#PBS -N toksweep
+#PBS -o /gdata1/zhaojy/exp/ProjectInfinity/logs/toksweep.${PBS_JOBID}.out
+#PBS -e /gdata1/zhaojy/exp/ProjectInfinity/logs/toksweep.${PBS_JOBID}.err
+#PBS -l nodes=1:gpus=1:s
+#PBS -l walltime=03:00:00
+#PBS -r y
+
+cd $PBS_O_WORKDIR
+ulimit -c 0 2>/dev/null || true
+mkdir -p /gdata1/zhaojy/exp/ProjectInfinity/logs
+
+startdocker -P /ghome/zhaojy -D /gdata1/zhaojy/ \
+  -u "--shm-size 32G -e HOME=/gdata1/zhaojy -e USER=zhaojy -e LOGNAME=zhaojy -e TORCH_EXTENSIONS_DIR=/gdata1/zhaojy/.cache/torch_extensions" \
+  -c "bash $PBS_O_WORKDIR/wavear/pbs/run_tok_sweep.sh" \
+  bit:5000/xiongzw_py310_torch26
