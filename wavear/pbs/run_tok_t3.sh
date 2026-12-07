@@ -7,7 +7,7 @@ set -euo pipefail
 source "$(dirname "$0")/tok_env.sh"
 
 FORMAL=${FORMAL:-1}
-OUT=${OUT:-${EXP}/tok_t3_v1}
+OUT=${OUT:-${EXP}/tokenizer/t3_v1/r01}
 mkdir -p "${OUT}"
 ARGS=(
   --vae "${VAE}"
@@ -40,4 +40,4 @@ fi
 if [ -n "${RESUME:-}" ]; then
   ARGS+=(--resume "${RESUME}")
 fi
-python tools/tok_t3_train.py "${ARGS[@]}"
+"${PY}" tools/tok_t3_train.py "${ARGS[@]}"

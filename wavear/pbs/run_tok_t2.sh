@@ -4,9 +4,9 @@
 set -euo pipefail
 source "$(dirname "$0")/tok_env.sh"
 
-OUT=${OUT:-${EXP}/tok_t2_5k}
+OUT=${OUT:-${EXP}/tokenizer/t2_jitter_v1/r01}
 mkdir -p "${OUT}"
-python tools/tok_t2_jitter.py \
+"${PY}" tools/tok_t2_jitter.py \
   --vae "${VAE}" \
   --split "${SPLIT}" \
   --split-key "${SPLIT_KEY:-train}" \
