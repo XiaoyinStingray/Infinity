@@ -517,6 +517,15 @@ class TemporalInfinity(nn.Module):
         outs = []
         hidden = None
         for t in layout.frames:
+            # Snapshot the cache for this frame.  With gradient checkpointing the
+            # adapter hook runs twice (forward + recompute); if later frames had
+            # already written into the shared cache, the recompute would read
+            # different references and torch raises CheckpointError ("different
+            # number of tensors saved").  A per-frame snapshot makes the frame's
+            # forward a pure function of (x, snapshot).
+            frame_cache = {
+                layer: dict(bucket) for layer, bucket in (cache or {}).items()
+            }
             frame_layout = VideoLayout.build(self.grid, self.plan, (t,))
             batch = next(iter(codes.q_by_cell.values())).shape[0]
             dtype = codes.q_by_cell[(0, t)].dtype
@@ -528,8 +537,14 @@ class TemporalInfinity(nn.Module):
                 sos=text.sos,
             )
             logits_t, hidden, _ = self.forward_from_x(
-                x, frame_layout, text, cache=cache, capture_detach=False
+                x, frame_layout, text, cache=frame_cache, capture_detach=False
             )
+            # publish this frame's hidden (with graph) for the later frames
+            if cache is not None:
+                for layer, bucket in frame_cache.items():
+                    cache.setdefault(layer, {}).update(bucket)
+            elif frame_cache:
+                cache = frame_cache
             outs.append(logits_t)
         return torch.cat(outs, dim=1), hidden, layout
 
