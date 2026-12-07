@@ -148,7 +148,14 @@ def main(argv=None) -> int:
         split.setdefault("clip_frames", args.clip_frames)
         sampler = ClipSampler(split, "train", frames=args.frames, seed=0)
         clip, start = sampler.sample()
-        frames_u8 = decode_clip(clip, args.frames, start, ffmpeg=args.ffmpeg)
+        # frames must be pixel-aligned with the schedule (finest cell * 16),
+        # exactly like train.py does; 720p input against a 0.25M schedule
+        # silently produces 1M features and the encoder then mismatches
+        last = sched_fn(grid)[-1]
+        frames_u8 = decode_clip(
+            clip, args.frames, start, ffmpeg=args.ffmpeg,
+            height=last[1] * 16, width=last[2] * 16,
+        )
         with torch.no_grad():
             raws = []
             for t in range(frames_u8.shape[0]):
