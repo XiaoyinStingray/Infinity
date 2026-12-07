@@ -182,6 +182,7 @@ def step_metrics(
 def gate_stats(module) -> dict[str, float]:
     """Gate values and the ``||g·ref|| / ||same||`` ratio (PLAN §2.3)."""
     out: dict[str, float] = {}
+    module = core_module(module)
     dense = getattr(module, "dense", None)
     if dense is not None:
         with torch.no_grad():
@@ -221,8 +222,19 @@ def count_kv_tokens(grid: Grid, plan: IPPlan, geometry: str) -> int:
 NEW_PARAM_OWNERS = ("dense", "roles", "adapters", "e_time", "e_type", "e_start")
 
 
+def core_module(module):
+    """Unwrap a DDP/DataParallel wrapper (its attribute proxying is unreliable
+    for ``getattr(x, name, None)`` on custom attributes)."""
+    import torch.nn as nn
+
+    if isinstance(module, (nn.parallel.DistributedDataParallel, nn.DataParallel)):
+        return module.module
+    return module
+
+
 def trainable_parameters(module, freeze_trunk: bool = True):
     """New parameters only when ``freeze_trunk``; otherwise everything."""
+    module = core_module(module)
     if not freeze_trunk:
         return [param for param in module.parameters() if param.requires_grad]
     params = []
@@ -384,7 +396,7 @@ def run(
     if is_main and save_path:
         from .infinity_trunk import save_new_parameters
 
-        save_new_parameters(module, save_path, extra=asdict(cfg))
+        save_new_parameters(core_module(module), save_path, extra=asdict(cfg))
         print(f"[train] saved new parameters to {save_path}")
     return history
 
