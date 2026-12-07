@@ -1,0 +1,18 @@
+#!/bin/bash
+# Formal run, pinned to G101 (A800). The generic 1:S request keeps landing on a
+# node whose Mom rejects our UID ("Bad UID for job execution"), so name a host
+# that is demonstrably running other users' jobs.
+#PBS -N wavear720g101
+#PBS -o /gdata1/zhaojy/exp/ProjectInfinity/logs/wavear720g101.${PBS_JOBID}.out
+#PBS -e /gdata1/zhaojy/exp/ProjectInfinity/logs/wavear720g101.${PBS_JOBID}.err
+#PBS -l nodes=G101:ppn=8:gpus=1
+#PBS -l walltime=12:00:00
+#PBS -r y
+
+cd $PBS_O_WORKDIR
+ulimit -c 0 2>/dev/null || true
+
+startdocker -P /ghome/zhaojy -D /gdata1/zhaojy/ \
+  -u "--shm-size 32G -e HOME=/gdata1/zhaojy -e USER=zhaojy -e LOGNAME=zhaojy" \
+  -c "bash /ghome/zhaojy/tasks/Infinity/wavear/pbs/run_probe.sh" \
+  bit:5000/xiongzw_py310_torch26
