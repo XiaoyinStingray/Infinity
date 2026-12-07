@@ -388,7 +388,13 @@ def run(
             height=height,
             width=width,
             kv_tokens=kv_tokens,
-            extra={"grad_norm": float(grad_norm), "step_time_s": time.time() - started},
+            extra={
+                "grad_norm": float(grad_norm),
+                "step_time_s": time.time() - started,
+                "gpu_peak_gib": torch.cuda.max_memory_allocated() / 2**30
+                if torch.cuda.is_available()
+                else 0.0,
+            },
         )
         metrics.update(gate_stats(module))
         metrics["step"] = step

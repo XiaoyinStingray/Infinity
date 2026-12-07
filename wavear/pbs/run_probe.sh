@@ -1,12 +1,6 @@
 #!/bin/bash
-# Formal-run launcher for the v2 temporal AR probe.
-#
-# Interactive gates (AGENTS §7.1) do NOT use this file and do NOT use qsub:
-#   Gate 0  python -m wavear.train --random --model-type infinity_layer12 \
-#             --pn 0.06M --steps 1 --frames-dir <toy> --out exp/<run_id>
-#   Gate 1  same as above without --random, 1 batch
-#
-# This script only wraps the *formal* run; the PBS file calls it with `bash`.
+# Formal-run launcher (720p, 2B, adapters+gates only).
+# Called by train_probe_*.pbs; interactive gates use the gate0_* scripts instead.
 set -euo pipefail
 
 REPO=/ghome/zhaojy/tasks/Infinity
@@ -14,40 +8,55 @@ EXP=/gdata1/zhaojy/exp/ProjectInfinity
 export PYTHONPATH="${REPO}:${PYTHONPATH:-}"
 cd "${REPO}"
 
-RUN_ID="${RUN_ID:-$(date +%Y%m%d_%H%M%S)_ar_probe}"
+RUN_ID="${RUN_ID:-$(date +%Y%m%d_%H%M%S)_ar_720p}"
 RUN_DIR="${EXP}/${RUN_ID}"
 mkdir -p "${RUN_DIR}"
 
 PY=/opt/conda/bin/python
 NPROC="${NPROC:-1}"
-FRAMES_DIR="${FRAMES_DIR:?set FRAMES_DIR to the clip folder (im000.png ...)}"
 PN="${PN:-1M}"
-WINDOW="${WINDOW:-9}"
-STEPS="${STEPS:-300}"
-K_TX="${K_TX:-2,4,6}"
+FRAMES="${FRAMES:-33}"
+WINDOW="${WINDOW:-8}"
+STEPS="${STEPS:-2000}"
+K_TX="${K_TX:-0,2,4,6}"
 GEOMETRY="${GEOMETRY:-ben}"
+LR="${LR:-1e-4}"
+SAVE_EVERY="${SAVE_EVERY:-250}"
+MAX_MINUTES="${MAX_MINUTES:-660}"
+SPLIT_FILE="${SPLIT_FILE:-${EXP}/progvc720_split.json}"
+DATASET_ROOT="${DATASET_ROOT:-/gdata1/zhaojy/datasets/progvc720}"
+FFMPEG="${FFMPEG:-/gdata1/zhaojy/tools/ffmpeg/ffmpeg}"
 MODEL_ARGS_FILE="${MODEL_ARGS_FILE:-${REPO}/wavear/pbs/model_args_2b.json}"
+RESUME="${RESUME:-}"
 
 {
   echo "run_id=${RUN_ID}"
-  echo "frames_dir=${FRAMES_DIR}"
-  echo "pn=${PN} window=${WINDOW} steps=${STEPS} k_tx=${K_TX} geometry=${GEOMETRY}"
-  echo "nproc=${NPROC}"
-  echo "host=$(hostname)"
-  date
+  echo "pn=${PN} frames=${FRAMES} window=${WINDOW} steps=${STEPS} k_tx=${K_TX}"
+  echo "lr=${LR} save_every=${SAVE_EVERY} max_minutes=${MAX_MINUTES} nproc=${NPROC}"
+  echo "split=${SPLIT_FILE} root=${DATASET_ROOT}"
+  echo "host=$(hostname)"; date
+  nvidia-smi --query-gpu=index,name,memory.total --format=csv,noheader || true
 } | tee "${RUN_DIR}/env.txt"
 
 COMMON=(
-  --frames-dir "${FRAMES_DIR}"
+  --split-file "${SPLIT_FILE}"
+  --dataset-root "${DATASET_ROOT}"
+  --ffmpeg "${FFMPEG}"
   --pn "${PN}"
+  --frames "${FRAMES}"
   --window "${WINDOW}"
   --steps "${STEPS}"
+  --lr "${LR}"
   --k-tx "${K_TX}"
   --geometry "${GEOMETRY}"
+  --checkpoint-blocks
+  --save-every "${SAVE_EVERY}"
+  --max-minutes "${MAX_MINUTES}"
   --out "${RUN_DIR}"
-  --model-args "$(cat "${MODEL_ARGS_FILE}")"
+  --model-args-file "${MODEL_ARGS_FILE}"
   --save "${RUN_DIR}/new_params.pt"
 )
+[ -n "${RESUME}" ] && COMMON+=(--resume "${RESUME}")
 
 if [ "${NPROC}" -gt 1 ]; then
   /opt/conda/bin/torchrun --nproc_per_node="${NPROC}" --master_port=29500 \
@@ -55,5 +64,4 @@ if [ "${NPROC}" -gt 1 ]; then
 else
   "${PY}" -u -m wavear.train "${COMMON[@]}" 2>&1 | tee -a "${RUN_DIR}/train.log"
 fi
-
 echo "done: ${RUN_DIR}"
