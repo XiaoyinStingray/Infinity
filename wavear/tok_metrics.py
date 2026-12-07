@@ -28,7 +28,13 @@ from .grid import Cell
 class Perceptual:
     """LPIPS-Alex wrapper on ``[-1, 1]`` RGB, frames folded into the batch."""
 
-    def __init__(self, *, net: str = "alex", device: str | torch.device = "cuda") -> None:
+    def __init__(
+        self,
+        *,
+        net: str = "alex",
+        device: str | torch.device = "cuda",
+        chunk: int = 4,
+    ) -> None:
         try:
             import lpips  # type: ignore
         except ImportError as exc:  # pragma: no cover - cluster dependent
@@ -37,6 +43,7 @@ class Perceptual:
                 "Install only `lpips` (DESIGN_REPLY §8), not the full requirements."
             ) from exc
         self.device = torch.device(device)
+        self.chunk = max(1, int(chunk))
         self.model = lpips.LPIPS(net=net, verbose=False).to(self.device).eval()
         self.model.requires_grad_(False)
 
@@ -47,11 +54,13 @@ class Perceptual:
             a, b = a.unsqueeze(2), b.unsqueeze(2)
         if a.shape != b.shape:
             raise ValueError(f"LPIPS shape mismatch {tuple(a.shape)} vs {tuple(b.shape)}")
-        b_, c, t, h, w = a.shape
-        flat_a = a.permute(0, 2, 1, 3, 4).reshape(b_ * t, c, h, w)
-        flat_b = b.permute(0, 2, 1, 3, 4).reshape(b_ * t, c, h, w)
-        value = self.model(flat_a, flat_b, normalize=True).mean()
-        return value
+        flat_a, flat_b = _flatten_frames(a, b)
+        return _chunked_mean(
+            lambda x, y: self.model(x, y, normalize=True),
+            flat_a,
+            flat_b,
+            self.chunk,
+        )
 
     def temporal(self, gt: torch.Tensor, rec: torch.Tensor) -> torch.Tensor:
         """LPIPS on temporal differences (no flow / warping).
@@ -68,8 +77,11 @@ class Perceptual:
 class Dists:
     """DISTS wrapper; accepts either ``DISTS_pytorch`` or ``piq``."""
 
-    def __init__(self, *, device: str | torch.device = "cuda") -> None:
+    def __init__(
+        self, *, device: str | torch.device = "cuda", chunk: int = 4
+    ) -> None:
         self.device = torch.device(device)
+        self.chunk = max(1, int(chunk))
         try:
             from DISTS_pytorch import DISTS  # type: ignore
 
@@ -93,13 +105,39 @@ class Dists:
         self.model.requires_grad_(False)
 
     def __call__(self, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-        squeeze = a.ndim == 4
-        if squeeze:
-            a, b = a.unsqueeze(2), b.unsqueeze(2)
-        b_, c, t, h, w = a.shape
-        flat_a = a.permute(0, 2, 1, 3, 4).reshape(b_ * t, c, h, w)
-        flat_b = b.permute(0, 2, 1, 3, 4).reshape(b_ * t, c, h, w)
-        return self.model(flat_a, flat_b).mean()
+        flat_a, flat_b = _flatten_frames(a, b)
+        return _chunked_mean(lambda x, y: self.model(x, y), flat_a, flat_b, self.chunk)
+
+
+def _flatten_frames(a: torch.Tensor, b: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    squeeze = a.ndim == 4
+    if squeeze:
+        a, b = a.unsqueeze(2), b.unsqueeze(2)
+    if a.shape != b.shape:
+        raise ValueError(f"metric shape mismatch {tuple(a.shape)} vs {tuple(b.shape)}")
+    b_, c, t, h, w = a.shape
+    return (
+        a.permute(0, 2, 1, 3, 4).reshape(b_ * t, c, h, w),
+        b.permute(0, 2, 1, 3, 4).reshape(b_ * t, c, h, w),
+    )
+
+
+def _chunked_mean(fn, a: torch.Tensor, b: torch.Tensor, chunk: int) -> torch.Tensor:
+    """Average a per-frame metric without materialising all frames at once.
+
+    LPIPS/DISTS on a 33-frame 720p clip in one call allocates >7 GiB; 4-frame
+    chunks keep the same mean (the metric is per-frame).
+    """
+    total = None
+    count = 0
+    for i in range(0, a.shape[0], max(1, chunk)):
+        value = fn(a[i : i + chunk], b[i : i + chunk])
+        n = int(value.numel())
+        total = value.sum() if total is None else total + value.sum()
+        count += n
+    if total is None or count == 0:
+        raise ValueError("empty metric input")
+    return total / count
 
 
 def try_dists(device: str | torch.device = "cuda") -> Dists | None:

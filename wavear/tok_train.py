@@ -277,6 +277,42 @@ def eval_clip(
 
 
 # ----------------------------------------------------------------------
+# validation (bits only)
+# ----------------------------------------------------------------------
+@torch.no_grad()
+def validate_run(
+    vae,
+    split: dict,
+    schedule,
+    *,
+    device,
+    eval_frames: int,
+    val_clips: int,
+    perceptual: Perceptual | None = None,
+    dists=None,
+) -> tuple[dict, list[dict]]:
+    """Fixed val clips, windowed, decoded from **bits** (no encoder tensors)."""
+    rows = []
+    for clip_path in split["val"][:val_clips]:
+        raw = decode_clip(clip_path, eval_frames)
+        frames = to_bcthw(frames_to_float(raw, device=device))
+        rows.append(
+            eval_clip(
+                vae,
+                frames,
+                schedule,
+                i_period=eval_frames,
+                perceptual=perceptual,
+                dists=dists,
+            )
+        )
+    summary = mean_metrics(rows)
+    summary["clips"] = len(rows)
+    summary["frames"] = eval_frames
+    return summary, rows
+
+
+# ----------------------------------------------------------------------
 # data
 # ----------------------------------------------------------------------
 def window_indices(total: int, window: int, ctx: int, rng) -> tuple[int, int]:
@@ -395,7 +431,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--entropy", type=float, default=0.0)
     parser.add_argument("--entropy-gamma", type=float, default=1.0)
     parser.add_argument("--i-period", type=int, default=None, help="default: one GOP/clip")
-    parser.add_argument("--eval-frames", type=int, default=33)
+    parser.add_argument("--eval-frames", type=int, default=8)
+    parser.add_argument("--val-every", type=int, default=250,
+                        help="periodic val interval (0 = final only)")
+    parser.add_argument("--val-clips", type=int, default=8)
     parser.add_argument("--test-list", default=None, help="UVG / HEVC-B list or dir")
     parser.add_argument("--formal", action="store_true", help="require LPIPS + no-overlap")
     parser.add_argument("--ctx-backprop", action="store_true", help="do NOT detach ctx")
@@ -425,6 +464,8 @@ def main(argv: Iterable[str] | None = None) -> int:
         entropy_gamma=args.entropy_gamma,
         seed=args.seed,
         detach_ctx=not args.ctx_backprop,
+        val_every=max(0, args.val_every),
+        val_clips=args.val_clips,
     )
     cfg.weights().check()
     if args.formal and (cfg.perc <= 0 or cfg.temporal_perc <= 0):
@@ -541,24 +582,16 @@ def main(argv: Iterable[str] | None = None) -> int:
         log.close()
         return 0
 
-    # final validation (bits-only), fixed val clips
-    val_rows = []
-    val_frames = max(1, min(args.eval_frames, total_frames))
-    for clip_path in split["val"][: cfg.val_clips]:
-        raw = decode_clip(clip_path, val_frames)
-        frames = to_bcthw(frames_to_float(raw, device=args.device))
-        val_rows.append(
-            eval_clip(
-                vae3d,
-                frames,
-                schedule,
-                i_period=total_frames if args.i_period is None else args.i_period,
-                perceptual=perceptual,
-                dists=dists,
-            )
-        )
-    summary = mean_metrics(val_rows)
-    summary["clips"] = len(val_rows)
+    summary, val_rows = validate_run(
+        vae3d,
+        split,
+        schedule,
+        device=args.device,
+        eval_frames=args.eval_frames,
+        val_clips=cfg.val_clips,
+        perceptual=perceptual,
+        dists=dists,
+    )
     say(json.dumps({"val": summary}))
     (out / "val.json").write_text(json.dumps(val_rows, indent=2), encoding="utf-8")
     log.close()
