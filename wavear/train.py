@@ -500,6 +500,8 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
     parser.add_argument("--clip-frames", type=int, default=81, help="frames per source clip")
     parser.add_argument("--save-every", type=int, default=0)
     parser.add_argument("--max-minutes", type=float, default=0.0)
+    parser.add_argument("--dry-run", action="store_true",
+                        help="load everything, encode one clip, exit before the first forward")
     parser.add_argument("--pn", default="0.25M")
     parser.add_argument("--frames", type=int, default=None, help="clip length (default: all)")
     parser.add_argument("--window", type=int, default=9)
@@ -632,6 +634,29 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
 
     label = null_label(model, 1)
     text = lambda: prepare_text(model, label)  # noqa: E731 - per step, see run()
+    if args.dry_run:
+        from .layout import VideoLayout
+
+        probe_cfg = TrainConfig(
+            steps=1, window=args.window, lr=args.lr,
+            k_tx_choices=tuple(int(x) for x in args.k_tx.split(",")),
+            geometry=args.geometry, seed=0,
+        )
+        window = sample_window(plan, probe_cfg, torch.Generator().manual_seed(0))
+        window_codes = codes()
+        layout = VideoLayout.build(grid, plan, window)
+        inputs = module.cell_inputs(
+            window_codes, layout, 1, window_codes.q_by_cell[(0, window[0])].dtype, "cuda"
+        )
+        print(f"[dry-run] window={window} cells={len(inputs)} tokens={layout.num_tokens}")
+        print(f"[dry-run] codes={window_codes.describe()}")
+        sample = inputs[(1, window[0])]
+        print(f"[dry-run] same={tuple(sample.same.shape)} short="
+              f"{None if sample.short is None else tuple(sample.short.shape)} "
+              f"extra={tuple(sample.extra.shape)}")
+        print(f"[dry-run] gpu peak {torch.cuda.max_memory_allocated()/2**30:.2f} GiB")
+        return 0
+
     cfg = TrainConfig(
         steps=args.steps,
         window=args.window,
