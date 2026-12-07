@@ -441,6 +441,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--resume", default=None)
     parser.add_argument("--max-minutes", type=float, default=0.0)
     parser.add_argument("--dry-run", action="store_true", help="1 step, no checkpoint")
+    parser.add_argument("--no-checkpoints", action="store_true",
+                        help="skip milestone checkpoints (lambda sweep only)")
     parser.add_argument("--seed", type=int, default=0)
     return parser
 
@@ -570,7 +572,7 @@ def main(argv: Iterable[str] | None = None) -> int:
             fp.write(json.dumps(stats) + "\n")
         if step % cfg.log_every == 0 or step + 1 == cfg.steps:
             say(json.dumps(stats))
-        if step + 1 in milestones and not args.dry_run:
+        if step + 1 in milestones and not args.dry_run and not args.no_checkpoints:
             path = out / f"ckpt_step{step + 1}.pth"
             save_checkpoint(path, vae3d, optimizer, step + 1, cfg, {"split": args.split})
             say(f"saved {path}")
