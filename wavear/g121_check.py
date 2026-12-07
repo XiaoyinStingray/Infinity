@@ -208,6 +208,10 @@ def main(argv=None) -> int:
         print("[iframe] FAIL: logits differ beyond bf16 noise", file=sys.stderr)
         return 3
     print("[iframe] PASS: input matches (~1e-7) and logits match within bf16 noise")
+    print(
+        f"[iframe] gpu peak allocated = {torch.cuda.max_memory_allocated() / 2**30:.2f} GiB, "
+        f"reserved = {torch.cuda.max_memory_reserved() / 2**30:.2f} GiB"
+    )
     return 0
 
 
