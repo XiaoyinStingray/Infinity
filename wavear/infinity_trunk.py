@@ -873,17 +873,58 @@ def load_infinity_checkpoint(
         rope2d_normalized_by_hw=rope2d_normalized_by_hw,
     )
     state = torch.load(model_path, map_location="cpu")
+    state, moved = remap_block_chunk_keys(state, depth=len(infinity.unregistered_blocks))
+    if moved:
+        print(f"[load_infinity_checkpoint] remapped block_chunks.* keys ({moved} chunks)")
     report = infinity.load_state_dict(state, strict=strict)
     print(
         f"[load_infinity_checkpoint] missing={len(report.missing_keys)} "
         f"unexpected={len(report.unexpected_keys)}"
     )
-    if report.missing_keys[:3]:
-        print(f"  missing[:3]={report.missing_keys[:3]}")
-    if report.unexpected_keys[:3]:
-        print(f"  unexpected[:3]={report.unexpected_keys[:3]}")
+    if report.missing_keys or report.unexpected_keys:
+        # AGENTS §7.1: 2B load must be missing=0 / unexpected=0.  A silent
+        # prefix mismatch (checkpoint `block_chunks.N.module.M.*` vs our
+        # `blocks.N.*`) once left all 672 block tensors random and trained a
+        # random transformer for an hour -- fail before any GPU time.
+        raise RuntimeError(
+            "checkpoint does not match the model: "
+            f"missing={len(report.missing_keys)} unexpected={len(report.unexpected_keys)}"
+            f"; missing[:3]={report.missing_keys[:3]}"
+            f"; unexpected[:3]={report.unexpected_keys[:3]}"
+        )
+    print("[load_infinity_checkpoint] missing=0 unexpected=0")
     _freeze(infinity)
     return infinity
+
+
+def remap_block_chunk_keys(state: dict, depth: int) -> tuple[dict, int]:
+    """Rewrite ``block_chunks.<c>.module.<m>.*`` to ``blocks.<c*per+m>.*``.
+
+    The released 2B checkpoint was saved with ``block_chunks=8``; we build with
+    ``block_chunks=1`` (our loop iterates ``unregistered_blocks``), so every
+    block key mismatched.  Returns the remapped state and the chunk count found.
+    """
+    import re
+
+    pattern = re.compile(r"^block_chunks\.(\d+)\.module\.(\d+)\.")
+    chunks = [int(m.group(1)) for key in state if (m := pattern.match(key))]
+    if not chunks:
+        return state, 0
+    n_chunks = max(chunks) + 1
+    if depth % n_chunks:
+        raise ValueError(
+            f"checkpoint has {n_chunks} block chunks, model depth {depth} is not divisible"
+        )
+    per = depth // n_chunks
+    out: dict = {}
+    for key, value in state.items():
+        match = pattern.match(key)
+        if match is None:
+            out[key] = value
+            continue
+        chunk, offset = int(match.group(1)), int(match.group(2))
+        out[f"blocks.{chunk * per + offset}.{key[match.end():]}"] = value
+    return out, n_chunks
 
 
 # ----------------------------------------------------------------------
