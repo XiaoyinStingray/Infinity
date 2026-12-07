@@ -1,0 +1,24 @@
+#!/bin/bash
+# T1 rate ladder (50 clips) + T2 jitter (5k clips) on one dedicated 4090D (24 GB, 1:e).
+# Independent of the A800 T3-v1 run.  Output:
+#   exp/tokenizer/t1_ladder_v1/r01
+#   exp/tokenizer/t2_jitter_v1/r02
+# Submit from the repo root:
+#   ssh ghead
+#   cd /ghome/zhaojy/tasks/Infinity
+#   qsub -q batch wavear/pbs/tok_diag_4090.pbs
+#PBS -N tokdiag
+#PBS -o /gdata1/zhaojy/exp/ProjectInfinity/logs/tokdiag.${PBS_JOBID}.out
+#PBS -e /gdata1/zhaojy/exp/ProjectInfinity/logs/tokdiag.${PBS_JOBID}.err
+#PBS -l nodes=1:gpus=1:e
+#PBS -l walltime=08:00:00
+#PBS -r y
+
+cd $PBS_O_WORKDIR
+ulimit -c 0 2>/dev/null || true
+mkdir -p /gdata1/zhaojy/exp/ProjectInfinity/logs
+
+startdocker -P /ghome/zhaojy -D /gdata1/zhaojy/ \
+  -u "--shm-size 32G -e HOME=/gdata1/zhaojy -e USER=zhaojy -e LOGNAME=zhaojy -e TORCH_EXTENSIONS_DIR=/gdata1/zhaojy/.cache/torch_extensions" \
+  -c "bash $PBS_O_WORKDIR/wavear/pbs/run_tok_diag.sh" \
+  bit:5000/xiongzw_py310_torch26
