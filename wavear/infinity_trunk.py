@@ -62,9 +62,16 @@ class TemporalAttn(nn.Module):
 
     def __init__(self, mask_mod, batch: int, heads: int, length: int, device="cuda") -> None:
         super().__init__()
-        from torch.nn.attention.flex_attention import flex_attention, create_block_mask
+        import os
 
-        self.flex_attention = torch.compile(flex_attention) if False else flex_attention
+        from torch.nn.attention.flex_attention import create_block_mask, flex_attention
+
+        # The uncompiled path materialises dense scores in BOTH directions
+        # (H*L^2), which is what OOMed at 720p.  Compiled flex uses the block
+        # mask, and the mask only covers ~1/13 of the grid (scale-causal).
+        # One shape per pn, so the compile cost is paid once.
+        use_compile = os.environ.get("WAVEAR_FLEX_COMPILE", "1") == "1"
+        self.flex_attention = torch.compile(flex_attention) if use_compile else flex_attention
         self.block_mask = create_block_mask(
             mask_mod,
             B=batch,
@@ -72,7 +79,7 @@ class TemporalAttn(nn.Module):
             Q_LEN=length,
             KV_LEN=length,
             device=device,
-            _compile=False,
+            _compile=use_compile,
         )
 
     def forward(self, q, k, v, scale=None):  # noqa: ANN001
