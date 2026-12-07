@@ -314,6 +314,8 @@ def run(
     forward_call: Callable | None = None,
     save_path: str | None = None,
     checks: bool = True,
+    save_every: int = 0,
+    max_minutes: float = 0.0,
 ) -> list[dict]:
     """Train ``module`` for ``cfg.steps`` steps; append metrics to ``out_dir``.
 
@@ -332,6 +334,7 @@ def run(
     )
     kv_tokens = count_kv_tokens(grid, plan, cfg.geometry)
     history: list[dict] = []
+    wall_started = time.time()
 
     for step in range(cfg.steps):
         started = time.time()
@@ -339,17 +342,18 @@ def run(
         # per-step.  Reusing one TextCtx would fail on the second backward as
         # soon as the text projections are trainable (Gate-0 unfreeze).
         step_text = text() if callable(text) else text
+        step_codes = codes() if callable(codes) else codes
         window = sample_window(plan, cfg, generator)
         k_tx = sample_k_tx(cfg, generator)
 
         prefix = tuple(range(0, window[0])) if window[0] > 0 else ()
         if forward_call is not None:
-            logits, layout = forward_call(codes, step_text, window=window, prefix=prefix)
+            logits, layout = forward_call(step_codes, step_text, window=window, prefix=prefix)
         else:
             logits, _hidden, layout = module.forward_window(
-                codes, step_text, frames=window, prefix=prefix
+                step_codes, step_text, frames=window, prefix=prefix
             )
-        bits = gather_targets(codes.bits_by_cell, cells_of(layout))
+        bits = gather_targets(step_codes.bits_by_cell, cells_of(layout))
         if checks and step == 0:
             assert_first_batch(logits, bits, layout)
 
@@ -359,7 +363,10 @@ def run(
                 raise ValueError(
                     "loss_on_tx_only with an empty transmitted set; widen k_tx_choices"
                 )
-            loss_bits = bit_cross_entropy(gather_cells(logits, layout, keep), gather_targets(codes.bits_by_cell, keep))
+            loss_bits = bit_cross_entropy(
+                gather_cells(logits, layout, keep),
+                gather_targets(step_codes.bits_by_cell, keep),
+            )
             loss = loss_bits.mean(dim=-1).mean()
         else:
             loss = bit_cross_entropy(logits, bits).mean(dim=-1).mean()
@@ -480,7 +487,13 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
     from .token import encode_clip, scale_schedule
 
     parser = argparse.ArgumentParser(description="v2 temporal AR probe")
-    parser.add_argument("--frames-dir", required=True, help="folder of im000.png ...")
+    parser.add_argument("--frames-dir", default=None, help="folder of im000.png ...")
+    parser.add_argument("--split-file", default=None, help="frozen progvc720 train/val json")
+    parser.add_argument("--dataset-root", default=None, help="progvc720 root (freeze split)")
+    parser.add_argument("--ffmpeg", default="/gdata1/zhaojy/tools/ffmpeg/ffmpeg")
+    parser.add_argument("--clip-frames", type=int, default=81, help="frames per source clip")
+    parser.add_argument("--save-every", type=int, default=0)
+    parser.add_argument("--max-minutes", type=float, default=0.0)
     parser.add_argument("--pn", default="0.25M")
     parser.add_argument("--frames", type=int, default=None, help="clip length (default: all)")
     parser.add_argument("--window", type=int, default=9)
@@ -572,13 +585,44 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
     if is_main:
         print(json.dumps(info, indent=2, default=str))
 
-    images = _load_images(args.frames_dir, height, width, "cuda")[:, : grid.frames]
-    with torch.no_grad():
-        raws = []
-        for t in range(images.shape[1]):
-            raw = vae.encode_for_raw_features(images[:, t], scale_schedule=scale_schedule(grid))[0]
-            raws.append(raw.squeeze(2) if raw.dim() == 5 else raw)
-        codes = encode_clip(vae.quantizer, torch.stack(raws, dim=1), scale_schedule(grid))
+    sched = scale_schedule(grid)
+
+    def encode_images(images):
+        with torch.no_grad():
+            raws = []
+            for t in range(images.shape[1]):
+                raw = vae.encode_for_raw_features(images[:, t], scale_schedule=sched)[0]
+                raws.append(raw.squeeze(2) if raw.dim() == 5 else raw)
+            return encode_clip(vae.quantizer, torch.stack(raws, dim=1), sched)
+
+    if args.split_file:
+        from .data import ClipSampler, decode_clip, frames_to_float, freeze_split, list_clips, load_split
+
+        if os.path.exists(args.split_file):
+            split = load_split(args.split_file)
+        else:
+            root = args.dataset_root or os.path.dirname(args.split_file)
+            split = freeze_split(list_clips(root), args.split_file, seed=0)
+        split.setdefault("clip_frames", args.clip_frames)
+        sampler = ClipSampler(split, "train", frames=grid.frames, seed=rank * 1000 + 7)
+
+        def codes(step_idx=None, _sampler=sampler):
+            clip, start = _sampler.sample()
+            frames = decode_clip(
+                clip, grid.frames, start, ffmpeg=args.ffmpeg, height=height, width=width
+            )
+            return encode_images(frames_to_float(frames, "cuda"))
+
+        print(f"[train] dataset: {len(split['train'])} train clips, "
+              f"{len(split['val'])} val clips, {grid.frames}f window")
+    else:
+        if not args.frames_dir:
+            raise SystemExit("pass --split-file or --frames-dir")
+        images = _load_images(args.frames_dir, height, width, "cuda")[:, : grid.frames]
+        fixed_codes = encode_images(images)
+
+        def codes(step_idx=None, _codes=fixed_codes):
+            return _codes
 
     label = null_label(model, 1)
     text = lambda: prepare_text(model, label)  # noqa: E731 - per step, see run()
@@ -617,6 +661,8 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
         is_main=is_main,
         forward_call=forward_call,
         save_path=args.save,
+        save_every=args.save_every,
+        max_minutes=args.max_minutes,
         log_fn=(lambda metrics: print(json.dumps(metrics, ensure_ascii=False)))
         if is_main
         else None,
