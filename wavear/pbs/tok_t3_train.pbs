@@ -1,0 +1,19 @@
+#!/bin/bash
+# T3-v1 formal fine-tune: 1x A800 (1:S), W=8, 5k steps, 12h wall.
+# Submit from the repo root:  qsub wavear/pbs/tok_t3_train.pbs
+# Resume:  qsub -v RESUME=/gdata1/.../ckpt_step2500.pth wavear/pbs/tok_t3_train.pbs
+#PBS -N tokt3
+#PBS -o /gdata1/zhaojy/exp/ProjectInfinity/logs/tokt3.${PBS_JOBID}.out
+#PBS -e /gdata1/zhaojy/exp/ProjectInfinity/logs/tokt3.${PBS_JOBID}.err
+#PBS -l nodes=1:gpus=1:S
+#PBS -l walltime=12:00:00
+#PBS -r y
+
+cd $PBS_O_WORKDIR
+ulimit -c 0 2>/dev/null || true
+mkdir -p /gdata1/zhaojy/exp/ProjectInfinity/logs
+
+startdocker -P /ghome/zhaojy -D /gdata1/zhaojy/ \
+  -u "--shm-size 32G -e HOME=/gdata1/zhaojy -e USER=zhaojy -e LOGNAME=zhaojy -e TORCH_EXTENSIONS_DIR=/gdata1/zhaojy/.cache/torch_extensions" \
+  -c "bash /ghome/zhaojy/tasks/Infinity/wavear/pbs/run_tok_t3.sh" \
+  bit:5000/xiongzw_py310_torch26

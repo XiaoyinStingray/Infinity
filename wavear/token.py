@@ -71,7 +71,9 @@ def encode_frame(
     quantizer,
     raw_features: torch.Tensor,
     schedule: tuple[tuple[int, int, int], ...] | None = None,
-) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
+    *,
+    return_residuals: bool = False,
+):
     """Quantize one frame's VAE features scale by scale.
 
     Args:
@@ -80,10 +82,13 @@ def encode_frame(
             ``(B, d, 1, h, w)`` and ``bit_indices`` shaped ``(B, 1, h, w, d)``.
         raw_features: VAE encoder output, ``(B, d, h, w)`` or ``(B, d, 1, h, w)``.
         schedule: ``(t, h, w)`` per scale; required to know each scale's size.
+        return_residuals: also return the **pre-quant** residual of each scale
+            (``(B, d, 1, h, w)``), used by the BSQ entropy term (PLAN §2.2).
 
     Returns:
         ``(q_list, bits_list)`` in scale order; ``q`` is ``(B, d, h_k, w_k)``,
-        ``bits`` is ``(B, h_k * w_k, d_bits)``.
+        ``bits`` is ``(B, h_k * w_k, d_bits)``.  With ``return_residuals`` a
+        third list of per-scale residuals is appended.
     """
     if schedule is None:
         raise ValueError("schedule (per-scale (t, h, w)) is required")
@@ -94,14 +99,19 @@ def encode_frame(
     cum_var_input = 0
     q_list: list[torch.Tensor] = []
     bits_list: list[torch.Tensor] = []
+    residuals: list[torch.Tensor] = []
     for si, size in enumerate(schedule):
         residual = codes_out - cum_var_input
         if si != len(schedule) - 1:
             residual = F.interpolate(residual, size=size, mode=down).contiguous()
+        if return_residuals:
+            residuals.append(residual)
         quantized, _, bit_indices, _ = quantizer.lfq(residual)
         q_list.append(quantized.squeeze(2))
         bits_list.append(bit_indices.reshape(bit_indices.shape[0], -1, bit_indices.shape[-1]))
         cum_var_input = cum_var_input + F.interpolate(quantized, size=last, mode=up).contiguous()
+    if return_residuals:
+        return q_list, bits_list, residuals
     return q_list, bits_list
 
 

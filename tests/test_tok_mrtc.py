@@ -1,0 +1,150 @@
+"""MRTC math: prefix plan, λ_k, hard suffix, gradient routing."""
+
+from __future__ import annotations
+
+import math
+
+import numpy as np
+import pytest
+import torch
+
+from wavear.grid import Grid, Scale
+from wavear.mrtc import (
+    MrtcObjective,
+    MrtcWeights,
+    PrefixPlan,
+    TeacherForcedFrame,
+    bits_nll_bits,
+    gop_plan,
+    lambda_k,
+    mean_rate_bits,
+    rate_bits_from,
+    sample_k_tx,
+)
+from wavear.tok_vae import encode_latents, quantize_latents
+
+from tok_tiny import TINY_SCHEDULE, rand_frames, tiny_2d
+
+
+def tiny_grid(frames: int = 3) -> Grid:
+    return Grid(
+        scales=(Scale(0, 1, 1), Scale(1, 2, 2), Scale(2, 4, 4)),
+        frames=frames,
+    )
+
+
+def test_prefix_plan_counts_and_cells() -> None:
+    plan = gop_plan(tiny_grid(3), k_tx=1, i_period=3)
+    assert plan.i_flags == (True, False, False)
+    assert plan.target_tx_tokens(0) == 21
+    assert plan.target_tx_tokens(1) == 1
+    assert plan.tx_tokens() == 23
+    assert len(plan.tx_cells(0)) == 3
+    assert plan.tx_cells(1) == ((0, 1),)
+    assert plan.suffix_cells(1) == ((1, 1), (2, 1))
+    assert plan.is_tx((2, 0)) and not plan.is_tx((1, 1))
+
+
+def test_prefix_plan_validation() -> None:
+    with pytest.raises(ValueError):
+        PrefixPlan(grid=tiny_grid(2), k_tx=0, i_flags=(True, False))
+    with pytest.raises(ValueError):
+        PrefixPlan(grid=tiny_grid(2), k_tx=2, i_flags=(False, False))
+    with pytest.raises(ValueError):
+        PrefixPlan(grid=tiny_grid(3), k_tx=1, i_flags=(True, False))
+
+
+def test_lambda_k_matches_eq7() -> None:
+    plan = gop_plan(tiny_grid(3), k_tx=1, i_period=3)
+    assert lambda_k(c=1.0, lambda_star=0.1, plan=plan) == pytest.approx(0.1 / 23)
+    assert lambda_k(c=2.0, lambda_star=0.1, plan=plan) == pytest.approx(0.2 / 23)
+
+
+def test_sample_k_tx_range() -> None:
+    rng = np.random.default_rng(0)
+    draws = {sample_k_tx(rng, 5) for _ in range(50)}
+    assert draws <= {1, 2, 3, 4, 5}
+    assert min(draws) >= 1
+
+
+def test_bits_nll_bits() -> None:
+    logits = torch.zeros(1, 2, 3, 2)
+    bits = torch.zeros(1, 2, 3)
+    assert bits_nll_bits(logits, bits).sum().item() == pytest.approx(6.0)
+    sharp = torch.tensor([0.0, 10.0])
+    logits = sharp.view(1, 1, 1, 2).expand(1, 2, 3, 2)
+    ones = torch.ones(1, 2, 3)
+    zeros = torch.zeros(1, 2, 3)
+    assert bits_nll_bits(logits, ones).sum().item() < 1e-2
+    assert bits_nll_bits(logits, zeros).sum().item() == pytest.approx(6 * 10 / math.log(2), rel=1e-4)
+
+
+def _toy_logits(codes) -> dict:
+    from wavear.grid import Cell
+
+    out = {}
+    for cell, q in codes.q_by_cell.items():
+        x = q.flatten(2).transpose(1, 2).unsqueeze(-1)
+        out[cell] = torch.cat([-x, x], dim=-1)
+    return out
+
+
+def test_mrtc_step_gradient_only_through_prefix() -> None:
+    vae = tiny_2d()
+    frames = rand_frames(batch=1, frames=3)
+    latents = encode_latents(vae, frames, temporal=False).requires_grad_(True)
+    codes, _ = quantize_latents(vae, latents, TINY_SCHEDULE)
+    plan = gop_plan(tiny_grid(3), k_tx=1, i_period=3)
+    ar = TeacherForcedFrame(logits_by_cell=_toy_logits(codes))
+    obj = MrtcObjective(vae, TINY_SCHEDULE, temporal=False, i_period=3)
+
+    out = obj.step(
+        codes=codes,
+        target_frame=1,
+        ar=ar,
+        gt_frames=frames,
+        plan=plan,
+        lambda_star=0.1,
+        weights=MrtcWeights(l1=1.0),
+    )
+    assert torch.isfinite(out.total)
+    assert out.rate_bits.item() > 0.0
+    assert out.lambda_k == pytest.approx(0.1 / 23)
+    assert all(not b.requires_grad for b in out.suffix_bits.values())
+    assert set(out.suffix_bits) == {(1, 1), (2, 1)}
+
+    out.total.backward()
+    assert latents.grad is not None
+    assert torch.isfinite(latents.grad).all()
+    # a gradient exists for the transmitted cell of the target frame
+    grad = latents.grad[:, :, 1]
+    assert grad.abs().sum().item() > 0.0
+    # the target frame's suffix codes are not in the graph
+    assert all(not q.requires_grad for q in obj.suffix_q(ar, plan, 1).values())
+
+
+def test_mean_rate_and_rate_bits_agree() -> None:
+    vae = tiny_2d()
+    frames = rand_frames(batch=1, frames=2)
+    latents = encode_latents(vae, frames, temporal=False)
+    codes, _ = quantize_latents(vae, latents, TINY_SCHEDULE)
+    plan = gop_plan(tiny_grid(2), k_tx=2, i_period=2)
+    logits = _toy_logits(codes)
+    total = rate_bits_from(logits, codes.bits_by_cell, plan, 1)
+    mean = mean_rate_bits(logits, codes.bits_by_cell, plan, 1)
+    assert mean.item() == pytest.approx(total.item() / plan.target_tx_tokens(1))
+
+
+def test_weights_validation() -> None:
+    with pytest.raises(ValueError):
+        MrtcWeights(l1=0.0).check()
+    with pytest.raises(ValueError):
+        MrtcWeights(l1=-1.0).check()
+
+
+def test_decode_window_respects_gop_and_ctx() -> None:
+    obj = MrtcObjective(tiny_2d(), TINY_SCHEDULE, i_period=4, ctx=2)
+    plan = gop_plan(tiny_grid(8), k_tx=1, i_period=4)
+    assert obj.decode_frames(plan, 1) == (0, 1)
+    assert obj.decode_frames(plan, 3) == (1, 2, 3)
+    assert obj.decode_frames(plan, 5) == (4, 5)

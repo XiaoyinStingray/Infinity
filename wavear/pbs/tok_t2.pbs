@@ -1,0 +1,18 @@
+#!/bin/bash
+# T2 5k-clip jitter diagnostic.  1x A800 (1:S); ~5h at the measured 2D VAE speed.
+# Submit from the repo root:  qsub wavear/pbs/tok_t2.pbs
+#PBS -N tokt2
+#PBS -o /gdata1/zhaojy/exp/ProjectInfinity/logs/tokt2.${PBS_JOBID}.out
+#PBS -e /gdata1/zhaojy/exp/ProjectInfinity/logs/tokt2.${PBS_JOBID}.err
+#PBS -l nodes=1:gpus=1:S
+#PBS -l walltime=08:00:00
+#PBS -r y
+
+cd $PBS_O_WORKDIR
+ulimit -c 0 2>/dev/null || true
+mkdir -p /gdata1/zhaojy/exp/ProjectInfinity/logs
+
+startdocker -P /ghome/zhaojy -D /gdata1/zhaojy/ \
+  -u "--shm-size 32G -e HOME=/gdata1/zhaojy -e USER=zhaojy -e LOGNAME=zhaojy -e TORCH_EXTENSIONS_DIR=/gdata1/zhaojy/.cache/torch_extensions" \
+  -c "bash /ghome/zhaojy/tasks/Infinity/wavear/pbs/run_tok_t2.sh" \
+  bit:5000/xiongzw_py310_torch26

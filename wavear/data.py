@@ -22,6 +22,7 @@ Split policy (frozen before any result is seen, AGENTS §7.5):
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -97,6 +98,107 @@ def load_split(path: str) -> dict:
         return json.load(handle)
 
 
+# ----------------------------------------------------------------------
+# provenance / 720p guard (DESIGN_REPLY §6)
+# ----------------------------------------------------------------------
+def sha256_file(path: str, *, chunk: int = 1 << 20) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        while True:
+            block = handle.read(chunk)
+            if not block:
+                break
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def split_checksum(split: dict) -> str:
+    """Canonical content hash (sorted lists, no paths order dependence)."""
+    payload = {
+        "source": split.get("source"),
+        "seed": split.get("seed"),
+        "clip_frames": split.get("clip_frames"),
+        "train": sorted(split.get("train", [])),
+        "val": sorted(split.get("val", [])),
+    }
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
+_PROBE_CACHE: dict[tuple[str, int, int], dict] = {}
+
+
+def parse_ffmpeg_probe(text: str) -> dict:
+    """Extract width/height/fps/duration from ``ffmpeg -i`` stderr."""
+    size = re.search(r"(\d{2,5})x(\d{2,5})", text)
+    if size is None:
+        tail = text.strip().splitlines()[-3:]
+        raise ValueError(f"cannot parse video size from ffmpeg output: {tail}")
+    width, height = int(size.group(1)), int(size.group(2))
+    fps_match = re.search(r"([\d.]+)\s+fps", text)
+    fps = float(fps_match.group(1)) if fps_match else None
+    dur_match = re.search(r"Duration:\s*(\d+):(\d+):([\d.]+)", text)
+    duration = None
+    if dur_match:
+        h, m, s = dur_match.groups()
+        duration = int(h) * 3600 + int(m) * 60 + float(s)
+    frames_est = None
+    if duration is not None and fps:
+        frames_est = int(round(duration * fps))
+    return {
+        "width": width,
+        "height": height,
+        "fps": fps,
+        "duration_s": duration,
+        "frames_est": frames_est,
+    }
+
+
+def probe_video(path: str, *, ffmpeg: str = DEFAULT_FFMPEG) -> dict:
+    """``ffmpeg -i`` probe, cached by (path, mtime, size).
+
+    ``ffmpeg -i`` exits non-zero (no output file); the stream info is on stderr.
+    A shared-library failure (e.g. host glibc vs the container) is surfaced as
+    a clear error instead of a misleading parse error.
+    """
+    if not os.path.exists(path):
+        raise FileNotFoundError(path)
+    stat = os.stat(path)
+    key = (os.path.abspath(path), int(stat.st_mtime), stat.st_size)
+    if key in _PROBE_CACHE:
+        return _PROBE_CACHE[key]
+    proc = subprocess.run(
+        [ffmpeg, "-hide_banner", "-i", path],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    text = (proc.stderr or "") + (proc.stdout or "")
+    if "error while loading shared libraries" in text:
+        raise RuntimeError(
+            f"{ffmpeg} cannot run here (shared-library error); run inside the "
+            "project container.  Output:\n" + text.strip()[-800:]
+        )
+    info = parse_ffmpeg_probe(text)
+    info["path"] = path
+    _PROBE_CACHE[key] = info
+    return info
+
+
+def assert_source_720p(path: str, *, ffmpeg: str = DEFAULT_FFMPEG) -> dict:
+    """DESIGN_REPLY §6: never silently resize a progvc720 clip."""
+    info = probe_video(path, ffmpeg=ffmpeg)
+    if (info["width"], info["height"]) != (WIDTH, HEIGHT):
+        raise ValueError(
+            f"{path}: source is {info['width']}x{info['height']}, expected "
+            f"{WIDTH}x{HEIGHT}; refusing to resize silently"
+        )
+    if info["fps"] is not None and abs(info["fps"] - FPS) > 0.5:
+        raise ValueError(f"{path}: source fps is {info['fps']}, expected {FPS}")
+    return info
+
+
 def decode_clip(
     path: str,
     frames: int,
@@ -105,18 +207,22 @@ def decode_clip(
     ffmpeg: str = DEFAULT_FFMPEG,
     height: int = HEIGHT,
     width: int = WIDTH,
+    require_720p: bool = True,
 ) -> torch.Tensor:
     """Decode ``frames`` from ``start`` as ``(T, 3, H, W)`` uint8.
 
-    Decodes the whole clip and slices, because the probe's clips are only 81
-    frames (~224 MB raw) and per-step seeks would cost more than the copy.
+    ``require_720p`` (default) asserts the **source** is 1280x720 / 16 fps
+    before any scaling; test sets (UVG 1080p) must pass ``require_720p=False``
+    and record the resize.  The ffmpeg scale filter then only normalises SAR.
     """
     if frames < 1 or start < 0:
         raise ValueError(f"bad window frames={frames} start={start}")
+    if require_720p:
+        assert_source_720p(path, ffmpeg=ffmpeg)
     cmd = [
         ffmpeg, "-hide_banner", "-loglevel", "error",
         "-i", path,
-        "-vf", f"scale={width}:{height}:flags=bicubic",
+        "-vf", f"scale={width}:{height}:flags=bicubic,setsar=1",
         "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
     ]
     raw = subprocess.run(cmd, check=True, capture_output=True).stdout
