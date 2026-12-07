@@ -98,7 +98,7 @@ def main(argv=None) -> int:
 
     # 1) T=1 equivalence (fp32)
     try:
-        result = t1_equivalence(vae2d, vae3d, all_frames[0, :, 0], schedule)
+        result = t1_equivalence(vae2d, vae3d, all_frames[:, :, 0], schedule)
         payload["t1_equivalence"] = result
         gate_t1 = bool(result["ok"])
     except Exception as exc:  # noqa: BLE001

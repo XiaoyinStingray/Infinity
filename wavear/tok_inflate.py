@@ -20,6 +20,7 @@ deep copy of the loaded 2D model's args.
 
 from __future__ import annotations
 
+import contextlib
 import copy
 from dataclasses import dataclass
 
@@ -37,6 +38,25 @@ from .tok_vae import (
 )
 
 TEMPORAL_KERNEL = 3
+
+
+@contextlib.contextmanager
+def fp32_strict():
+    """Disable TF32 for an exact fp32 2D-vs-3D comparison.
+
+    cuDNN may pick TF32 for conv3d while conv2d uses a different kernel; the
+    resulting ~1e-3 relative difference is enough to flip near-zero BSQ bits
+    and would make the T=1 gate meaningless.
+    """
+    cudnn_tf32 = torch.backends.cudnn.allow_tf32
+    matmul_tf32 = torch.backends.cuda.matmul.allow_tf32
+    torch.backends.cudnn.allow_tf32 = False
+    torch.backends.cuda.matmul.allow_tf32 = False
+    try:
+        yield
+    finally:
+        torch.backends.cudnn.allow_tf32 = cudnn_tf32
+        torch.backends.cuda.matmul.allow_tf32 = matmul_tf32
 
 
 def inflate_args(args2d, *, use_checkpoint: bool = True):
@@ -211,7 +231,7 @@ def t1_equivalence(
     if frame_bchw.ndim != 4:
         raise ValueError(f"frame must be (B,3,H,W), got {tuple(frame_bchw.shape)}")
     frames = frame_bchw.unsqueeze(2)
-    with torch.no_grad():
+    with fp32_strict(), torch.no_grad():
         h2 = encode_latents(vae2d, frames, temporal=False)
         h3 = encode_latents(vae3d, frames, temporal=True)
         q2, _ = quantize_latents(vae2d, h2, schedule)
@@ -253,7 +273,7 @@ def i_frame_equivalence(
     schedule = schedule_169() if schedule is None else schedule
     if frames_bcthw.ndim != 5:
         raise ValueError("frames must be (B,3,T,H,W)")
-    with torch.no_grad():
+    with fp32_strict(), torch.no_grad():
         codes3, _ = encode_clip_gop(
             vae3d, frames_bcthw, schedule, temporal=True, i_period=i_period
         )
@@ -312,7 +332,7 @@ def causal_check(
     noisy[:, :, t0:] = torch.randn(
         noisy[:, :, t0:].shape, generator=gen, dtype=noisy.dtype
     ).to(noisy.device)
-    with torch.no_grad():
+    with fp32_strict(), torch.no_grad():
         h_a = encode_latents(model, frames_bcthw, temporal=True)
         h_b = encode_latents(model, noisy, temporal=True)
         qa, _ = quantize_latents(model, h_a, schedule)
