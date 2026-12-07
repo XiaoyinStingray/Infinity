@@ -50,6 +50,7 @@ COMMON=(
   --k-tx "${K_TX}"
   --geometry "${GEOMETRY}"
   --checkpoint-blocks
+  --per-frame
   --max-minutes "${MAX_MINUTES}"
   --out "${RUN_DIR}"
   --model-args-file "${MODEL_ARGS_FILE}"

@@ -133,6 +133,7 @@ class AdapterStep:
     ref_slots: dict[Cell, tuple[Slot, ...]]
     cache: dict[int, dict[Cell, torch.Tensor]] | None = None
     capture_cells: tuple[Cell, ...] = ()
+    capture_detach: bool = True  # False inside the training window (keep BPTT)
     rope: object | None = None  # FrameRope-like: apply(q, k, q_cell, kv_cells)
 
     @classmethod
@@ -199,7 +200,8 @@ def apply_adapters(
     if step.cache is not None and step.capture_cells:
         bucket = step.cache.setdefault(layer, {})
         for cell in step.capture_cells:
-            bucket[cell] = h[:, layout.token_slice(cell)].detach()
+            hidden = h[:, layout.token_slice(cell)]
+            bucket[cell] = hidden.detach() if step.capture_detach else hidden
 
     if adapter is None or not step.query_cells:
         return h

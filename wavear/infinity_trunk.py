@@ -220,6 +220,7 @@ class TemporalInfinity(nn.Module):
         adapter_layers: tuple[int, ...] | None = None,
         adapter_every: int = 4,
         checkpoint_blocks: bool = False,
+        per_frame: bool = False,
     ) -> None:
         super().__init__()
         self.model = model
@@ -242,6 +243,9 @@ class TemporalInfinity(nn.Module):
             raise ValueError("at least one adapter layer is required")
         self.bf16 = bool(getattr(model, "_wavear_bf16", False))
         self.checkpoint_blocks = checkpoint_blocks
+        #: run a window frame by frame (720p needs it: a fused 87k-token
+        #: sequence makes uncompiled flex_attention materialise its scores)
+        self.per_frame = per_frame
         self.adapter_layers = tuple(sorted(adapter_layers))
         max_dt = max(plan.etime_size, 1)
         self.adapters = nn.ModuleDict(
@@ -431,6 +435,7 @@ class TemporalInfinity(nn.Module):
         frames: tuple[int, ...] | None = None,
         cache: dict | None = None,
         prefix: tuple[int, ...] | None = None,
+        per_frame: bool | None = None,
     ):
         """Run one window (training) in a single sequence.
 
@@ -440,6 +445,10 @@ class TemporalInfinity(nn.Module):
         layout = VideoLayout.build(self.grid, self.plan, frames)
         if cache is None and prefix:
             cache = self.build_prefix_cache(codes, text, prefix)
+        if per_frame is None:
+            per_frame = self.per_frame
+        if per_frame:
+            return self._forward_per_frame(codes, text, layout, cache)
         batch = next(iter(codes.q_by_cell.values())).shape[0]
         dtype = codes.q_by_cell[(0, 0)].dtype
         inputs = self.cell_inputs(codes, layout, batch, dtype, "cuda")
@@ -455,6 +464,7 @@ class TemporalInfinity(nn.Module):
         text: TextCtx,
         *,
         cache: dict | None = None,
+        capture_detach: bool = True,
     ):
         """Block loop for an already assembled sequence (shared by both paths)."""
         key = self.register_rope(layout)
@@ -468,6 +478,7 @@ class TemporalInfinity(nn.Module):
             cache=cache,
         )
         step.rope = self.frame_rope()
+        step.capture_detach = capture_detach
         blocks = self.model.unregistered_blocks
         schedule = list(key)
         rope = self.model.rope2d_freqs_grid
@@ -492,6 +503,35 @@ class TemporalInfinity(nn.Module):
             codes, text, frames=frames, prefix=prefix, cache=cache
         )
         return logits, layout
+
+    def _forward_per_frame(self, codes: ClipCodes, text: TextCtx, layout, cache):
+        """Run the window frame by frame, keeping the chain rule across frames.
+
+        A fused W-frame window is one 87k-token sequence; torch's uncompiled
+        flex_attention materialises the full score tensor there (57 GiB on a
+        80G card).  Frames are independent under our masking, so running them
+        sequentially with a *non-detached* cache is equivalent (pinned by
+        ``test_fused_equals_sequential_with_cache``) and costs W times less
+        attention memory.
+        """
+        outs = []
+        hidden = None
+        for t in layout.frames:
+            frame_layout = VideoLayout.build(self.grid, self.plan, (t,))
+            batch = next(iter(codes.q_by_cell.values())).shape[0]
+            dtype = codes.q_by_cell[(0, t)].dtype
+            x = assemble_input(
+                frame_layout,
+                self.dense,
+                self.cell_inputs(codes, frame_layout, batch, dtype, "cuda"),
+                embed=self.embed,
+                sos=text.sos,
+            )
+            logits_t, hidden, _ = self.forward_from_x(
+                x, frame_layout, text, cache=cache, capture_detach=False
+            )
+            outs.append(logits_t)
+        return torch.cat(outs, dim=1), hidden, layout
 
     def forward_frame(self, codes: ClipCodes, t: int, text: TextCtx, cache: dict):
         """Inference: one frame at a time, references from ``cache``."""

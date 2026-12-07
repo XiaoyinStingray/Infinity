@@ -529,6 +529,8 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
                         help="Gate-0 end-to-end gradient check: also train the trunk")
     parser.add_argument("--fixed-start", type=int, default=None,
                         help="pin the window start (single-batch overfit)")
+    parser.add_argument("--per-frame", action="store_true",
+                        help="run the window frame by frame (memory; 720p)")
     parser.add_argument("--checkpoint-blocks", action="store_true",
                         help="gradient checkpointing per block (needed for 720p)")
     parser.add_argument("--train-head", action="store_true",
@@ -588,6 +590,7 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
         plan=plan,
         geometry=args.geometry,
         checkpoint_blocks=args.checkpoint_blocks,
+        per_frame=args.per_frame,
     ).to("cuda")
     print(f"[train] new params: {sum(p.numel() for p in module.parameters() if p.requires_grad):,}")
     if args.resume:
@@ -687,7 +690,7 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
 
         module = DDP(module, device_ids=[local], find_unused_parameters=True)
         forward_call = lambda codes, text, window, prefix: module(  # noqa: E731
-            codes, text, frames=window, prefix=prefix
+            codes, text, frames=window, prefix=prefix, per_frame=args.per_frame
         )
 
     history = run(

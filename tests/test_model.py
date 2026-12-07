@@ -276,3 +276,33 @@ def test_checkpointed_blocks_match_and_backward() -> None:
     plain.sum().backward()
     ckpt.sum().backward()
     assert torch.allclose(x.grad, x2.grad, atol=1e-6)
+
+
+def test_per_frame_cache_keeps_the_chain_rule() -> None:
+    """Frame-by-frame windows must backprop through the cache (D2)."""
+    from wavear.model import AdapterStep, apply_adapters
+    from wavear.temporal import TemporalAdapter
+
+    grid = Grid(scales=(Scale(0, 1, 1), Scale(1, 2, 2)), frames=3)
+    plan = IPPlan(frames=3, num_scales=2, k_tx=0)
+    adapter = TemporalAdapter(dim=8, num_heads=2, max_dt=32)
+    with torch.no_grad():
+        adapter.gamma.fill_(0.5)
+    adapters = {0: adapter}
+    cache: dict = {}
+
+    # frame 2 first, then frame 3 reads it from the cache
+    layout2 = VideoLayout.build(grid, plan, (2,))
+    h2 = torch.randn(1, layout2.num_tokens, 8, requires_grad=True)
+    step2 = AdapterStep.for_frames(grid, plan, layout2, (2,), cache=cache)
+    step2.capture_detach = False
+    apply_adapters(0, h2, step2, adapters, layout2)
+    assert cache[0], "nothing was captured"
+
+    layout3 = VideoLayout.build(grid, plan, (3,))
+    h3 = torch.randn(1, layout3.num_tokens, 8, requires_grad=True)
+    step3 = AdapterStep.for_frames(grid, plan, layout3, (3,), cache=cache)
+    out3 = apply_adapters(0, h3, step3, adapters, layout3)
+    out3.sum().backward()
+    assert h2.grad is not None, "cache detached the window's graph"
+    assert h2.grad.abs().sum() > 0
