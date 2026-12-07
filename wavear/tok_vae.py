@@ -422,7 +422,7 @@ def encode_clip(
     schedule: tuple[tuple[int, int, int], ...],
     *,
     temporal: bool,
-    chunk: int = 8,
+    chunk: int = 2,
 ) -> tuple[ClipCodes, torch.Tensor]:
     """Encode + quantize a whole clip in one call (single GOP, no reset)."""
     latents = encode_latents(vae, frames, temporal=temporal, chunk=chunk)
@@ -575,7 +575,7 @@ def encode_clip_gop(
     *,
     temporal: bool,
     i_period: int,
-    chunk: int = 8,
+    chunk: int = 2,
 ) -> tuple[ClipCodes, torch.Tensor]:
     """Encode a clip in GOP chunks so an I frame never sees the past.
 
@@ -611,7 +611,7 @@ def decode_codes_gop(
     temporal: bool,
     i_period: int,
     k_tx: int | None = None,
-    chunk: int = 8,
+    chunk: int = 2,
     autocast_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
     """Decode a clip GOP by GOP so an I frame cannot read the previous GOP.
