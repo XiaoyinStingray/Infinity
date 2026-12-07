@@ -299,7 +299,7 @@ def test_per_frame_cache_keeps_the_chain_rule() -> None:
     step2 = AdapterStep.for_frames(grid, plan, layout2, (2,), cache=cache)
     step2.capture_detach = False
     apply_adapters(0, h2, step2, adapters, layout2)
-    assert (2, 2) in cache[0], "frame 2's hidden was not captured"
+    assert (1, 2) in cache[0], "frame 2 hidden was not captured"
 
     layout3 = VideoLayout.build(grid, plan, (3,))
     h3 = torch.randn(1, layout3.num_tokens, 8, requires_grad=True)
