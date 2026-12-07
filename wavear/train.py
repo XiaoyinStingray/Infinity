@@ -344,17 +344,21 @@ def run(
         # per-step.  Reusing one TextCtx would fail on the second backward as
         # soon as the text projections are trainable (Gate-0 unfreeze).
         step_text = text() if callable(text) else text
+        data_started = time.time()
         step_codes = codes() if callable(codes) else codes
+        data_s = time.time() - data_started
         window = sample_window(plan, cfg, generator)
         k_tx = sample_k_tx(cfg, generator)
 
         prefix = tuple(range(0, window[0])) if window[0] > 0 else ()
+        fwd_started = time.time()
         if forward_call is not None:
             logits, layout = forward_call(step_codes, step_text, window=window, prefix=prefix)
         else:
             logits, _hidden, layout = module.forward_window(
                 step_codes, step_text, frames=window, prefix=prefix
             )
+        fwd_s = time.time() - fwd_started
         bits = gather_targets(step_codes.bits_by_cell, cells_of(layout))
         if checks and step == 0:
             assert_first_batch(logits, bits, layout)
@@ -393,6 +397,8 @@ def run(
             extra={
                 "grad_norm": float(grad_norm),
                 "step_time_s": time.time() - started,
+                "data_s": data_s,
+                "fwd_s": fwd_s,
                 "gpu_peak_gib": torch.cuda.max_memory_allocated() / 2**30
                 if torch.cuda.is_available()
                 else 0.0,
