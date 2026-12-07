@@ -493,8 +493,9 @@ def main(argv: Iterable[str] | None = None) -> int:
     out.mkdir(parents=True, exist_ok=True)
     log_path = out / "train.log"
     metrics_path = out / "metrics.jsonl"
-    if log_path.exists() and not args.dry_run:
+    if log_path.exists() and not args.dry_run and not args.resume:
         raise FileExistsError(f"{log_path} exists; new run needs a new --out")
+    # a resume appends to the same run log; never truncates it
     log = log_path.open("a", encoding="utf-8")
 
     def say(message: str) -> None:
