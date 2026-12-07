@@ -239,6 +239,7 @@ class TemporalInfinity(nn.Module):
             adapter_layers = tuple(range(adapter_every - 1, depth, adapter_every))
         if not adapter_layers:
             raise ValueError("at least one adapter layer is required")
+        self.bf16 = bool(getattr(model, "_wavear_bf16", False))
         self.adapter_layers = tuple(sorted(adapter_layers))
         max_dt = max(plan.etime_size, 1)
         self.adapters = nn.ModuleDict(
@@ -267,6 +268,11 @@ class TemporalInfinity(nn.Module):
     # ------------------------------------------------------------------
     # small pieces
     # ------------------------------------------------------------------
+    def autocast(self):
+        """The blocks are bf16 when loaded with bf16=True; the stock forward and
+        our own loop must run under the same autocast or F.linear dtype-mismatches."""
+        return torch.autocast("cuda", dtype=torch.bfloat16, enabled=self.bf16)
+
     def embed(self, x: torch.Tensor) -> torch.Tensor:
         """``word_embed(norm0_ve(x))`` on ``(B, d, h, w)`` -> ``(B, N, C)``.
 
@@ -466,7 +472,7 @@ class TemporalInfinity(nn.Module):
         cond = text.cond_BD_or_gss
         ca_kv = text.ca_kv
 
-        with adapter_hooks(blocks, self._adapter_by_layer, step, layout):
+        with self.autocast(), adapter_hooks(blocks, self._adapter_by_layer, step, layout):
             h = x
             for block in blocks:
                 h = call_block(block, h, cond, ca_kv, attn, schedule, rope)
@@ -570,7 +576,8 @@ class TemporalInfinity(nn.Module):
         key = tuple(schedule)
         if key not in self.model.attn_fn_compile_dict:
             self.model.attn_fn_compile_dict[key] = self.build_attn(layout, batch)
-        logits_stock = self.model(label, x_wo_prefix, schedule)
+        with self.autocast():
+            logits_stock = self.model(label, x_wo_prefix, schedule)
         logits_ours, _, _ = self.forward_from_x(x_ours, layout, text)
         return {
             "input_max_abs": float((x_ours - x_stock).abs().max()),
@@ -660,6 +667,7 @@ def _build_infinity(
     if bf16:
         for block in infinity.unregistered_blocks:
             block.bfloat16()
+    infinity._wavear_bf16 = bool(bf16)
     return infinity
 
 
