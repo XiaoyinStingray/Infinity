@@ -6,6 +6,8 @@ import pytest
 import torch
 
 from wavear.tok_vae import (
+    _decoder_forward,
+    _encoder_forward,
     assert_identity_quantizer,
     assert_quantizer_contract,
     assert_schedule_169,
@@ -23,7 +25,7 @@ from wavear.tok_vae import (
     unpack_bits,
 )
 
-from tok_tiny import TINY_SCHEDULE, rand_frames, tiny_2d
+from tok_tiny import TINY_SCHEDULE, rand_frames, tiny_2d, tiny_pair
 
 
 def test_schedule_169_is_13_scales_and_45x80() -> None:
@@ -158,3 +160,29 @@ def test_to_bcthw_layout() -> None:
     assert torch.equal(y[:, :, 0], x[:, 0])
     with pytest.raises(ValueError):
         to_bcthw(torch.randn(1, 3, 4, 4, 4))
+
+
+def test_per_block_checkpoint_matches_upstream() -> None:
+    """The wavear mirror must be numerically identical to Encoder/Decoder."""
+    _, vae, _ = tiny_pair()
+    vae.use_checkpoint = True  # only used to select the mirror in encode/decode
+    frames = rand_frames(batch=1, frames=3)
+    with torch.no_grad():
+        ref = vae.encoder(frames)
+        got = _encoder_forward(vae.encoder, frames)
+        assert torch.allclose(ref, got, atol=1e-6, rtol=0)
+    frames.requires_grad_(True)
+    ref = vae.encoder(frames)
+    got = _encoder_forward(vae.encoder, frames)
+    assert torch.allclose(ref, got, atol=1e-6, rtol=0)
+    g_ref = torch.autograd.grad(ref.sum(), frames, retain_graph=True)[0]
+    g_got = torch.autograd.grad(got.sum(), frames, retain_graph=True)[0]
+    assert torch.allclose(g_ref, g_got, atol=1e-6, rtol=1e-5)
+
+    z = torch.randn(1, 8, 3, 4, 4, requires_grad=True)
+    ref = vae.decoder(z)
+    got = _decoder_forward(vae.decoder, z)
+    assert torch.allclose(ref, got, atol=1e-6, rtol=0)
+    g_ref = torch.autograd.grad(ref.sum(), z, retain_graph=True)[0]
+    g_got = torch.autograd.grad(got.sum(), z, retain_graph=True)[0]
+    assert torch.allclose(g_ref, g_got, atol=1e-6, rtol=1e-5)

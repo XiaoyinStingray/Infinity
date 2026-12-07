@@ -262,6 +262,67 @@ def assert_quantizer_contract(vae: nn.Module) -> None:
 # ----------------------------------------------------------------------
 # encode / quantize
 # ----------------------------------------------------------------------
+def _swish(x: torch.Tensor) -> torch.Tensor:
+    return x * torch.sigmoid(x)
+
+
+def _encoder_forward(encoder, x: torch.Tensor) -> torch.Tensor:
+    """Mirror of ``Encoder._forward`` with **per-block** checkpointing.
+
+    The upstream ``use_checkpoint`` wraps the whole encoder in one checkpoint,
+    whose recompute peak is a full forward (too large for a 24 GB card at
+    720p).  This mirror checkpoints each ResnetBlock / downsample / mid block
+    and ignores the unused ``hs`` skip list.  Kept in wavear so ``infinity/``
+    stays untouched; outputs are pinned equal to ``encoder(x)`` in the tests.
+    """
+    import torch.utils.checkpoint as cp
+
+    h = encoder.conv_in(x)
+    for i_level in range(encoder.num_resolutions):
+        for i_block in range(encoder.num_res_blocks):
+            h = cp.checkpoint(
+                encoder.down[i_level].block[i_block], h, use_reentrant=False
+            )
+            if len(encoder.down[i_level].attn) > 0:
+                h = encoder.down[i_level].attn[i_block](h)
+        if hasattr(encoder.down[i_level], "downsample"):
+            h = cp.checkpoint(
+                encoder.down[i_level].downsample, h, use_reentrant=False
+            )
+    h = cp.checkpoint(encoder.mid.block_1, h, use_reentrant=False)
+    if encoder.cnn_param["cnn_attention"] == "yes":
+        h = encoder.mid.attn_1(h)
+    h = cp.checkpoint(encoder.mid.block_2, h, use_reentrant=False)
+    h = encoder.norm_out(h)
+    h = _swish(h)
+    return encoder.conv_out(h)
+
+
+def _decoder_forward(decoder, z: torch.Tensor) -> torch.Tensor:
+    """Mirror of ``Decoder._forward`` with per-block checkpointing."""
+    import torch.utils.checkpoint as cp
+
+    h = decoder.conv_in(z)
+    h = cp.checkpoint(decoder.mid.block_1, h, use_reentrant=False)
+    if decoder.cnn_param["cnn_attention"] == "yes":
+        h = decoder.mid.attn_1(h)
+    h = cp.checkpoint(decoder.mid.block_2, h, use_reentrant=False)
+    for i_level in reversed(range(decoder.num_resolutions)):
+        for i_block in range(decoder.num_res_blocks + 1):
+            h = cp.checkpoint(
+                decoder.up[i_level].block[i_block], h, use_reentrant=False
+            )
+            if len(decoder.up[i_level].attn) > 0:
+                h = decoder.up[i_level].attn[i_block](h)
+        if hasattr(decoder.up[i_level], "upsample"):
+            h = cp.checkpoint(
+                decoder.up[i_level].upsample, h, use_reentrant=False
+            )
+    h = decoder.norm_out(h)
+    h = _swish(h)
+    return decoder.conv_out(h)
+
+
 def _autocast(device: torch.device, dtype: torch.dtype | None):
     if dtype is None or device.type != "cuda":
         return contextlib.nullcontext()
@@ -303,7 +364,10 @@ def encode_latents(
     b, _, t, _, _ = frames.shape
     with _autocast(frames.device, autocast_dtype):
         if temporal:
-            latents = vae.encoder(frames)
+            if getattr(vae, "use_checkpoint", False) and torch.is_grad_enabled():
+                latents = _encoder_forward(vae.encoder, frames)
+            else:
+                latents = vae.encoder(frames)
             return latents.float()
         flat = frames.permute(0, 2, 1, 3, 4).reshape(b * t, 3, *frames.shape[-2:])
         parts = []
@@ -444,7 +508,10 @@ def decode(
     b, _, t, _, _ = codes_summed.shape
     with _autocast(codes_summed.device, autocast_dtype):
         if temporal:
-            recon = vae.decoder(codes_summed)
+            if getattr(vae, "use_checkpoint", False) and torch.is_grad_enabled():
+                recon = _decoder_forward(vae.decoder, codes_summed)
+            else:
+                recon = vae.decoder(codes_summed)
         else:
             flat = codes_summed.permute(0, 2, 1, 3, 4).reshape(
                 b * t, codes_summed.shape[1], *codes_summed.shape[-2:]

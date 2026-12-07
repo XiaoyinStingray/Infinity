@@ -84,6 +84,8 @@ def build_vae_3d(args3d, *, trainable: bool = True) -> nn.Module:
     from infinity.models.bsq_vae.flux_vqgan import AutoEncoder
 
     model = AutoEncoder(args3d)
+    # ``encode_latents``/``decode`` select the per-block mirror on this flag
+    model.use_checkpoint = bool(getattr(args3d, "use_checkpoint", False))
     model.train(trainable)
     model.requires_grad_(trainable)
     return model
