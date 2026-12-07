@@ -350,7 +350,7 @@ def encode_latents(
     frames: torch.Tensor,
     *,
     temporal: bool,
-    chunk: int = 8,
+    chunk: int = 2,
     autocast_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
     """``(B,3,T,H,W)`` in ``[-1,1]`` -> ``(B,d,T,h,w)`` float32 latents.
@@ -497,7 +497,7 @@ def decode(
     codes_summed: torch.Tensor,
     *,
     temporal: bool,
-    chunk: int = 8,
+    chunk: int = 2,
     autocast_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
     """``(B,d,T,h,w)`` code-sum -> ``(B,3,T,H,W)`` pixels in ``[-1,1]``."""
