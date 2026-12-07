@@ -14,7 +14,7 @@ import torch
 import torch.nn as nn
 
 from wavear.grid import Grid, Scale
-from wavear.ip import plan_for_grid
+from wavear.ip import IPPlan, plan_for_grid
 from wavear.layout import VideoLayout
 from wavear.model import (
     AdapterStep,
