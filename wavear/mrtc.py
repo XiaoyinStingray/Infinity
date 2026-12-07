@@ -398,6 +398,8 @@ class MrtcObjective:
         if weights.latent:
             if latent_target is None:
                 raise ValueError("latent weight > 0 requires latent_target")
+            # ``latent_target`` is the encoder feature and ``summed`` is the
+            # quantized code-sum: same d-dim space, consistency term only.
             value = (
                 summed[:, :, local] - latent_target[:, :, target_frame]
             ).pow(2).mean()

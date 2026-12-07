@@ -194,6 +194,9 @@ def train_step(
         if ctx > 0:
             # pairs that only cover context frames are not in the loss
             mask[:, : max(ctx - 1, 0)] = False
+        # latent consistency: Δ(encoder feature) vs Δ(code-sum); both are
+        # d-dim at the finest scale.  This is a consistency term, not a
+        # reconstruction target (review 2026-12-07, P2-9).
         parts.update(
             temporal_loss(
                 frames,

@@ -96,6 +96,11 @@ def temporal_loss(
     ``gop_mask[b, i] == False`` drops the pair ``(i, i+1)`` for sample ``b``
     (e.g. the pair that crosses an I frame).  LPIPS is evaluated on the
     selected pairs only, so a masked pair cannot leak into the loss.
+
+    ``latent_gt`` / ``latent_rec`` must be in the same space.  ``train_step``
+    passes the encoder feature and the per-frame code-sum (both ``d``-dim at
+    the finest scale); that is a **consistency** term, not a reconstruction
+    target (review 2026-12-07, P2-9).
     """
     if gt.shape != rec.shape or gt.ndim != 5:
         raise ValueError(f"need matching (B,3,T,H,W), got {tuple(gt.shape)} / {tuple(rec.shape)}")
