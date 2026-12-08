@@ -190,8 +190,13 @@ def main(argv=None) -> int:
     for clip in clips:
         clip_dir = Path(args.out) / clip.set_name / clip.name
         clip_dir.mkdir(parents=True, exist_ok=True)
-        if args.skip_existing and (clip_dir / "codes_gt.pt").exists():
-            print(f"[extract] {clip.set_name}/{clip.name}: cached, skip", flush=True)
+        # Resume: only skip a clip when *every* requested k_tx is on disk.
+        # Otherwise re-encode (0.5-1 min) so a run cut between k_tx values does
+        # not lose the rest of that clip.
+        all_done = all((clip_dir / f"k{k}" / "metrics.json").exists() for k in k_txs)
+        if args.skip_existing and all_done:
+            print(f"[extract] {clip.set_name}/{clip.name}: all k_tx cached, skip",
+                  flush=True)
             continue
         started = time.time()
         gt_frames, load_meta = load_clip(
