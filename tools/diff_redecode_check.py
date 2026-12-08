@@ -132,14 +132,48 @@ def main(argv=None) -> int:
     gt = gt.permute(0, 2, 1, 3, 4).contiguous()  # (B,T,3,H,W) -> (B,3,T,H,W)
 
     perceptual = Perceptual(device="cuda")
+
+    # Bracket on the same clip: zero-suffix (no information in the fine scales)
+    # and the frozen-VAE ceiling.  Without them a lone AR number cannot be read:
+    # an AR that is worse than "zero" is not a headroom statement.
+    from wavear import tok_vae
+    from wavear.token import scale_schedule
+
+    with torch.no_grad():
+        codes_gt, _ = tok_vae.encode_clip(
+            vae, gt, scale_schedule(grid), temporal=False
+        )
+        zero = tok_vae.decode(
+            vae, tok_vae.sum_codes_from_cells(codes_gt, k_tx=header.k_tx), temporal=False
+        )
+        full = tok_vae.decode(
+            vae, tok_vae.sum_codes_from_cells(codes_gt), temporal=False
+        )
+
+    def per_frame(rec):
+        return [
+            float(perceptual(gt[:, :, t : t + 1], rec[:, :, t : t + 1]))
+            for t in range(gt.shape[2])
+        ]
+
     delta = (new - old).abs()
-    per_frame_l1 = delta.mean(dim=(0, 1, 3, 4)).tolist()
     rows = {
         "recon_l1_old_vs_new": float(delta.mean()),
-        "per_frame_l1": per_frame_l1,
+        "per_frame_l1": delta.mean(dim=(0, 1, 3, 4)).tolist(),
         "lpips_old_vs_new": float(perceptual(old, new)),
         "old_vs_gt": recon_metrics(gt, old, perceptual=perceptual).as_dict(),
         "new_vs_gt": recon_metrics(gt, new, perceptual=perceptual).as_dict(),
+        "bracket": {
+            "zero_suffix": recon_metrics(gt, zero, perceptual=perceptual).as_dict(),
+            "ar": recon_metrics(gt, new, perceptual=perceptual).as_dict(),
+            "ceiling": recon_metrics(gt, full, perceptual=perceptual).as_dict(),
+        },
+        "per_frame_lpips": {
+            "ar": per_frame(new),
+            "zero_suffix": per_frame(zero),
+            "ceiling": per_frame(full),
+        },
+        "i_frames": [t for t, flag in enumerate(header.i_flags) if flag],
         "stats": result.stats,
         "load_meta": load_meta,
     }
