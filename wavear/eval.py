@@ -214,6 +214,7 @@ def _forward_frame(
     return logits, layout
 
 
+@torch.no_grad()
 def decode_stream(
     stream_bytes: bytes,
     *,
