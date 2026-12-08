@@ -143,39 +143,56 @@ def decode_clip(
         source_height = source_height or parsed_h
         source_width = source_width or parsed_w
 
-    command = [
-        ffmpeg,
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-f",
-        "rawvideo",
-        "-pix_fmt",
-        "yuv420p",
-        "-s",
-        f"{source_width}x{source_height}",
-        "-r",
-        f"{source_fps:g}",
-        "-i",
+    return decode_filtered(
         path,
-        "-vf",
-        f"fps={fps:g},scale={width}:{height}:flags=bicubic,setsar=1",
-        "-frames:v",
-        str(frames),
-        "-f",
-        "rawvideo",
-        "-pix_fmt",
-        "rgb24",
-        "-",
+        frames,
+        vf=f"fps={fps:g},scale={width}:{height}:flags=bicubic,setsar=1",
+        raw=(source_height, source_width, source_fps),
+        height=height,
+        width=width,
+        ffmpeg=ffmpeg,
+    )
+
+
+def decode_filtered(
+    path: str,
+    frames: int,
+    *,
+    vf: str,
+    raw: tuple[int, int, float] | None = None,
+    height: int = HEIGHT,
+    width: int = WIDTH,
+    ffmpeg: str = DEFAULT_FFMPEG,
+) -> torch.Tensor:
+    """Decode with an explicit filter chain (``raw`` = ``(h, w, fps)`` for YUV).
+
+    ``raw`` is only needed for headerless rawvideo input; mp4/mkv take the
+    plain ``-i`` path.  The output is ``(T,3,height,width)`` uint8 rgb24.
+    """
+    if frames < 1:
+        raise ValueError(f"frames must be >= 1, got {frames}")
+    command = [ffmpeg, "-hide_banner", "-loglevel", "error"]
+    if raw is not None:
+        source_height, source_width, source_fps = raw
+        command += [
+            "-f", "rawvideo", "-pix_fmt", "yuv420p",
+            "-s", f"{source_width}x{source_height}",
+            "-r", f"{source_fps:g}",
+        ]
+    command += [
+        "-i", path,
+        "-vf", vf,
+        "-frames:v", str(frames),
+        "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
     ]
-    raw = subprocess.run(command, check=True, capture_output=True).stdout
+    result = subprocess.run(command, check=True, capture_output=True).stdout
     frame_bytes = height * width * 3
-    available = len(raw) // frame_bytes
+    available = len(result) // frame_bytes
     if available < frames:
         raise ValueError(
-            f"{name}: needed {frames} frames at {fps:g} fps, got {available}"
+            f"{os.path.basename(path)}: needed {frames} frames, got {available}"
         )
-    buffer = np.frombuffer(raw, dtype=np.uint8, count=frames * frame_bytes)
+    buffer = np.frombuffer(result, dtype=np.uint8, count=frames * frame_bytes)
     buffer = buffer.reshape(frames, height, width, 3)
     return torch.from_numpy(buffer.copy()).permute(0, 3, 1, 2).contiguous()
 

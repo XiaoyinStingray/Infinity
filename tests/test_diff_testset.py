@@ -10,6 +10,7 @@ from wavear.diff.testset import (
     ClipSpec,
     collect,
     decode_clip,
+    decode_filtered,
     list_clips,
     parse_fps,
     parse_size,
@@ -62,6 +63,8 @@ def test_list_clips_unknown_set_and_missing_dir(tmp_path):
 def test_decode_clip_rejects_bad_frames():
     with pytest.raises(ValueError):
         decode_clip("whatever.yuv", 0)
+    with pytest.raises(ValueError):
+        decode_filtered("whatever.mp4", 0, vf="scale=1280:720")
 
 
 def test_decode_clip_requires_parsable_source_fps():

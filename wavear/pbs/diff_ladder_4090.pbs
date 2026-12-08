@@ -14,7 +14,7 @@
 #PBS -N diffladder
 #PBS -o /gdata1/zhaojy/exp/ProjectInfinity/logs/diffladder.${PBS_JOBID}.out
 #PBS -e /gdata1/zhaojy/exp/ProjectInfinity/logs/diffladder.${PBS_JOBID}.err
-#PBS -l nodes=1:gpus=1
+#PBS -l nodes=1:gpus=1:e
 #PBS -l walltime=01:00:00
 #PBS -r y
 
