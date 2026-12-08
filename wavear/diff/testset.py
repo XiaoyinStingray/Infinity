@@ -143,11 +143,15 @@ def decode_clip(
         source_height = source_height or parsed_h
         source_width = source_width or parsed_w
 
-    return decode_filtered(
+    from ..data import decode_yuv_clip
+
+    return decode_yuv_clip(
         path,
         frames,
-        vf=f"fps={fps:g},scale={width}:{height}:flags=bicubic,setsar=1",
-        raw=(source_height, source_width, source_fps),
+        source_height=int(source_height),
+        source_width=int(source_width),
+        source_fps=float(source_fps),
+        fps=fps,
         height=height,
         width=width,
         ffmpeg=ffmpeg,

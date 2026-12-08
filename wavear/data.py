@@ -296,6 +296,61 @@ def decode_clip(
     return torch.from_numpy(buffer.copy()).permute(0, 3, 1, 2).contiguous()
 
 
+def decode_yuv_clip(
+    path: str,
+    frames: int,
+    *,
+    source_height: int,
+    source_width: int,
+    source_fps: float,
+    fps: float = FPS,
+    height: int = HEIGHT,
+    width: int = WIDTH,
+    ffmpeg: str = DEFAULT_FFMPEG,
+) -> torch.Tensor:
+    """Raw YUV420 8-bit -> ``(T,3,H,W)`` uint8, resampled to ``fps`` then scaled.
+
+    The **one** reader for the test sets.  Encoding, decoding and the VAE-only
+    bracket all have to see the same pixels, so nothing else should decode a
+    ``.yuv`` file: the AR eval used to hand-roll BT.601 full-range, while the
+    data are limited-range BT.709, which biased every reconstruction.
+
+    ``fps`` runs before ``scale`` so ffmpeg decimates at source resolution
+    (nearest-frame selection, no interpolation); ``-r source_fps`` is what
+    tells ffmpeg the raw stream's rate.
+    """
+    if frames < 1:
+        raise ValueError(f"frames must be >= 1, got {frames}")
+    if source_height < 2 or source_width < 2:
+        raise ValueError(f"bad source size {source_height}x{source_width}")
+    if source_height % 2 or source_width % 2:
+        raise ValueError(f"YUV420 needs even dimensions, got {source_height}x{source_width}")
+    if source_fps <= 0 or fps <= 0:
+        raise ValueError(f"bad fps: source={source_fps}, out={fps}")
+
+    command = [
+        ffmpeg, "-hide_banner", "-loglevel", "error",
+        "-f", "rawvideo", "-pix_fmt", "yuv420p",
+        "-s", f"{source_width}x{source_height}",
+        "-r", f"{source_fps:g}",
+        "-i", path,
+        "-vf", f"fps={fps:g},scale={width}:{height}:flags=bicubic,setsar=1",
+        "-frames:v", str(frames),
+        "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
+    ]
+    raw = subprocess.run(command, check=True, capture_output=True).stdout
+    frame_bytes = height * width * 3
+    available = len(raw) // frame_bytes
+    if available < frames:
+        raise ValueError(
+            f"{os.path.basename(path)}: needed {frames} frames at {fps:g} fps, "
+            f"got {available}"
+        )
+    buffer = np.frombuffer(raw, dtype=np.uint8, count=frames * frame_bytes)
+    buffer = buffer.reshape(frames, height, width, 3)
+    return torch.from_numpy(buffer.copy()).permute(0, 3, 1, 2).contiguous()
+
+
 def frames_to_float(frames: torch.Tensor, device="cuda") -> torch.Tensor:
     """``(T,3,H,W)`` uint8 -> ``(1,T,3,H,W)`` float in ``[-1, 1]``."""
     return (frames.to(device).float() / 127.5 - 1.0).unsqueeze(0)

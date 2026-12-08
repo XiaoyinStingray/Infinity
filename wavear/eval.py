@@ -32,7 +32,6 @@ import json
 import os
 from dataclasses import dataclass, field
 
-import numpy as np
 import torch
 
 from .grid import Cell, Grid
@@ -50,47 +49,6 @@ GEN_MODE = "argmax"
 # ----------------------------------------------------------------------
 # input: YUV420 8 bit -> (1,T,3,H,W) in [-1,1]
 # ----------------------------------------------------------------------
-def yuv420_frame_indices(frames: int, source_fps: float, fps: float) -> list[int]:
-    """Nearest source frame for each output frame (deterministic, no averaging)."""
-    if frames < 1 or source_fps <= 0 or fps <= 0:
-        raise ValueError(f"bad frames/fps: {frames}, {source_fps}, {fps}")
-    step = source_fps / fps
-    return [int(round(i * step)) for i in range(frames)]
-
-
-def read_yuv420(path: str, height: int, width: int, indices: list[int]) -> torch.Tensor:
-    """Read the requested frames of a planar YUV420 8-bit file -> (T,3,H,W) uint8."""
-    frame_bytes = height * width * 3 // 2
-    need = max(indices) + 1
-    out = []
-    with open(path, "rb") as handle:
-        for index in indices:
-            handle.seek(index * frame_bytes)
-            raw = handle.read(frame_bytes)
-            if len(raw) != frame_bytes:
-                raise ValueError(f"{path}: frame {index} truncated")
-            y = np.frombuffer(raw[: height * width], dtype=np.uint8).reshape(height, width)
-            uv = np.frombuffer(raw[height * width :], dtype=np.uint8).reshape(
-                height // 2, width // 2, 2
-            )
-            u = uv[:, :, 0].repeat(2, axis=0).repeat(2, axis=1)
-            v = uv[:, :, 1].repeat(2, axis=0).repeat(2, axis=1)
-            out.append(np.stack([y, u, v], axis=0))
-    return torch.from_numpy(np.stack(out))
-
-
-def yuv_to_rgb(yuv: torch.Tensor) -> torch.Tensor:
-    """(T,3,H,W) uint8 YUV -> float RGB in [-1,1] (BT.601 full-range)."""
-    y = yuv[:, 0].float()
-    u = yuv[:, 1].float() - 128.0
-    v = yuv[:, 2].float() - 128.0
-    r = y + 1.402 * v
-    g = y - 0.344136 * u - 0.714136 * v
-    b = y + 1.772 * u
-    rgb = torch.stack([r, g, b], dim=1).clamp(0, 255)
-    return rgb / 127.5 - 1.0
-
-
 def load_clip(
     path: str,
     *,
@@ -102,24 +60,41 @@ def load_clip(
     out_height: int,
     out_width: int,
 ) -> tuple[torch.Tensor, dict]:
-    """YUV clip -> (1,T,3,out_h,out_w) in [-1,1] plus the resize record."""
-    if height % 2 or width % 2:
-        raise ValueError(f"YUV420 needs even dimensions, got {height}x{width}")
-    indices = yuv420_frame_indices(frames, source_fps, fps)
-    yuv = read_yuv420(path, height, width, indices)
-    rgb = yuv_to_rgb(yuv)
-    if (height, width) != (out_height, out_width):
-        rgb = torch.nn.functional.interpolate(
-            rgb, size=(out_height, out_width), mode="bilinear", align_corners=False
-        )
+    """YUV clip -> (1,T,3,out_h,out_w) in [-1,1] plus the decode record.
+
+    Pixels come from the **shared** ffmpeg reader (``wavear.data.decode_yuv_clip``),
+    i.e. the exactly same filter chain as the test-set VAE ladder
+    (``tools/diff_vae_ladder.py``).  That matters: the encoder input, the GT the
+    metrics compare against, and the frozen-VAE bracket must share one pixel
+    definition, otherwise colour/range differences show up as LPIPS.
+
+    A hand-rolled BT.601 full-range converter was used before; HEVC-B / UVG are
+    limited-range BT.709, so it biased every reconstruction (review 2026-12-08).
+    """
+    from .data import decode_yuv_clip, frames_to_float
+
+    raw = decode_yuv_clip(
+        path,
+        frames,
+        source_height=height,
+        source_width=width,
+        source_fps=source_fps,
+        fps=fps,
+        height=out_height,
+        width=out_width,
+    )
     meta = {
         "source_fps": source_fps,
         "fps": fps,
         "source_size": [height, width],
-        "resize": "bilinear" if (height, width) != (out_height, out_width) else "none",
-        "frame_indices": indices,
+        "resize": (
+            "ffmpeg bicubic"
+            if (height, width) != (out_height, out_width)
+            else "none"
+        ),
+        "filter": f"fps={fps:g},scale={out_width}:{out_height}:flags=bicubic,setsar=1",
     }
-    return rgb.unsqueeze(0).contiguous(), meta
+    return frames_to_float(raw, device="cuda"), meta
 
 
 # ----------------------------------------------------------------------
@@ -175,8 +150,15 @@ class DecodeResult:
 
 
 def _cell_input(codes: dict[Cell, torch.Tensor], grid: Grid, cell: Cell, known: tuple[Cell, ...]):
-    same = codesum_at(codes, grid, cell, known)
-    return same
+    """Code-sum of the cell's **same-frame coarser** cells only (INTERFACES §2).
+
+    ``known`` is everything decoded so far; it must be filtered, otherwise cell 0
+    loses its SOS and coarser cells see finer-scale codes (a state-contract
+    violation that would make the reconstruction better than the codec).
+    """
+    k, t = cell
+    prefix = tuple(c for c in known if c[1] == t and c[0] < k)
+    return codesum_at(codes, grid, cell, prefix)
 
 
 def _forward_frame(
@@ -227,7 +209,22 @@ def decode_stream(
     temporal,
     temporal_vae: bool = False,
 ) -> DecodeResult:
-    """Decode ``stream.war2`` with no GT: transmitted bits + argmax suffix."""
+    """Decode ``stream.war2`` with no GT: transmitted bits + argmax suffix.
+
+    Forwards per frame (review 2026-12-08).  Every transmitted cell of a frame
+    is already in the payload, so *one* pass is enough to score all of them --
+    and it also scores the first suffix scale, whose prefix (cells ``< limit``)
+    is complete.  Each further suffix scale needs one more pass (its input
+    contains the previous generated scale), so a frame costs
+
+    ```text
+    passes = 1 + max(0, K - 1 - limit),   limit = K on I frames, k_tx on P
+    ```
+
+    instead of ``K``.  The adapter cache is written only by the pass in which
+    every cell's prefix is known (``limit >= K - 1``, or the last suffix pass):
+    earlier passes hold garbage hiddens for the not-yet-decoded cells.
+    """
     stream = Bitstream.from_bytes(stream_bytes)
     header = stream.header
     if header.frames != grid.frames or header.scales != grid.num_scales:
@@ -241,13 +238,40 @@ def decode_stream(
     if plan.i_flags != header.i_flags:
         raise ValueError("header I/P flags disagree with i_period")
 
+    # The module owns the adapter reference geometry.  A stream decoded with a
+    # different k_tx / GOP / mask would silently build the wrong refs
+    # (P2, review 2026-12-08), so refuse instead of producing a plausible image.
+    module_plan = getattr(temporal, "plan", None)
+    if module_plan is None:
+        raise ValueError("temporal module has no plan; cannot check the stream")
+    if module_plan.k_tx != header.k_tx:
+        raise ValueError(f"module k_tx {module_plan.k_tx} != stream k_tx {header.k_tx}")
+    if module_plan.resolved_i_period != header.i_period:
+        raise ValueError(
+            f"module i_period {module_plan.resolved_i_period} != stream {header.i_period}"
+        )
+    geometry = getattr(temporal, "geometry", None)
+    if geometry != header.mask_id:
+        raise ValueError(f"module geometry {geometry!r} != stream mask {header.mask_id!r}")
+
+    n_bits = header.d_bits
     bits_flat = RawBitCoder().decode(stream.payload).cuda()
+    expected_bits = sum(grid.cell_tokens(c[0]) for c in plan.tx_cells()) * n_bits
+    if bits_flat.numel() < expected_bits:
+        raise ValueError(
+            f"payload has {bits_flat.numel()} bits, header needs {expected_bits}"
+        )
+    if bits_flat.numel() - expected_bits >= 8:
+        raise ValueError(
+            f"payload has {bits_flat.numel() - expected_bits} trailing bits "
+            "(>= one byte): header and payload disagree"
+        )
+
     cursor = 0
     bits_by_cell: dict[Cell, torch.Tensor] = {}
     q_by_cell: dict[Cell, torch.Tensor] = {}
     uncertainty: dict[Cell, dict[str, torch.Tensor]] = {}
-    n_bits = header.d_bits
-    tx_nll = torch.zeros(())
+    tx_nll = torch.zeros((), device=bits_flat.device)
 
     def take(cell: Cell, count: int) -> torch.Tensor:
         nonlocal cursor
@@ -257,43 +281,67 @@ def decode_stream(
                 f"stream exhausted at {cell}: need {count * n_bits} bits, have {chunk.numel()}"
             )
         cursor += count * n_bits
-        return chunk.reshape(1, count, n_bits).to(device=bits_flat.device, dtype=torch.float32)
+        return chunk.reshape(1, count, n_bits).to(torch.float32)
+
+    def cell_logits_of(logits: torch.Tensor, layout: VideoLayout, cell: Cell):
+        h = grid.scale(cell[0]).height
+        w = grid.scale(cell[0]).width
+        sl = layout.token_slice(cell)
+        return logits[:, sl].reshape(1, h * w, n_bits, 2)
 
     cache: dict = {}
     recon_frames = []
-    schedule = tuple((1, grid.scale(k).height, grid.scale(k).width) for k in range(grid.num_scales))
+    schedule = tuple(
+        (1, grid.scale(k).height, grid.scale(k).width) for k in range(grid.num_scales)
+    )
+    last = grid.num_scales - 1
     for t in range(grid.frames):
-        known: list[Cell] = []
-        for k in range(grid.num_scales):
+        limit = grid.num_scales if plan.is_i(t) else plan.k_tx
+        # (1) transmitted cells: read them out of the payload before any forward
+        for k in range(limit):
             cell = (k, t)
             h, w = grid.scale(k).height, grid.scale(k).width
-            logits, layout = _forward_frame(
-                temporal, grid, t, q_by_cell, tuple(known), text,
-                cache=cache, capture=(k == grid.num_scales - 1),
-                depth=int(model.d_vae),
-            )
-            sl = layout.token_slice(cell)
-            cell_logits = logits[:, sl].reshape(1, h * w, n_bits, 2)
-            probs = torch.softmax(cell_logits, dim=-1)
+            bits = take(cell, h * w)
+            bits_by_cell[cell] = bits
+            q_by_cell[cell] = bits_to_codes(vae.quantizer, bits, h, w)
 
-            if plan.is_tx(cell):
-                bits = take(cell, h * w)
-                p_true = probs.gather(-1, bits.long().unsqueeze(-1)).squeeze(-1)
-                tx_nll = tx_nll + float((-torch.log2(p_true.clamp_min(1e-12))).sum())
-            else:
-                bits = cell_logits.argmax(dim=-1).squeeze(-1).to(torch.float32)
-                top2 = cell_logits.topk(2, dim=-1).values
-                # per token: average over the d_bits binary channels
-                entropy = (-(probs * torch.log2(probs.clamp_min(1e-12))).sum(-1)).mean(-1)
-                margin = (top2[..., 0] - top2[..., 1]).mean(-1)
-                p_argmax = (
-                    probs.gather(-1, bits.long().unsqueeze(-1)).squeeze(-1).mean(-1)
+        known: list[Cell] = [(k, t) for k in range(limit)]
+        # (2) one pass scores every transmitted cell (and cell `limit`, if any)
+        logits, layout = _forward_frame(
+            temporal, grid, t, q_by_cell, tuple(known), text,
+            cache=cache, capture=(limit >= last), depth=int(model.d_vae),
+        )
+        for k in range(limit):
+            cell = (k, t)
+            cell_logits = cell_logits_of(logits, layout, cell)
+            probs = torch.softmax(cell_logits, dim=-1)
+            p_true = probs.gather(
+                -1, bits_by_cell[cell].long().unsqueeze(-1)
+            ).squeeze(-1)
+            tx_nll = tx_nll + (-torch.log2(p_true.clamp_min(1e-12))).sum()
+
+        # (3) suffix: the first scale comes from the pass above
+        for k in range(limit, grid.num_scales):
+            cell = (k, t)
+            h, w = grid.scale(k).height, grid.scale(k).width
+            if k > limit:
+                logits, layout = _forward_frame(
+                    temporal, grid, t, q_by_cell, tuple(known), text,
+                    cache=cache, capture=(k == last), depth=int(model.d_vae),
                 )
-                uncertainty[cell] = {
-                    "entropy": entropy.reshape(h * w),
-                    "margin": margin.reshape(h * w),
-                    "p_argmax": p_argmax.reshape(h * w),
-                }
+            cell_logits = cell_logits_of(logits, layout, cell)
+            probs = torch.softmax(cell_logits, dim=-1)
+            bits = cell_logits.argmax(dim=-1).squeeze(-1).to(torch.float32)
+            top2 = cell_logits.topk(2, dim=-1).values
+            # per token: average over the d_bits binary channels
+            entropy = (-(probs * torch.log2(probs.clamp_min(1e-12))).sum(-1)).mean(-1)
+            margin = (top2[..., 0] - top2[..., 1]).mean(-1)
+            p_argmax = probs.gather(-1, bits.long().unsqueeze(-1)).squeeze(-1).mean(-1)
+            uncertainty[cell] = {
+                "entropy": entropy.reshape(h * w),
+                "margin": margin.reshape(h * w),
+                "p_argmax": p_argmax.reshape(h * w),
+            }
             bits_by_cell[cell] = bits
             q_by_cell[cell] = bits_to_codes(vae.quantizer, bits, h, w)
             known.append(cell)
@@ -303,8 +351,8 @@ def decode_stream(
         recon_frames.append(tok_vae.decode(vae, code_sum, temporal=temporal_vae))
 
     recon = torch.cat(recon_frames, dim=2)
-    if cursor > bits_flat.numel():
-        raise AssertionError("read past the payload")
+    if cursor != expected_bits:
+        raise AssertionError(f"read {cursor} bits, header declares {expected_bits}")
 
     stats = stream_stats(
         header=header, plan=plan, grid=grid, stream=stream,
@@ -370,7 +418,9 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
     parser.add_argument("--source-width", type=int, default=None)
     parser.add_argument("--frames", type=int, default=17)
     parser.add_argument("--k-tx", type=int, default=6)
-    parser.add_argument("--i-period", type=int, default=33)
+    parser.add_argument("--i-period", type=int, default=33,
+                        help="declared GOP of the checkpoint; keep 33 for a 17-frame "
+                             "eval clip, otherwise e_time/b_dt shapes will not load")
     parser.add_argument("--out", required=True)
     parser.add_argument("--pn", default=None, help="override the model pn (debug: 0.25M)")
     parser.add_argument("--num-scales", type=int, default=None)
@@ -462,6 +512,10 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
         "width": args.width,
         "frames": args.frames,
         "num_scales": num_scales,
+        "d_bits": header.d_bits,
+        "mask_id": header.mask_id,
+        "gen_mode": header.gen_mode,
+        "vae_path": model_args["vae_path"],
         **load_meta,
         **result.stats,
     }
