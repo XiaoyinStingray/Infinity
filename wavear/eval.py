@@ -146,12 +146,14 @@ def encode_stream(codes: ClipCodes, plan: PrefixPlan, header: Header) -> Bitstre
     return Bitstream(header=header, payload=payload, side={})
 
 
-def header_for(grid: Grid, plan: PrefixPlan, height: int, width: int) -> Header:
+def header_for(
+    grid: Grid, plan: PrefixPlan, height: int, width: int, i_period: int | None = None
+) -> Header:
     return Header(
         frames=grid.frames,
         scales=grid.num_scales,
         k_tx=plan.k_tx,
-        i_period=i_period_of(plan),
+        i_period=i_period if i_period is not None else i_period_of(plan),
         height=height,
         width=width,
         mask_id="ben",
@@ -405,7 +407,7 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
         print(f"[eval] milestone {args.ckpt}: {report}")
 
     plan = gop_plan(grid, args.k_tx, i_period=args.i_period)
-    header = header_for(grid, plan, args.height, args.width)
+    header = header_for(grid, plan, args.height, args.width, i_period=args.i_period)
     if args.decode_only:
         with open(os.path.join(args.out, "stream.war2"), "rb") as handle:
             stream = Bitstream.from_bytes(handle.read())
@@ -459,7 +461,7 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
         "height": args.height,
         "width": args.width,
         "frames": args.frames,
-        "num_scales": args.num_scales,
+        "num_scales": num_scales,
         **load_meta,
         **result.stats,
     }
