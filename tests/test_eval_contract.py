@@ -123,7 +123,9 @@ def test_header_round_trip(run):
     from wavear.protocol import Bitstream, Header
 
     header = run["header"]
-    assert Header.from_bytes(header.to_bytes()) == header
+    restored, used = Header.from_bytes(header.to_bytes())
+    assert used == len(header.to_bytes())
+    assert restored == header
     parsed = Bitstream.from_bytes(run["raw"])
     assert parsed.header == header
     assert parsed.side == {}

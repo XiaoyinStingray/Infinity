@@ -469,7 +469,7 @@ class TemporalInfinity(nn.Module):
         if per_frame:
             return self._forward_per_frame(codes, text, layout, cache)
         batch = next(iter(codes.q_by_cell.values())).shape[0]
-        dtype = codes.q_by_cell[(0, 0)].dtype
+        dtype = next(iter(codes.q_by_cell.values())).dtype
         inputs = self.cell_inputs(codes, layout, batch, dtype, "cuda")
         x = assemble_input(
             layout, self.dense, inputs, embed=self.embed, sos=text.sos
@@ -644,7 +644,7 @@ class TemporalInfinity(nn.Module):
         t = 0
         layout = VideoLayout.build(self.grid, self.plan, (t,))
         batch = next(iter(codes.q_by_cell.values())).shape[0]
-        dtype = codes.q_by_cell[(0, 0)].dtype
+        dtype = next(iter(codes.q_by_cell.values())).dtype
         inputs = self.cell_inputs(codes, layout, batch, dtype, "cuda")
         x_ours = assemble_input(
             layout, self.dense, inputs, embed=self.embed, sos=text.sos
