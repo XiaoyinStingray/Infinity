@@ -1,0 +1,30 @@
+#!/bin/bash
+# E1 (diffusion) on a 4090D: same extraction as diff_e1_extract.pbs, but 24 GB.
+# The A800 1:S request sat queued ("not enough of the right type of nodes"),
+# and 720p *inference* was measured to fit in 24 GB (G121/3090 preflight,
+# 2.66 s/pass, ~90 min for 2034 passes).  4090D is also the PLAN's default
+# resource; the A800 exception was only for the believed 24 GB OOM.
+#
+#   ssh ghead
+#   cd /ghome/zhaojy/tasks/Infinity-diff
+#   qsub -q batch wavear/pbs/diff_e1_extract_4090.pbs
+#PBS -N diffe1g
+#PBS -o /gdata1/zhaojy/exp/ProjectInfinity/logs/diffe1g.${PBS_JOBID}.out
+#PBS -e /gdata1/zhaojy/exp/ProjectInfinity/logs/diffe1g.${PBS_JOBID}.err
+#PBS -l nodes=1:gpus=1:e
+#PBS -l walltime=02:30:00
+#PBS -r y
+
+cd $PBS_O_WORKDIR
+ulimit -c 0 2>/dev/null || true
+mkdir -p /gdata1/zhaojy/exp/ProjectInfinity/logs
+
+EXTRA_ENV=""
+for v in OUT CKPT K_TX FRAMES CLIPS; do
+  if [ -n "${!v:-}" ]; then EXTRA_ENV="${EXTRA_ENV} -e ${v}=${!v}"; fi
+done
+
+startdocker -P /ghome/zhaojy -D /gdata1/zhaojy/ \
+  -u "--shm-size 32G -e HOME=/gdata1/zhaojy -e USER=zhaojy -e LOGNAME=zhaojy -e TORCH_EXTENSIONS_DIR=/gdata1/zhaojy/.cache/torch_extensions ${EXTRA_ENV}" \
+  -c "bash $PBS_O_WORKDIR/wavear/pbs/run_diff_e1_extract.sh" \
+  bit:5000/xiongzw_py310_torch26
