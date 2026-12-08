@@ -872,7 +872,12 @@ def load_infinity_checkpoint(
         train_h_div_w_list=train_h_div_w_list,
         rope2d_normalized_by_hw=rope2d_normalized_by_hw,
     )
-    state = torch.load(model_path, map_location="cpu")
+    # mmap: the 2B checkpoint is 8.8 GB on CPU; mapping it avoids doubling that
+    # in host RAM (a SIGKILL 137 after 7 h looked like a node-level OOM).
+    try:
+        state = torch.load(model_path, map_location="cpu", mmap=True)
+    except RuntimeError:
+        state = torch.load(model_path, map_location="cpu")
     state, moved = remap_block_chunk_keys(state, depth=len(infinity.unregistered_blocks))
     if moved:
         print(f"[load_infinity_checkpoint] remapped block_chunks.* keys ({moved} chunks)")
@@ -893,6 +898,12 @@ def load_infinity_checkpoint(
             f"; unexpected[:3]={report.unexpected_keys[:3]}"
         )
     print("[load_infinity_checkpoint] missing=0 unexpected=0")
+    import gc
+
+    del state
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
     _freeze(infinity)
     return infinity
 
