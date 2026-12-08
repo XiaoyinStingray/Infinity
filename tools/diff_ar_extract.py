@@ -52,7 +52,8 @@ DEFAULT_FFMPEG = "/gdata1/zhaojy/tools/ffmpeg/ffmpeg"
 def get_args(argv=None):
     parser = argparse.ArgumentParser(description="E1 AR-only extraction")
     parser.add_argument("--model-args", default="wavear/pbs/model_args_2b.json")
-    parser.add_argument("--ckpt", required=True)
+    parser.add_argument("--ckpt", default=None,
+                        help="milestone (new params only); not needed with --random")
     parser.add_argument("--pn", default="1M")
     parser.add_argument("--frames", type=int, default=17)
     parser.add_argument("--i-period", type=int, default=33,
@@ -67,6 +68,9 @@ def get_args(argv=None):
     parser.add_argument("--ffmpeg", default=DEFAULT_FFMPEG)
     parser.add_argument("--out", required=True)
     parser.add_argument("--skip-existing", action="store_true")
+    parser.add_argument("--random", action="store_true",
+                        help="Gate 0: random small trunk (never the 2B); needs --pn 0.06M")
+    parser.add_argument("--model-type", default="infinity_layer12_po2")
     return parser.parse_args(argv)
 
 
@@ -150,17 +154,31 @@ def main(argv=None) -> int:
 
     print(f"[extract] {len(clips)} clips x {len(k_txs)} k_tx, {grid.frames} frames, "
           f"{height}x{width}, {grid.num_scales} scales", flush=True)
-    vae = load_vae(model_args["vae_path"], model_args.get("vae_type", 32))
-    model = load_infinity_checkpoint(
-        vae,
-        model_args["model_path"],
-        model_type=model_args.get("model_type", "infinity_2b"),
-        pn=args.pn,
-        bf16=bool(model_args.get("bf16", 1)),
-    )
+    if args.random:
+        if args.pn == "1M":
+            raise SystemExit("--random is Gate 0 only; pass --pn 0.06M (never the 2B)")
+        from wavear.infinity_trunk import build_random_infinity
+
+        vae = load_vae(model_args["vae_path"], model_args.get("vae_type", 32))
+        model = build_random_infinity(
+            vae, model_type=args.model_type, pn=args.pn, batch_size=1
+        )
+        print(f"[extract] RANDOM trunk {args.model_type} pn={args.pn} (Gate 0)", flush=True)
+    else:
+        if not args.ckpt:
+            raise SystemExit("--ckpt is required unless --random")
+        vae = load_vae(model_args["vae_path"], model_args.get("vae_type", 32))
+        model = load_infinity_checkpoint(
+            vae,
+            model_args["model_path"],
+            model_type=model_args.get("model_type", "infinity_2b"),
+            pn=args.pn,
+            bf16=bool(model_args.get("bf16", 1)),
+        )
     temporal = TemporalInfinity(model, grid=grid, plan=plan0).to("cuda")
-    report = load_new_parameters(temporal, args.ckpt)
-    print(f"[extract] milestone {args.ckpt}: {report}", flush=True)
+    if not args.random:
+        report = load_new_parameters(temporal, args.ckpt)
+        print(f"[extract] milestone {args.ckpt}: {report}", flush=True)
     text = prepare_text(model, null_label(model, 1))
 
     perceptual = Perceptual(device="cuda")
