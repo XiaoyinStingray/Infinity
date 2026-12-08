@@ -149,48 +149,53 @@ class DecodeResult:
     stats: dict = field(default_factory=dict)
 
 
-def _cell_input(codes: dict[Cell, torch.Tensor], grid: Grid, cell: Cell, known: tuple[Cell, ...]):
-    """Code-sum of the cell's **same-frame coarser** cells only (INTERFACES §2).
-
-    ``known`` is everything decoded so far; it must be filtered, otherwise cell 0
-    loses its SOS and coarser cells see finer-scale codes (a state-contract
-    violation that would make the reconstruction better than the codec).
-    """
-    k, t = cell
-    prefix = tuple(c for c in known if c[1] == t and c[0] < k)
-    return codesum_at(codes, grid, cell, prefix)
-
-
 def _forward_frame(
     temporal,
     grid: Grid,
     frame: int,
     codes: dict[Cell, torch.Tensor],
-    known: tuple[Cell, ...],
     text,
     cache: dict | None,
     capture: bool,
     depth: int,
 ):
-    """Forward one frame with only ``known`` cells decoded so far.
+    """Forward one frame with the **training** input builder.
 
-    Cells after the current scale get a zero placeholder input; the block-causal
-    mask guarantees their (meaningless) hidden never reaches the current cell.
+    ``temporal.cell_inputs`` is the single source of truth for a cell's input
+    (``same`` = same-frame coarser, ``short``/``long`` = ref-frame dense
+    residuals, ``extra`` = level/type/time embedding).  Re-implementing it here
+    was wrong twice (review 2026-12-08): it fed every decoded cell as the state,
+    and it omitted ``short``/``long`` entirely, i.e. it evaluated a different
+    model than the one that was trained.
+
+    Cells not decoded yet get a zero placeholder; the block-causal mask keeps
+    their (meaningless) hidden out of every cell ``<= current scale``.
     """
-    from .model import CellInput, assemble_input
+    from .model import assemble_input
+    from .token import ClipCodes
 
     layout = VideoLayout.build(grid, temporal.plan, (frame,))
-    inputs: dict[Cell, CellInput] = {}
+    q = dict(codes)
     for k in range(grid.num_scales):
         cell = (k, frame)
-        same = _cell_input(codes, grid, cell, known)
-        if same is None and k > 0:
-            h, w = grid.scale(k).height, grid.scale(k).width
-            same = torch.zeros(1, depth, h, w, device="cuda")
-        inputs[cell] = CellInput(
-            same=same,
-            extra=temporal.lvl_extra(k, frame, 1, torch.float32, "cuda"),
-        )
+        if cell not in q:
+            q[cell] = torch.zeros(
+                1,
+                depth,
+                grid.scale(k).height,
+                grid.scale(k).width,
+                device="cuda",
+            )
+    codes_obj = ClipCodes(
+        q_by_cell=q,
+        bits_by_cell={},
+        scale_schedule=tuple(
+            (1, grid.scale(k).height, grid.scale(k).width)
+            for k in range(grid.num_scales)
+        ),
+    )
+    dtype = next(iter(q.values())).dtype
+    inputs = temporal.cell_inputs(codes_obj, layout, 1, dtype, "cuda")
     x = assemble_input(layout, temporal.dense, inputs, embed=temporal.embed, sos=text.sos)
     logits, _, _ = temporal.forward_from_x(
         x, layout, text, cache=cache, capture_detach=True, capture=capture
@@ -305,10 +310,9 @@ def decode_stream(
             bits_by_cell[cell] = bits
             q_by_cell[cell] = bits_to_codes(vae.quantizer, bits, h, w)
 
-        known: list[Cell] = [(k, t) for k in range(limit)]
         # (2) one pass scores every transmitted cell (and cell `limit`, if any)
         logits, layout = _forward_frame(
-            temporal, grid, t, q_by_cell, tuple(known), text,
+            temporal, grid, t, q_by_cell, text,
             cache=cache, capture=(limit >= last), depth=int(model.d_vae),
         )
         for k in range(limit):
@@ -326,7 +330,7 @@ def decode_stream(
             h, w = grid.scale(k).height, grid.scale(k).width
             if k > limit:
                 logits, layout = _forward_frame(
-                    temporal, grid, t, q_by_cell, tuple(known), text,
+                    temporal, grid, t, q_by_cell, text,
                     cache=cache, capture=(k == last), depth=int(model.d_vae),
                 )
             cell_logits = cell_logits_of(logits, layout, cell)
@@ -344,7 +348,6 @@ def decode_stream(
             }
             bits_by_cell[cell] = bits
             q_by_cell[cell] = bits_to_codes(vae.quantizer, bits, h, w)
-            known.append(cell)
 
         q_list = [q_by_cell[(k, t)] for k in range(grid.num_scales)]
         code_sum = tok_vae.sum_codes([q_list], schedule)

@@ -162,11 +162,11 @@ def test_decode_is_reproducible(run):
 
 
 def _reference_bits(run):
-    """Naive reference decode through the *training* input path.
+    """Naive reference decode through ``forward_window`` -> ``cell_inputs``.
 
-    One forward per cell, using ``temporal.forward_window`` -> ``cell_inputs``
-    (which implements ``state = same-frame coarser``) and a fresh cache copy per
-    pass so only the final (fully known) pass is captured.  The fast path in
+    One forward per cell, a fresh cache copy per pass (only the newest, fully
+    known pass is kept), and a persistent ``q_all`` so the dense ``short`` /
+    ``long`` inputs of the reference frames exist.  The fast per-scale path in
     ``wavear.eval`` must reproduce this bit for bit.
     """
     from wavear.protocol import Bitstream, RawBitCoder
@@ -175,32 +175,27 @@ def _reference_bits(run):
     grid, vae, temporal = run["grid"], run["vae"], run["temporal"]
     plan, text, schedule = run["plan"], run["text"], run["schedule"]
     n_bits = run["header"].d_bits
-    total_cells = grid.num_scales
+    total = grid.num_scales
     flat = RawBitCoder().decode(Bitstream.from_bytes(run["raw"]).payload).cuda()
     cursor = 0
     cache: dict = {}
     out: dict = {}
+    q_all: dict = {}
     for t in range(grid.frames):
-        limit = total_cells if plan.is_i(t) else plan.k_tx
-        q = {
-            (k, t): torch.zeros_like(run["codes"].q_by_cell[(k, t)])
-            for k in range(total_cells)
-        }
+        limit = total if plan.is_i(t) else plan.k_tx
+        for k in range(total):
+            q_all[(k, t)] = torch.zeros_like(run["codes"].q_by_cell[(k, t)])
         for k in range(limit):
             h, w = grid.scale(k).height, grid.scale(k).width
             chunk = flat[cursor : cursor + h * w * n_bits]
             cursor += h * w * n_bits
             bits = chunk.reshape(1, h * w, n_bits).float()
             out[(k, t)] = bits
-            q[(k, t)] = bits_to_codes(vae.quantizer, bits, h, w)
+            q_all[(k, t)] = bits_to_codes(vae.quantizer, bits, h, w)
 
-        def forward(known_q):
+        def forward():
             codes = ClipCodes(
-                q_by_cell=dict(known_q),
-                bits_by_cell={
-                    c: torch.zeros(1, grid.cell_tokens(c[0]), n_bits) for c in known_q
-                },
-                scale_schedule=schedule,
+                q_by_cell=q_all, bits_by_cell={}, scale_schedule=schedule
             )
             snapshot = {layer: dict(bucket) for layer, bucket in cache.items()}
             logits, _, layout = temporal.forward_window(
@@ -208,18 +203,17 @@ def _reference_bits(run):
             )
             return logits, layout, snapshot
 
-        if limit == total_cells:  # I frame: one pass builds the cache
-            _, _, cache = forward(q)
+        if limit == total:  # I frame: one pass builds the cache
+            _, _, cache = forward()
             continue
-        for k in range(limit, total_cells):
-            logits, layout, snapshot = forward(q)
+        for k in range(limit, total):
+            logits, layout, snapshot = forward()
             h, w = grid.scale(k).height, grid.scale(k).width
             sl = layout.token_slice((k, t))
-            cell_logits = logits[:, sl].reshape(1, h * w, n_bits, 2)
-            bits = cell_logits.argmax(dim=-1).squeeze(-1).float()
+            bits = logits[:, sl].reshape(1, h * w, n_bits, 2).argmax(-1).squeeze(-1).float()
             out[(k, t)] = bits
-            q[(k, t)] = bits_to_codes(vae.quantizer, bits, h, w)
-            cache = snapshot  # keep the capture of the newest (most complete) pass
+            q_all[(k, t)] = bits_to_codes(vae.quantizer, bits, h, w)
+            cache = snapshot
     return out
 
 
