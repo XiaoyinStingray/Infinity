@@ -481,6 +481,7 @@ class TemporalInfinity(nn.Module):
         *,
         cache: dict | None = None,
         capture_detach: bool = True,
+        capture: bool = True,
     ):
         """Block loop for an already assembled sequence (shared by both paths)."""
         key = self.register_rope(layout)
@@ -495,6 +496,10 @@ class TemporalInfinity(nn.Module):
         )
         step.rope = self.frame_rope()
         step.capture_detach = capture_detach
+        if not capture:
+            # eval decodes a frame once per scale; only the final pass (all
+            # cells present) may write the adapter cache
+            step.capture_cells = ()
         blocks = self.model.unregistered_blocks
         schedule = list(key)
         rope = self.model.rope2d_freqs_grid
