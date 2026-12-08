@@ -371,10 +371,12 @@ def save_checkpoint(path: Path, vae, optimizer, step: int, cfg: TrainConfig, ext
     )
 
 
-def load_checkpoint(path: Path, vae, optimizer=None) -> dict:
+def load_checkpoint(
+    path: Path, vae, optimizer=None, *, load_optimizer: bool = True
+) -> dict:
     blob = torch.load(path, map_location="cpu", weights_only=False)
     vae.load_state_dict(blob["model"], strict=True)
-    if optimizer is not None and "optimizer" in blob:
+    if load_optimizer and optimizer is not None and "optimizer" in blob:
         optimizer.load_state_dict(blob["optimizer"])
     return {"step": int(blob.get("step", 0)), "extra": blob.get("extra", {})}
 
@@ -441,6 +443,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--formal", action="store_true", help="require LPIPS + no-overlap")
     parser.add_argument("--ctx-backprop", action="store_true", help="do NOT detach ctx")
     parser.add_argument("--resume", default=None)
+    parser.add_argument("--resume-model-only", action="store_true",
+                        help="load model weights only; fresh Adam (lower memory)")
     parser.add_argument("--max-minutes", type=float, default=0.0)
     parser.add_argument("--dry-run", action="store_true", help="1 step, no checkpoint")
     parser.add_argument("--no-checkpoints", action="store_true",
@@ -533,9 +537,19 @@ def main(argv: Iterable[str] | None = None) -> int:
     )
     start_step = 0
     if args.resume:
-        state = load_checkpoint(Path(args.resume), vae3d, optimizer)
+        state = load_checkpoint(
+            Path(args.resume),
+            vae3d,
+            optimizer,
+            load_optimizer=not args.resume_model_only,
+        )
         start_step = state["step"]
-        say(f"resumed from {args.resume} at step {start_step}")
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        say(
+            f"resumed from {args.resume} at step {start_step} "
+            f"(model_only={bool(args.resume_model_only)})"
+        )
 
     rng = np.random.default_rng(cfg.seed)
     sampler = ClipSampler(split, root_key="train", frames=cfg.window, seed=cfg.seed)

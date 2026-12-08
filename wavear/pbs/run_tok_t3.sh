@@ -42,4 +42,7 @@ fi
 if [ -n "${RESUME:-}" ]; then
   ARGS+=(--resume "${RESUME}")
 fi
+if [ "${RESUME_MODEL_ONLY:-0}" = "1" ]; then
+  ARGS+=(--resume-model-only)
+fi
 "${PY}" tools/tok_t3_train.py "${ARGS[@]}"
