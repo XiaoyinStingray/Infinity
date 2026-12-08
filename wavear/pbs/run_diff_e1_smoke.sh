@@ -9,7 +9,7 @@ set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=${REPO:-$(cd "${HERE}/../.." && pwd)}
 EXP=${EXP:-/gdata1/zhaojy/exp/ProjectInfinity}
-OUT=${OUT:-${EXP}/diffusion/_debug/e1_smoke/r01}
+OUT=${OUT:-${EXP}/diffusion/_debug/e0_harness/gate0}
 PY=${PY:-/gdata1/zhaojy/envs/infinity/venv/bin/python}
 
 export HOME=${HOME:-/gdata1/zhaojy}
