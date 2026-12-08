@@ -374,8 +374,7 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
     register_169()
     model_args = json.loads(open(args.model_args).read())
     pn = args.pn or model_args.get("pn", "1M")
-    full = scales_for(pn, H_DIV_W_169)
-    num_scales = args.num_scales or len(full)
+    num_scales = args.num_scales or len(scales_for(pn, H_DIV_W_169))
     vae = load_vae(model_args["vae_path"], model_args.get("vae_type", 32))
     # two pieces: the frozen 2B from --model-args, then the milestone
     # (new parameters only) from --ckpt, exactly like training saves it
@@ -383,7 +382,8 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
         vae, model_args["model_path"], model_type=model_args.get("model_type", "infinity_2b"),
         pn=pn, bf16=bool(model_args.get("bf16", 1)),
     )
-    schedule = full[:num_scales]
+    # the tokenizer is per-frame: every scale entry must carry t=1
+    schedule = tok_vae.schedule_169(num_scales)
     grid = tok_vae.grid_169(args.frames, num_scales=num_scales)
     temporal = TemporalInfinity(
         model, grid=grid,
