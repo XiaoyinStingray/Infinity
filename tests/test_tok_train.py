@@ -75,3 +75,15 @@ def test_load_window_requires_new_data_api() -> None:
     sig = inspect.signature(load_window)
     assert "total_frames" in sig.parameters
     assert "ctx" in sig.parameters
+
+
+def test_train_step_with_dists_term() -> None:
+    _, vae, _ = tiny_pair(trainable=True)
+    frames = torch.randn(1, 3, 4, 16, 16)
+    cfg = TrainConfig(steps=2, window=3, ctx=1, amp="fp32", rec=1.0, dists=0.1)
+    optimizer = torch.optim.AdamW([p for p in vae.parameters() if p.requires_grad], lr=1e-3)
+    dummy = lambda a, b: (a - b).abs().mean()
+    stats = train_step(vae, frames, TINY_SCHEDULE, cfg, optimizer, dists=dummy)
+    assert "dists" in stats
+    assert math.isfinite(stats["total"])
+    assert stats["total"] >= 0.1 * stats["dists"] - 1e-6

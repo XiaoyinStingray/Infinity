@@ -16,7 +16,7 @@ mkdir -p /gdata1/zhaojy/exp/ProjectInfinity/logs
 # qsub -v TEST_LIST=/gdata1/zhaojy/datasets/test [WINDOW=8 CTX=2 STEPS=5000 ...]
 # Every listed variable is forwarded into the container only when set.
 EXTRA_ENV=""
-for v in WINDOW CTX STEPS OUT MAX_MINUTES PERC TEMPORAL_L1 TEMPORAL_PERC TEMPORAL_CHUNK VAL_EVERY TEST_LIST RESUME RESUME_MODEL_ONLY; do
+for v in WINDOW CTX STEPS OUT MAX_MINUTES PERC TEMPORAL_L1 TEMPORAL_PERC TEMPORAL_CHUNK VAL_EVERY TEST_LIST RESUME RESUME_MODEL_ONLY DISTS_LOSS; do
   if [ -n "${!v:-}" ]; then EXTRA_ENV="${EXTRA_ENV} -e ${v}=${!v}"; fi
 done
 

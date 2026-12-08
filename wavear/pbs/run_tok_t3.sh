@@ -27,6 +27,7 @@ ARGS=(
   --temporal-perc "${TEMPORAL_PERC:-0.1}"
   --temporal-latent "${TEMPORAL_LATENT:-0.0}"
   --entropy "${ENTROPY:-0.0}"
+  --dists-loss "${DISTS_LOSS:-0.0}"
   --eval-frames "${EVAL_FRAMES:-8}"
   --val-every "${VAL_EVERY:-250}"
   --max-minutes "${MAX_MINUTES:-660}"

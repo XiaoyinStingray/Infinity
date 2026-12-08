@@ -33,6 +33,7 @@ class TokLossWeights:
     temporal_latent: float = 0.0
     entropy: float = 0.0
     entropy_gamma: float = 1.0
+    dists: float = 0.0
     #: must stay 0 in T3-v1; kept for an explicit config error
     gan: float = 0.0
     lecam: float = 0.0

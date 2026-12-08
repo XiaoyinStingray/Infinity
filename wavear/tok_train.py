@@ -71,6 +71,7 @@ class TrainConfig:
     temporal_latent: float = 0.0
     entropy: float = 0.0
     entropy_gamma: float = 1.0
+    dists: float = 0.0
     log_every: int = 10
     val_every: int = 250
     val_clips: int = 8
@@ -107,6 +108,7 @@ class TrainConfig:
             temporal_latent=self.temporal_latent,
             entropy=self.entropy,
             entropy_gamma=self.entropy_gamma,
+            dists=self.dists,
         )
 
     def lr_at(self, step: int) -> float:
@@ -145,6 +147,7 @@ def train_step(
     optimizer: torch.optim.Optimizer,
     *,
     perceptual: Perceptual | None = None,
+    dists=None,
     ctx: int | None = None,
 ) -> dict[str, float]:
     """Forward / backward / step on one causal window.
@@ -189,6 +192,11 @@ def train_step(
     if weights.perc:
         parts["perc"] = perceptual_loss(gt, rec, perceptual)
         loss = loss + weights.perc * parts["perc"]
+    if weights.dists:
+        if dists is None:
+            raise ValueError("dists weight > 0 requires a Dists metric")
+        parts["dists"] = dists(rec, gt)
+        loss = loss + weights.dists * parts["dists"]
     if weights.temporal_l1 or weights.temporal_perc or weights.temporal_latent:
         mask = gop_pair_mask(n_frames, n_frames, batch=1, device=frames.device)
         if ctx > 0:
@@ -434,6 +442,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--temporal-latent", type=float, default=0.0)
     parser.add_argument("--entropy", type=float, default=0.0)
     parser.add_argument("--entropy-gamma", type=float, default=1.0)
+    parser.add_argument("--dists-loss", type=float, default=0.0)
     parser.add_argument("--i-period", type=int, default=None, help="default: one GOP/clip")
     parser.add_argument("--eval-frames", type=int, default=8)
     parser.add_argument("--val-every", type=int, default=250,
@@ -470,6 +479,7 @@ def main(argv: Iterable[str] | None = None) -> int:
         temporal_latent=args.temporal_latent,
         entropy=args.entropy,
         entropy_gamma=args.entropy_gamma,
+        dists=args.dists_loss,
         seed=args.seed,
         detach_ctx=not args.ctx_backprop,
         val_every=max(0, args.val_every),
@@ -528,7 +538,7 @@ def main(argv: Iterable[str] | None = None) -> int:
     say(json.dumps({"load": report.as_dict(), "inflate": inflate.as_dict(),
                     "temporal_chunk": args.temporal_chunk, "conv3d_patched": n_chunk}))
 
-    dists = try_dists(args.device)
+    dists = try_dists(args.device, chunk=2)
 
     optimizer = torch.optim.AdamW(
         [p for p in vae3d.parameters() if p.requires_grad],
@@ -580,6 +590,7 @@ def main(argv: Iterable[str] | None = None) -> int:
             cfg,
             optimizer,
             perceptual=perceptual,
+            dists=dists,
             ctx=offset,
         )
         stats["step"] = step

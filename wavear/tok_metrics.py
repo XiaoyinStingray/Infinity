@@ -140,9 +140,9 @@ def _chunked_mean(fn, a: torch.Tensor, b: torch.Tensor, chunk: int) -> torch.Ten
     return total / count
 
 
-def try_dists(device: str | torch.device = "cuda") -> Dists | None:
+def try_dists(device: str | torch.device = "cuda", *, chunk: int = 4) -> Dists | None:
     try:
-        return Dists(device=device)
+        return Dists(device=device, chunk=chunk)
     except ImportError:
         return None
 
