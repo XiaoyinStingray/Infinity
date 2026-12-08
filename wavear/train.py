@@ -94,6 +94,13 @@ def bit_cross_entropy(logits: torch.Tensor, bits: torch.Tensor) -> torch.Tensor:
     )
 
 
+def ideal_bits(logits: torch.Tensor, bits: torch.Tensor) -> float:
+    """Sum of ``-log2 p(y_true)`` for the given logits/bits (no entropy coder)."""
+    probs = torch.softmax(logits.reshape(*logits.shape[:2], -1, 2), dim=-1)
+    true_p = probs.gather(-1, bits.long().unsqueeze(-1)).squeeze(-1).clamp_min(1e-12)
+    return float((-torch.log2(true_p)).sum().detach())
+
+
 def cells_of(layout: VideoLayout) -> tuple[Cell, ...]:
     return tuple(layout.ranges)
 
@@ -129,9 +136,17 @@ def step_metrics(
     height: int,
     width: int,
     kv_tokens: int | None = None,
+    i_frame: dict | None = None,
     extra: dict | None = None,
 ) -> dict[str, float]:
-    """Loss / accuracy / rate numbers for one step (all floats in bpp units)."""
+    """Loss / accuracy / rate numbers for one step (all floats in bpp units).
+
+    ``i_frame`` carries the I-frame contribution that is outside ``layout``
+    (training uses a P-only window; the I frame lives in the prefix cache):
+    ``{"tokens": int, "nominal_bits": float, "ideal_bits": float}``.
+    The codec bpp (``nominal_bpp`` / ``rate_bpp_ideal``) always includes it;
+    ``p_frame_*`` is the P-only proxy and must not be reported as codec bpp.
+    """
     bit_loss = bit_cross_entropy(logits, bits)  # (B, L, d)
     token_loss = bit_loss.mean(dim=-1)  # (B, L)
     loss = token_loss.mean()
@@ -146,31 +161,86 @@ def step_metrics(
     true_p = probs.gather(-1, bits.long().unsqueeze(-1)).squeeze(-1).clamp_min(1e-12)
     neg_log2 = -torch.log2(true_p)  # (B, L, d)
 
-    keep = tx_cells(plan, layout, k_tx)
-    if not keep:
-        # k_tx = 0 with no I frame in the window: nothing is transmitted
-        tx_bits = neg_log2.new_zeros(())
-        tx_tokens = 0
-    elif keep == cells_of(layout):
-        tx_bits = neg_log2.sum()
-        tx_tokens = sum(layout.grid.cell_tokens(cell[0]) for cell in keep)
+    p_cells = tuple(c for c in tx_cells(plan, layout, k_tx) if not plan.is_i(c[1]))
+    i_cells = tuple(c for c in tx_cells(plan, layout, k_tx) if plan.is_i(c[1]))
+
+    def _sum(cells: tuple[Cell, ...]) -> tuple[float, int]:
+        if not cells:
+            return 0.0, 0
+        if cells == cells_of(layout):
+            return (
+                float(neg_log2.sum()),
+                sum(layout.grid.cell_tokens(cell[0]) for cell in cells),
+            )
+        return (
+            float(gather_cells(neg_log2, layout, cells).sum()),
+            sum(layout.grid.cell_tokens(cell[0]) for cell in cells),
+        )
+
+    d_bits = bits.shape[-1]
+    p_ideal, p_tokens = _sum(p_cells)
+    p_nominal = p_tokens * d_bits
+    p_pixels = height * width * len(layout.frames)
+
+    if i_cells:
+        # The layout itself contains the I frame(s); no separate i_frame needed.
+        i_ideal, i_tokens = _sum(i_cells)
+        i_nominal = i_tokens * d_bits
+        i_from_layout = True
+    elif i_frame is not None:
+        i_ideal = float(i_frame["ideal_bits"])
+        i_nominal = float(i_frame["nominal_bits"])
+        i_tokens = int(i_frame["tokens"])
+        i_from_layout = False
     else:
-        tx_bits = gather_cells(neg_log2, layout, keep).sum()
-        tx_tokens = sum(layout.grid.cell_tokens(cell[0]) for cell in keep)
-    pixels = height * width * len(layout.frames)
+        i_ideal, i_nominal, i_tokens, i_from_layout = 0.0, 0.0, 0, False
+
+    # Codec bpp: the I frame + the frames in this layout.
+    # * training: I frame + W P frames = the narrow window (denominator W+1);
+    # * eval:    I frame + all P frames already in the layout (denominator T).
+    window_frames = len(layout.frames) + (1 if (i_frame is not None and not i_from_layout) else 0)
+    window_pixels = height * width * window_frames
+    window_ideal = p_ideal + i_ideal
+    window_nominal = p_nominal + i_nominal
 
     out = {
         "loss": float(loss),
         "bit_acc": float(bit_acc),
         "token_acc": float(token_acc),
-        "rate_bpp_ideal": float(tx_bits) / pixels,
-        "nominal_bits": float(tx_tokens * bits.shape[-1]),
-        "nominal_bpp": float(tx_tokens * bits.shape[-1]) / pixels,
-        "tx_tokens": float(tx_tokens),
+        # ---- codec bpp: includes the I frame ----------------------------
+        "rate_bpp_ideal": window_ideal / window_pixels,
+        "nominal_bits": window_nominal,
+        "nominal_bpp": window_nominal / window_pixels,
+        "tx_tokens": float(p_tokens + i_tokens),
+        "window_frames": float(window_frames),
+        "window_tx_tokens": float(p_tokens + i_tokens),
+        "window_nominal_bits": window_nominal,
+        "window_nominal_bpp": window_nominal / window_pixels,
+        "window_rate_bpp_ideal": window_ideal / window_pixels,
+        # ---- P-frame-only proxy: never report as codec bpp -------------
+        "p_frame_rate_bpp_ideal": p_ideal / p_pixels,
+        "p_frame_nominal_bits": float(p_nominal),
+        "p_frame_nominal_bpp": p_nominal / p_pixels,
+        "p_frame_tx_tokens": float(p_tokens),
+        # ---- I-frame contribution --------------------------------------
+        "i_frame_rate_bpp_ideal": float(i_ideal),
+        "i_frame_nominal_bits": float(i_nominal),
+        "i_frame_tx_tokens": float(i_tokens),
         "tokens": float(layout.num_tokens),
         "k_tx": float(k_tx),
         "frames": float(len(layout.frames)),
     }
+    if set(layout.frames) == set(range(plan.frames)):
+        full_pixels = height * width * plan.frames
+        out.update(
+            {
+                "full_clip_frames": float(plan.frames),
+                "full_clip_tx_tokens": float(p_tokens + i_tokens),
+                "full_clip_nominal_bits": float(window_nominal),
+                "full_clip_nominal_bpp": window_nominal / full_pixels,
+                "full_clip_rate_bpp_ideal": window_ideal / full_pixels,
+            }
+        )
     if kv_tokens is not None:
         out["kv_tokens"] = float(kv_tokens)
         out["kv_per_query_token"] = float(kv_tokens) / max(out["tokens"], 1.0)
@@ -347,6 +417,31 @@ def run(
         data_started = time.time()
         step_codes = codes() if callable(codes) else codes
         data_s = time.time() - data_started
+
+        # I-frame contribution: it lives outside the P-only window, and the
+        # codec bpp must include it (PLAN/INTERFACES §5).  One extra I-frame
+        # forward per step; no grad, the frozen image codec is fixed.
+        i_started = time.time()
+        d_bits = next(iter(step_codes.bits_by_cell.values())).shape[-1]
+        i_tokens = grid.tokens_per_frame
+        with torch.no_grad():
+            if forward_call is not None:
+                i_logits, i_layout = forward_call(
+                    step_codes, step_text, window=(0,), prefix=()
+                )
+            else:
+                i_logits, _i_h, i_layout = module.forward_window(
+                    step_codes, step_text, frames=(0,), prefix=()
+                )
+            i_bits = gather_targets(step_codes.bits_by_cell, cells_of(i_layout))
+            i_ideal = ideal_bits(i_logits, i_bits)
+        i_frame = {
+            "tokens": int(i_tokens),
+            "nominal_bits": float(i_tokens * d_bits),
+            "ideal_bits": i_ideal,
+        }
+        i_frame_s = time.time() - i_started
+
         window = sample_window(plan, cfg, generator)
         k_tx = sample_k_tx(cfg, generator)
 
@@ -394,10 +489,12 @@ def run(
             height=height,
             width=width,
             kv_tokens=kv_tokens,
+            i_frame=i_frame,
             extra={
                 "grad_norm": float(grad_norm),
                 "step_time_s": time.time() - started,
                 "data_s": data_s,
+                "i_frame_s": i_frame_s,
                 "fwd_s": fwd_s,
                 "gpu_peak_gib": torch.cuda.max_memory_allocated() / 2**30
                 if torch.cuda.is_available()

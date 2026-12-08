@@ -24,12 +24,15 @@ from wavear.token import ClipCodes, codesum_at, ref_frame_cells, same_frame_cell
 from wavear.train import (
     TrainConfig,
     bit_cross_entropy,
+    cells_of,
     count_kv_tokens,
     gather_targets,
     gate_stats,
+    ideal_bits,
     run,
     sample_k_tx,
     sample_window,
+    step_metrics,
     trainable_parameters,
     tx_cells,
 )
@@ -137,6 +140,66 @@ def test_tx_cells_respects_i_frames_and_k_tx() -> None:
     keep = tx_cells(plan, layout, k_tx=1)
     assert [(c[0], c[1]) for c in keep] == [(0, 0), (1, 0), (2, 0), (0, 1)]
     assert layout.grid.cell_tokens(0) == 1
+
+
+def test_codec_bpp_includes_i_frame_but_p_frame_proxy_is_separate() -> None:
+    grid, plan, codes, trunk, text = make_case(frames=4, scales=3)
+    window = (1, 2)
+    layout = VideoLayout.build(grid, plan, window)
+    logits, _, _ = trunk.forward_window(codes, text, frames=window)
+    bits = gather_targets(codes.bits_by_cell, cells_of(layout))
+
+    # Training layout is P-only; the I frame lives outside it.
+    i_layout = VideoLayout.build(grid, plan, (0,))
+    i_logits, _, _ = trunk.forward_window(codes, text, frames=(0,))
+    i_bits = gather_targets(codes.bits_by_cell, cells_of(i_layout))
+    i_frame = {
+        "tokens": grid.tokens_per_frame,
+        "nominal_bits": float(grid.tokens_per_frame * bits.shape[-1]),
+        "ideal_bits": ideal_bits(i_logits, i_bits),
+    }
+
+    metrics = step_metrics(
+        logits=logits.detach(),
+        bits=bits,
+        layout=layout,
+        plan=plan,
+        k_tx=1,
+        height=64,
+        width=64,
+        i_frame=i_frame,
+    )
+    p_tokens = sum(
+        grid.cell_tokens(c[0]) for c in tx_cells(plan, layout, 1) if not plan.is_i(c[1])
+    )
+    p_nominal = p_tokens * bits.shape[-1]
+    window_pixels = 64 * 64 * (len(window) + 1)
+    assert metrics["nominal_bpp"] == pytest.approx(
+        (i_frame["nominal_bits"] + p_nominal) / window_pixels
+    )
+    assert metrics["p_frame_nominal_bpp"] == pytest.approx(
+        p_nominal / (64 * 64 * len(window))
+    )
+    assert metrics["i_frame_nominal_bits"] == pytest.approx(i_frame["nominal_bits"])
+    assert "full_clip_nominal_bpp" not in metrics
+    assert metrics["nominal_bpp"] > metrics["p_frame_nominal_bpp"]
+
+    # Eval full clip: the I frame is in the layout, so tx_cells already has it.
+    full_layout = VideoLayout.build(grid, plan)
+    full_logits, _, _ = trunk.forward_window(codes, text, frames=tuple(full_layout.frames))
+    full_bits = gather_targets(codes.bits_by_cell, cells_of(full_layout))
+    full = step_metrics(
+        logits=full_logits.detach(),
+        bits=full_bits,
+        layout=full_layout,
+        plan=plan,
+        k_tx=1,
+        height=64,
+        width=64,
+    )
+    assert "full_clip_nominal_bpp" in full
+    assert full["full_clip_nominal_bpp"] == pytest.approx(full["nominal_bpp"])
+    assert full["full_clip_nominal_bpp"] > 0.0
 
 
 def test_sample_window_and_k_tx() -> None:
