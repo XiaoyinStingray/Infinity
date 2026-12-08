@@ -186,10 +186,11 @@ def main(argv=None) -> int:
             out_height=height,
             out_width=width,
         )
-        gt_frames = gt_frames.cuda()
+        # load_clip returns (B,T,3,H,W); the VAE and the metrics both want BCTHW
+        gt_frames = gt_frames.permute(0, 2, 1, 3, 4).contiguous().cuda()
         with torch.no_grad():
             codes_gt, _ = tok_vae.encode_clip(
-                vae, gt_frames.permute(0, 2, 1, 3, 4), schedule, temporal=False
+                vae, gt_frames, schedule, temporal=False
             )
         torch.save(
             {"q": {c: q.cpu() for c, q in codes_gt.q_by_cell.items()},

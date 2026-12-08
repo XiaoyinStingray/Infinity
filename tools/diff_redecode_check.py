@@ -108,6 +108,8 @@ def main(argv=None) -> int:
         raw, model=model, vae=vae, text=text, grid=grid, temporal=temporal
     )
     new = result.recon
+    Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+    torch.save(new.cpu(), Path(args.out).parent / "new_recon.pt")  # cheap rerun insurance
     old = torch.load(args.old_recon, map_location="cpu", weights_only=False).float().cuda()
     if old.shape != new.shape:
         raise SystemExit(f"old recon {tuple(old.shape)} != new {tuple(new.shape)}")
@@ -127,6 +129,7 @@ def main(argv=None) -> int:
         out_height=header.height,
         out_width=header.width,
     )
+    gt = gt.permute(0, 2, 1, 3, 4).contiguous()  # (B,T,3,H,W) -> (B,3,T,H,W)
 
     perceptual = Perceptual(device="cuda")
     delta = (new - old).abs()
