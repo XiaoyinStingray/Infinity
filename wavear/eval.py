@@ -238,7 +238,7 @@ def decode_stream(
     if plan.i_flags != header.i_flags:
         raise ValueError("header I/P flags disagree with i_period")
 
-    bits_flat = RawBitCoder().decode(stream.payload)
+    bits_flat = RawBitCoder().decode(stream.payload).cuda()
     cursor = 0
     bits_by_cell: dict[Cell, torch.Tensor] = {}
     q_by_cell: dict[Cell, torch.Tensor] = {}
@@ -254,7 +254,7 @@ def decode_stream(
                 f"stream exhausted at {cell}: need {count * n_bits} bits, have {chunk.numel()}"
             )
         cursor += count * n_bits
-        return chunk.reshape(1, count, n_bits).to(torch.float32)
+        return chunk.reshape(1, count, n_bits).to(device=bits_flat.device, dtype=torch.float32)
 
     cache: dict = {}
     recon_frames = []
