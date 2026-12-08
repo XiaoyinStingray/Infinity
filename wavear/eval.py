@@ -350,8 +350,8 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
     parser = argparse.ArgumentParser(description="AR encode/decode one clip")
     parser.add_argument("--model-args", required=True)
     parser.add_argument("--ckpt", required=True)
-    parser.add_argument("--clip", required=True, help="YUV420 8bit file")
-    parser.add_argument("--source-fps", type=float, required=True)
+    parser.add_argument("--clip", default=None, help="YUV420 8bit file")
+    parser.add_argument("--source-fps", type=float, default=16.0)
     parser.add_argument("--fps", type=float, default=16.0)
     parser.add_argument("--height", type=int, default=720)
     parser.add_argument("--width", type=int, default=1280)
@@ -361,7 +361,10 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
     parser.add_argument("--k-tx", type=int, default=6)
     parser.add_argument("--i-period", type=int, default=33)
     parser.add_argument("--out", required=True)
-    parser.add_argument("--num-scales", type=int, default=13)
+    parser.add_argument("--pn", default=None, help="override the model pn (debug: 0.25M)")
+    parser.add_argument("--num-scales", type=int, default=None)
+    parser.add_argument("--decode-only", action="store_true",
+                        help="skip the encoder; decode the existing --out/stream.war2")
     args = parser.parse_args(argv)
 
     from .infinity_trunk import TemporalInfinity, load_infinity_checkpoint, load_vae, null_label, prepare_text
@@ -369,27 +372,35 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
 
     register_169()
     model_args = json.loads(open(args.model_args).read())
+    pn = args.pn or model_args.get("pn", "1M")
+    full = scales_for(pn, H_DIV_W_169)
+    num_scales = args.num_scales or len(full)
     vae = load_vae(model_args["vae_path"], model_args.get("vae_type", 32))
     model = load_infinity_checkpoint(
         vae, args.ckpt, model_type=model_args.get("model_type", "infinity_2b"),
-        pn=model_args.get("pn", "1M"), bf16=bool(model_args.get("bf16", 1)),
+        pn=pn, bf16=bool(model_args.get("bf16", 1)),
     )
-    schedule = scales_for("1M", H_DIV_W_169)[: args.num_scales]
-    grid = tok_vae.grid_169(args.frames, num_scales=args.num_scales)
+    schedule = full[:num_scales]
+    grid = tok_vae.grid_169(args.frames, num_scales=num_scales)
     temporal = TemporalInfinity(model, grid=grid, plan=IPPlan(frames=grid.frames, num_scales=grid.num_scales, k_tx=args.k_tx, i_period=args.i_period)).to("cuda")
 
-    src_h = args.source_height or args.height
-    src_w = args.source_width or args.width
-    frames, load_meta = load_clip(
-        args.clip, height=src_h, width=src_w, frames=args.frames,
-        source_fps=args.source_fps, fps=args.fps,
-        out_height=args.height, out_width=args.width,
-    )
-    with torch.no_grad():
-        codes, _ = tok_vae.encode_clip(vae, frames.cuda(), schedule, temporal=False)
     plan = gop_plan(grid, args.k_tx, i_period=args.i_period)
     header = header_for(grid, plan, args.height, args.width)
-    stream = encode_stream(codes, plan, header)
+    if args.decode_only:
+        with open(os.path.join(args.out, "stream.war2"), "rb") as handle:
+            stream = Bitstream.from_bytes(handle.read())
+        load_meta = {}
+    else:
+        src_h = args.source_height or args.height
+        src_w = args.source_width or args.width
+        frames, load_meta = load_clip(
+            args.clip, height=src_h, width=src_w, frames=args.frames,
+            source_fps=args.source_fps, fps=args.fps,
+            out_height=args.height, out_width=args.width,
+        )
+        with torch.no_grad():
+            codes, _ = tok_vae.encode_clip(vae, frames.cuda(), schedule, temporal=False)
+        stream = encode_stream(codes, plan, header)
 
     text = prepare_text(model, null_label(model, 1))
     result = decode_stream(
