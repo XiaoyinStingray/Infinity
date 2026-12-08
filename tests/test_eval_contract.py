@@ -61,6 +61,7 @@ def run():
     from wavear.ip import IPPlan
     from wavear.mrtc import gop_plan
     from wavear.resolution import H_DIV_W_169, register_169, scales_for
+    from wavear.token import scale_schedule
     from wavear.tok_vae import encode_clip
 
     vae_path = os.environ.get("WAVEAR_VAE", VAE_DEFAULT)
@@ -68,16 +69,19 @@ def run():
         pytest.skip(f"VAE not found: {vae_path}")
 
     register_169()
-    schedule = scales_for(PN, H_DIV_W_169)
+    # scales_for is the (t,h,w) ladder; the tokenizer is per-frame, so the
+    # schedule is the same ladder with t=1 (wavear.token.scale_schedule).
+    ladder = scales_for(PN, H_DIV_W_169)
+    grid = Grid(
+        scales=tuple(Scale(i, h, w) for i, (_, h, w) in enumerate(ladder)),
+        frames=FRAMES,
+    )
+    schedule = scale_schedule(grid)
     height, width = schedule[-1][1] * 16, schedule[-1][2] * 16
 
     vae = load_vae(vae_path, 32)
     model = build_random_infinity(
         vae, model_type="infinity_layer12_po2", pn=PN, batch_size=1
-    )
-    grid = Grid(
-        scales=tuple(Scale(i, h, w) for i, (_, h, w) in enumerate(schedule)),
-        frames=FRAMES,
     )
     plan = IPPlan(
         frames=FRAMES, num_scales=grid.num_scales, k_tx=K_TX, i_period=FRAMES
