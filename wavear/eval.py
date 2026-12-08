@@ -281,10 +281,16 @@ def decode_stream(
             else:
                 bits = cell_logits.argmax(dim=-1).squeeze(-1).to(torch.float32)
                 top2 = cell_logits.topk(2, dim=-1).values
+                # per token: average over the d_bits binary channels
+                entropy = (-(probs * torch.log2(probs.clamp_min(1e-12))).sum(-1)).mean(-1)
+                margin = (top2[..., 0] - top2[..., 1]).mean(-1)
+                p_argmax = (
+                    probs.gather(-1, bits.long().unsqueeze(-1)).squeeze(-1).mean(-1)
+                )
                 uncertainty[cell] = {
-                    "entropy": (-(probs * torch.log2(probs.clamp_min(1e-12))).sum(-1)).reshape(h * w),
-                    "margin": (top2[..., 0] - top2[..., 1]).reshape(h * w),
-                    "p_argmax": probs.gather(-1, bits.long().unsqueeze(-1)).squeeze(-1).reshape(h * w),
+                    "entropy": entropy.reshape(h * w),
+                    "margin": margin.reshape(h * w),
+                    "p_argmax": p_argmax.reshape(h * w),
                 }
             bits_by_cell[cell] = bits
             q_by_cell[cell] = bits_to_codes(vae.quantizer, bits, h, w)
