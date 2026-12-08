@@ -255,7 +255,10 @@ class TemporalInfinity(nn.Module):
         #: sequence makes uncompiled flex_attention materialise its scores)
         self.per_frame = per_frame
         self.adapter_layers = tuple(sorted(adapter_layers))
-        max_dt = max(plan.etime_size, 1)
+        # Δt tables are a property of the GOP, not of the clip length: a 17-frame
+        # eval clip on a ckpt trained with a 33-frame GOP must have the same
+        # e_time / b_dt shapes (otherwise the milestone cannot be loaded).
+        max_dt = max(plan.resolved_i_period - 1, 1)
         self.adapters = nn.ModuleDict(
             {
                 str(layer): TemporalAdapter(
