@@ -349,7 +349,8 @@ def stream_stats(
 def main(argv=None) -> int:  # pragma: no cover - cluster only
     parser = argparse.ArgumentParser(description="AR encode/decode one clip")
     parser.add_argument("--model-args", required=True)
-    parser.add_argument("--ckpt", required=True)
+    parser.add_argument("--ckpt", default=None,
+                        help="milestone checkpoint (new params only); base weights come from --model-args")
     parser.add_argument("--clip", default=None, help="YUV420 8bit file")
     parser.add_argument("--source-fps", type=float, default=16.0)
     parser.add_argument("--fps", type=float, default=16.0)
@@ -376,13 +377,24 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
     full = scales_for(pn, H_DIV_W_169)
     num_scales = args.num_scales or len(full)
     vae = load_vae(model_args["vae_path"], model_args.get("vae_type", 32))
+    # two pieces: the frozen 2B from --model-args, then the milestone
+    # (new parameters only) from --ckpt, exactly like training saves it
     model = load_infinity_checkpoint(
-        vae, args.ckpt, model_type=model_args.get("model_type", "infinity_2b"),
+        vae, model_args["model_path"], model_type=model_args.get("model_type", "infinity_2b"),
         pn=pn, bf16=bool(model_args.get("bf16", 1)),
     )
     schedule = full[:num_scales]
     grid = tok_vae.grid_169(args.frames, num_scales=num_scales)
-    temporal = TemporalInfinity(model, grid=grid, plan=IPPlan(frames=grid.frames, num_scales=grid.num_scales, k_tx=args.k_tx, i_period=args.i_period)).to("cuda")
+    temporal = TemporalInfinity(
+        model, grid=grid,
+        plan=IPPlan(frames=grid.frames, num_scales=grid.num_scales,
+                    k_tx=args.k_tx, i_period=args.i_period),
+    ).to("cuda")
+    if args.ckpt:
+        from .infinity_trunk import load_new_parameters
+
+        report = load_new_parameters(temporal, args.ckpt)
+        print(f"[eval] milestone {args.ckpt}: {report}")
 
     plan = gop_plan(grid, args.k_tx, i_period=args.i_period)
     header = header_for(grid, plan, args.height, args.width)
