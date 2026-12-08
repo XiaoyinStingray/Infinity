@@ -38,6 +38,17 @@ RESUME="${RESUME:-}"
   nvidia-smi --query-gpu=index,name,memory.total --format=csv,noheader || true
 } | tee "${RUN_DIR}/env.txt"
 
+# Never touch more than the scheduler gave us: assert the visible GPU count.
+# (Nothing here sets CUDA_VISIBLE_DEVICES; that is injected by PBS.)
+if [ "${NPROC}" -eq 1 ]; then
+  /opt/conda/bin/python - <<'PY'
+import torch
+n = torch.cuda.device_count()
+print(f"[run_probe] visible gpus = {n}")
+assert n == 1, f"expected exactly 1 visible GPU, got {n} -- refusing to run"
+PY
+fi
+
 COMMON=(
   --split-file "${SPLIT_FILE}"
   --dataset-root "${DATASET_ROOT}"
