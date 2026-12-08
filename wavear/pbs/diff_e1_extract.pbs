@@ -1,0 +1,32 @@
+#!/bin/bash
+# E1 (diffusion): AR-only extraction at ckpt_step1000, one A800 (1:S), 2 h.
+# 6 test clips (HEVC-B 3 + UVG 3) x k_tx {4,6,8}, T=17, i_period=33.
+# Measurement, not training: no gradients, one model load, --skip-existing so a
+# resubmit continues where the walltime cut it.
+#
+#   ssh ghead
+#   cd /ghome/zhaojy/tasks/Infinity-diff
+#   qstat -u zhaojy
+#   qsub -q batch wavear/pbs/diff_e1_extract.pbs
+#
+# Overrides: qsub -v K_TX=4,8,FRAMES=17,CKPT=/path/ckpt_step1000.pth ...
+#PBS -N diffe1
+#PBS -o /gdata1/zhaojy/exp/ProjectInfinity/logs/diffe1.${PBS_JOBID}.out
+#PBS -e /gdata1/zhaojy/exp/ProjectInfinity/logs/diffe1.${PBS_JOBID}.err
+#PBS -l nodes=1:gpus=1:S
+#PBS -l walltime=02:00:00
+#PBS -r y
+
+cd $PBS_O_WORKDIR
+ulimit -c 0 2>/dev/null || true
+mkdir -p /gdata1/zhaojy/exp/ProjectInfinity/logs
+
+EXTRA_ENV=""
+for v in OUT CKPT K_TX FRAMES CLIPS; do
+  if [ -n "${!v:-}" ]; then EXTRA_ENV="${EXTRA_ENV} -e ${v}=${!v}"; fi
+done
+
+startdocker -P /ghome/zhaojy -D /gdata1/zhaojy/ \
+  -u "--shm-size 32G -e HOME=/gdata1/zhaojy -e USER=zhaojy -e LOGNAME=zhaojy -e TORCH_EXTENSIONS_DIR=/gdata1/zhaojy/.cache/torch_extensions ${EXTRA_ENV}" \
+  -c "bash $PBS_O_WORKDIR/wavear/pbs/run_diff_e1_extract.sh" \
+  bit:5000/xiongzw_py310_torch26
