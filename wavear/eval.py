@@ -411,7 +411,10 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
             out_height=args.height, out_width=args.width,
         )
         with torch.no_grad():
-            codes, _ = tok_vae.encode_clip(vae, frames.cuda(), schedule, temporal=False)
+            # load_clip returns (B,T,3,H,W); the VAE API wants (B,3,T,H,W)
+            codes, _ = tok_vae.encode_clip(
+                vae, frames.permute(0, 2, 1, 3, 4).cuda(), schedule, temporal=False
+            )
         stream = encode_stream(codes, plan, header)
 
     text = prepare_text(model, null_label(model, 1))
