@@ -186,6 +186,7 @@ def _forward_frame(
     text,
     cache: dict | None,
     capture: bool,
+    depth: int,
 ):
     """Forward one frame with only ``known`` cells decoded so far.
 
@@ -201,7 +202,6 @@ def _forward_frame(
         same = _cell_input(codes, grid, cell, known)
         if same is None and k > 0:
             h, w = grid.scale(k).height, grid.scale(k).width
-            depth = next(iter(codes.values())).shape[1]
             same = torch.zeros(1, depth, h, w, device="cuda")
         inputs[cell] = CellInput(
             same=same,
@@ -267,6 +267,7 @@ def decode_stream(
             logits, layout = _forward_frame(
                 temporal, grid, t, q_by_cell, tuple(known), text,
                 cache=cache, capture=(k == grid.num_scales - 1),
+                depth=int(model.d_vae),
             )
             sl = layout.token_slice(cell)
             cell_logits = logits[:, sl].reshape(1, h * w, n_bits, 2)
