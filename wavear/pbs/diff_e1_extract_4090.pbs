@@ -8,10 +8,12 @@
 #   ssh ghead
 #   cd /ghome/zhaojy/tasks/Infinity-diff
 #   qsub -q batch wavear/pbs/diff_e1_extract_4090.pbs
+# NOTE: `gpus=1:e` did not schedule ("not enough of the right type of
+# nodes"); the D0 ladder job used `gpus=1` and landed on G117 in <1 min.
 #PBS -N diffe1g
 #PBS -o /gdata1/zhaojy/exp/ProjectInfinity/logs/diffe1g.${PBS_JOBID}.out
 #PBS -e /gdata1/zhaojy/exp/ProjectInfinity/logs/diffe1g.${PBS_JOBID}.err
-#PBS -l nodes=1:gpus=1:e
+#PBS -l nodes=1:gpus=1
 #PBS -l walltime=02:30:00
 #PBS -r y
 
