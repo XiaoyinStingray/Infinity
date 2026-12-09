@@ -1,0 +1,16 @@
+#!/bin/bash
+# Probe: 4x4090D (4:q) container + torch visibility.  1 minute.
+#   ssh ghead
+#   cd /ghome/zhaojy/tasks/Infinity-diff
+#   qsub -q batch wavear/pbs/probe_4090_docker.pbs
+#PBS -N probe4090
+#PBS -o /gdata1/zhaojy/exp/ProjectInfinity/logs/probe4090.${PBS_JOBID}.out
+#PBS -e /gdata1/zhaojy/exp/ProjectInfinity/logs/probe4090.${PBS_JOBID}.err
+#PBS -l nodes=1:gpus=4:q
+#PBS -l walltime=00:10:00
+#PBS -r y
+
+cd $PBS_O_WORKDIR
+ulimit -c 0 2>/dev/null || true
+mkdir -p /gdata1/zhaojy/exp/ProjectInfinity/logs
+bash $PBS_O_WORKDIR/wavear/pbs/run_probe_4090_docker.sh
