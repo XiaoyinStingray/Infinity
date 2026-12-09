@@ -60,6 +60,7 @@ class TrainConfig:
     freeze_trunk: bool = True
     loss_on_tx_only: bool = False
     fixed_start: int | None = None  # pin the window (single-batch overfit)
+    val_every: int = 0  # 0 = no validation
 
     def __post_init__(self) -> None:
         if self.steps < 1:
@@ -388,6 +389,7 @@ def run(
     max_minutes: float = 0.0,
     milestones: tuple[int, ...] = (),
     save_dir: str | None = None,
+    val_fn: Callable | None = None,
 ) -> list[dict]:
     """Train ``module`` for ``cfg.steps`` steps; append metrics to ``out_dir``.
 
@@ -502,6 +504,8 @@ def run(
             },
         )
         metrics.update(gate_stats(module))
+        if val_fn is not None and cfg.val_every and (step + 1) % cfg.val_every == 0:
+            metrics.update(val_fn())
         metrics["step"] = step
         history.append(metrics)
 
@@ -611,6 +615,8 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
     parser.add_argument("--ffmpeg", default="/gdata1/zhaojy/tools/ffmpeg/ffmpeg")
     parser.add_argument("--clip-frames", type=int, default=81, help="frames per source clip")
     parser.add_argument("--save-every", type=int, default=0, help="debug: periodic ckpt")
+    parser.add_argument("--val-every", type=int, default=0, help="validation cadence in steps")
+    parser.add_argument("--val-clips", type=int, default=0, help="how many held-out clips per val")
     parser.add_argument("--milestones", default=None,
                         help="comma list; default = steps/4, steps/2, steps (§7.8)")
     parser.add_argument("--max-minutes", type=float, default=0.0)
@@ -783,7 +789,44 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
         seed=rank,  # different window per rank, still reproducible
         freeze_trunk=not args.no_freeze_trunk,
         fixed_start=args.fixed_start,
+        val_every=args.val_every,
     )
+
+    val_fn = None
+    if args.val_clips and args.split_file:
+        from .data import ClipSampler as _Sampler
+        from .data import decode_clip as _decode
+        from .data import frames_to_float as _to_float
+
+        _val_sampler = _Sampler(split, "val", frames=grid.frames, seed=0)
+        _val_clips = list(_val_sampler.clips)[: args.val_clips]
+        _core = module if not hasattr(module, "module") else module.module
+        _val_window = plan.window_at(0, min(args.window, plan.p_per_gop))
+
+        def val_fn(_clips=_val_clips, _window=_val_window, _core=_core):
+            from .layout import VideoLayout as _VL
+
+            accs, losses = [], []
+            with torch.no_grad():
+                for clip in _clips:
+                    frames_u8 = _decode(
+                        clip, grid.frames, 0, ffmpeg=args.ffmpeg,
+                        height=height, width=width,
+                    )
+                    codes_v = encode_images(_to_float(frames_u8, "cuda"))
+                    logits_v, _, layout_v = _core.forward_window(
+                        codes_v, text(), frames=_window, per_frame=True
+                    )
+                    bits_v = gather_targets(codes_v.bits_by_cell, cells_of(layout_v))
+                    bl = bit_cross_entropy(logits_v, bits_v)
+                    pred = logits_v.reshape(*logits_v.shape[:2], -1, 2).argmax(dim=-1)
+                    accs.append(float((pred == bits_v.long()).float().mean()))
+                    losses.append(float(bl.mean()))
+            return {
+                "val_acc": sum(accs) / len(accs),
+                "val_loss": sum(losses) / len(losses),
+                "val_clips": len(_clips),
+            }
 
     if args.milestones:
         milestones = tuple(int(x) for x in args.milestones.split(",") if x.strip())

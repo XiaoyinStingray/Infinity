@@ -23,6 +23,8 @@ K_TX="${K_TX:-0,2,4,6}"
 GEOMETRY="${GEOMETRY:-ben}"
 LR="${LR:-1e-4}"
 MAX_MINUTES="${MAX_MINUTES:-1380}"
+VAL_EVERY="${VAL_EVERY:-0}"
+VAL_CLIPS="${VAL_CLIPS:-0}"
 SPLIT_FILE="${SPLIT_FILE:-${EXP}/progvc720_split.json}"
 DATASET_ROOT="${DATASET_ROOT:-/gdata1/zhaojy/datasets/progvc720}"
 FFMPEG="${FFMPEG:-/gdata1/zhaojy/tools/ffmpeg/ffmpeg}"
@@ -32,7 +34,7 @@ RESUME="${RESUME:-}"
 {
   echo "campaign=${CAMPAIGN} run=${RUN}"
   echo "pn=${PN} frames=${FRAMES} window=${WINDOW} steps=${STEPS} k_tx=${K_TX}"
-  echo "lr=${LR} max_minutes=${MAX_MINUTES} nproc=${NPROC} (ckpt: steps/4, /2, all)"
+  echo "lr=${LR} max_minutes=${MAX_MINUTES} nproc=${NPROC} val_every=${VAL_EVERY}/${VAL_CLIPS} (ckpt: steps/4, /2, all)"
   echo "split=${SPLIT_FILE} root=${DATASET_ROOT}"
   echo "host=$(hostname)"; date
   nvidia-smi --query-gpu=index,name,memory.total --format=csv,noheader || true
@@ -63,6 +65,8 @@ COMMON=(
   --checkpoint-blocks
   --per-frame
   --max-minutes "${MAX_MINUTES}"
+  --val-every "${VAL_EVERY}"
+  --val-clips "${VAL_CLIPS}"
   --out "${RUN_DIR}"
   --model-args-file "${MODEL_ARGS_FILE}"
 )
