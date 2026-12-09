@@ -23,5 +23,5 @@ ulimit -c 0 2>/dev/null || true
 
 startdocker -P /ghome/zhaojy -D /gdata1/zhaojy/ \
   -u "--shm-size 64G -e HOME=/gdata1/zhaojy -e USER=zhaojy -e LOGNAME=zhaojy" \
-  -c "env NPROC=4 CAMPAIGN=v1_720p_probe RUN=r02 STEPS=1000 LR=1e-3 WARMUP=200 TX_WEIGHT=0.2 K_TX_STAGES=0.3:12,10,8;0.7:8,6;1.0:6,4 VAL_EVERY=250 VAL_CLIPS=8 K_TX=8 bash /ghome/zhaojy/tasks/Infinity/wavear/pbs/run_probe.sh" \
+  -c "bash /ghome/zhaojy/tasks/Infinity/wavear/pbs/run_probe_r02.sh" \
   bit:5000/xiongzw_py310_torch26
