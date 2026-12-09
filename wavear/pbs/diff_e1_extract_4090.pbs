@@ -1,4 +1,7 @@
 #!/bin/bash
+# !! DO NOT USE (2026-12-09): 4090D single-GPU is not runnable for us.
+#    gpus=1:e -> G136 (docker permission denied); G117 pin -> resource unavailable.
+#    Use wavear/pbs/diff_e1_extract.pbs (A800 1:S) and queue honestly.
 # E1 (diffusion) on a 4090D: same extraction as diff_e1_extract.pbs, but 24 GB.
 # The A800 1:S request sat queued ("not enough of the right type of nodes"),
 # and 720p *inference* was measured to fit in 24 GB (G121/3090 preflight,
