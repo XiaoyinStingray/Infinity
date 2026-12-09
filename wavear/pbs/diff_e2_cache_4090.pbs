@@ -1,0 +1,27 @@
+#!/bin/bash
+# E2 on-policy cache, 4x4090D (4:e).  ~3 h for 200 clips x k_tx=8 x T=17.
+# 720p inference fits 24 GB; 4:e is the one 4090D class that starts for us
+# (single-GPU lands on G136 where docker is denied).
+#   ssh ghead
+#   cd /ghome/zhaojy/tasks/Infinity-diff
+#   qsub -q batch wavear/pbs/diff_e2_cache_4090.pbs
+#PBS -N diffcache
+#PBS -o /gdata1/zhaojy/exp/ProjectInfinity/logs/diffcache.${PBS_JOBID}.out
+#PBS -e /gdata1/zhaojy/exp/ProjectInfinity/logs/diffcache.${PBS_JOBID}.err
+#PBS -l nodes=1:gpus=4:e
+#PBS -l walltime=05:00:00
+#PBS -r y
+
+cd $PBS_O_WORKDIR
+ulimit -c 0 2>/dev/null || true
+mkdir -p /gdata1/zhaojy/exp/ProjectInfinity/logs
+
+EXTRA_ENV=""
+for v in OUT CKPT CLIPS K_TX FRAMES SHARDS; do
+  if [ -n "${!v:-}" ]; then EXTRA_ENV="${EXTRA_ENV} -e ${v}=${!v}"; fi
+done
+
+startdocker -P /ghome/zhaojy -D /gdata1/zhaojy/ \
+  -u "--shm-size 64G -e HOME=/gdata1/zhaojy -e USER=zhaojy -e LOGNAME=zhaojy -e TORCH_EXTENSIONS_DIR=/gdata1/zhaojy/.cache/torch_extensions ${EXTRA_ENV}" \
+  -c "bash $PBS_O_WORKDIR/wavear/pbs/run_diff_e2_cache.sh" \
+  bit:5000/xiongzw_py310_torch26
