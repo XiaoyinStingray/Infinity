@@ -845,6 +845,12 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
         return 0
 
     k_tx_stages = parse_k_tx_stages(args.k_tx_stages)
+    for _until, _choices in k_tx_stages:
+        if max(_choices) > grid.num_scales:
+            raise SystemExit(
+                f"k_tx curriculum {_choices} exceeds num_scales={grid.num_scales} "
+                f"(pn={pn}); the tx set would reference cells outside the grid"
+            )
     if k_tx_stages and is_main:
         print(f"[train] k_tx curriculum: {k_tx_stages}")
 
