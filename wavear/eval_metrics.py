@@ -61,8 +61,8 @@ def load_gt(meta: dict) -> torch.Tensor:
         height=meta["height"],
         width=meta["width"],
     )
-    # (T,3,H,W) uint8 -> (1,3,T,H,W) in [-1,1]
-    return (frames.permute(0, 3, 1, 2).float() / 127.5 - 1.0).unsqueeze(0)
+    # decode_yuv_clip returns (T,3,H,W) uint8 -> (1,3,T,H,W) in [-1,1]
+    return (frames.float() / 127.5 - 1.0).permute(1, 0, 2, 3).unsqueeze(0)
 
 
 def evaluate_dir(path: str, lpips: Lpips | None = None, device: str = "cuda") -> dict:
