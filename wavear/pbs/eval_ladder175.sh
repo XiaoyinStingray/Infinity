@@ -19,6 +19,7 @@ CLIPS="${CLIPS:-Beauty HoneyBee}"
 KTX="${KTX:-13}"
 H="${H:-768}"
 W="${W:-1344}"
+RATIO="${RATIO:-0.571}"  # stock key for 768x1344; 0.5625 is our 1280x720
 UVG=/gdata1/zhaojy/datasets/test/UVG
 mkdir -p "${OUT}"
 
@@ -32,7 +33,7 @@ for c in ${CLIPS}; do
       --ckpt "" \
       --clip "${UVG}/${c}_1920x1080_120fps_420_8bit_YUV.yuv" \
       --source-fps 120 --fps 16 --source-height 1080 --source-width 1920 \
-      --height "${H}" --width "${W}" --frames 17 --k-tx "${k}" --i-period 33 \
+      --height "${H}" --width "${W}" --h-div-w "${RATIO}" --frames 17 --k-tx "${k}" --i-period 33 \
       --pn 1M --out "${d}" 2>&1 | tail -3
   done
 done

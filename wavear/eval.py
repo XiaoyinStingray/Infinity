@@ -425,6 +425,8 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
                              "eval clip, otherwise e_time/b_dt shapes will not load")
     parser.add_argument("--out", required=True)
     parser.add_argument("--pn", default=None, help="override the model pn (debug: 0.25M)")
+    parser.add_argument("--h-div-w", type=float, default=None,
+                        help="ladder ratio h/w (default: 16:9 0.5625; stock 0.571 = 1344x768)")
     parser.add_argument("--num-scales", type=int, default=None)
     parser.add_argument("--decode-only", action="store_true",
                         help="skip the encoder; decode the existing --out/stream.war2")
@@ -436,7 +438,8 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
     register_169()
     model_args = json.loads(open(args.model_args).read())
     pn = args.pn or model_args.get("pn", "1M")
-    num_scales = args.num_scales or len(scales_for(pn, H_DIV_W_169))
+    ratio = args.h_div_w if args.h_div_w is not None else H_DIV_W_169
+    num_scales = args.num_scales or len(scales_for(pn, ratio))
     vae = load_vae(model_args["vae_path"], model_args.get("vae_type", 32))
     # two pieces: the frozen 2B from --model-args, then the milestone
     # (new parameters only) from --ckpt, exactly like training saves it
@@ -445,8 +448,8 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
         pn=pn, bf16=bool(model_args.get("bf16", 1)),
     )
     # the tokenizer is per-frame: every scale entry must carry t=1
-    schedule = tok_vae.schedule_169(num_scales)
-    grid = tok_vae.grid_169(args.frames, num_scales=num_scales)
+    schedule = tok_vae.schedule_for(ratio, num_scales, pn) if args.h_div_w is not None         else tok_vae.schedule_169(num_scales)
+    grid = tok_vae.grid_for(args.frames, ratio, num_scales, pn) if args.h_div_w is not None         else tok_vae.grid_169(args.frames, num_scales=num_scales)
     temporal = TemporalInfinity(
         model, grid=grid,
         plan=IPPlan(frames=grid.frames, num_scales=grid.num_scales,

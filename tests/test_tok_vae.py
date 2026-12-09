@@ -186,3 +186,14 @@ def test_per_block_checkpoint_matches_upstream() -> None:
     g_ref = torch.autograd.grad(ref.sum(), z, retain_graph=True)[0]
     g_got = torch.autograd.grad(got.sum(), z, retain_graph=True)[0]
     assert torch.allclose(g_ref, g_got, atol=1e-6, rtol=1e-5)
+
+
+def test_schedule_for_matches_stock_ladder() -> None:
+    """Ladder A/B knob: 0.571 must give the stock 1344x768 grid, 0.5625 ours."""
+    from wavear.tok_vae import schedule_169, schedule_for
+
+    ours = schedule_for(0.5625, 13)
+    assert ours == schedule_169(13)
+    stock = schedule_for(0.571, 13)
+    assert stock[-1] == (1, 48, 84), stock[-1]
+    assert all(t == 1 for t, _, _ in stock)

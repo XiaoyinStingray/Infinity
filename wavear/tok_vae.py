@@ -58,6 +58,18 @@ def schedule_169(num_scales: int = 13) -> tuple[tuple[int, int, int], ...]:
     return tuple((1, h, w) for h, w in ladder(num_scales))
 
 
+def schedule_for(h_div_w: float, num_scales: int = 13, pn: str = "1M") -> tuple[tuple[int, int, int], ...]:
+    """Per-frame ``(t, h, w)`` schedule for *any* registered ``h / w``.
+
+    :func:`schedule_169` is the codec's ladder; this one exists for the
+    ladder A/B (stock 0.571 = 1344x768 vs our 0.5625 = 1280x720): the 2B was
+    pretrained on 0.571, so the test asks whether 16:9 costs us quality.
+    """
+    from .resolution import scales_for
+
+    return tuple((1, h, w) for _, h, w in scales_for(pn, h_div_w)[:num_scales])
+
+
 def check_schedule(
     schedule: Iterable[tuple[int, int, int]], *, require_169: bool = False
 ) -> None:
@@ -91,6 +103,14 @@ def assert_schedule_169(schedule: Iterable[tuple[int, int, int]]) -> None:
     check_schedule(schedule, require_169=True)
     if len(schedule) != len(LADDER_169):
         raise ValueError(f"{len(schedule)} scales, expected {len(LADDER_169)} (pn={PN})")
+
+
+def grid_for(frames: int, h_div_w: float, num_scales: int = 13, pn: str = "1M") -> Grid:
+    """The token :class:`~wavear.grid.Grid` matching :func:`schedule_for`."""
+    from .grid import Scale
+
+    hws = [(h, w) for _, h, w in schedule_for(h_div_w, num_scales, pn)]
+    return Grid(scales=tuple(Scale(i, h, w) for i, (h, w) in enumerate(hws)), frames=frames)
 
 
 def grid_169(frames: int, num_scales: int = 13) -> Grid:
