@@ -265,7 +265,7 @@ def main(argv=None) -> int:
                 # only scale k differs; every other cell stays GT
                 q_mix = dict(gt_codes.q_by_cell)
                 if (k, t) in ar_q:
-                    q_mix[(k, t)] = ar_q[(k, t)]
+                    q_mix[(k, t)] = ar_q[(k, t)].to(gt.device)
                 codes_mix = ClipCodes(q_by_cell=q_mix, bits_by_cell={},
                                       scale_schedule=sched)
                 summed = tok_vae.sum_codes_from_cells(codes_mix, frames=(t,))
