@@ -25,6 +25,9 @@ LR="${LR:-1e-4}"
 MAX_MINUTES="${MAX_MINUTES:-1380}"
 VAL_EVERY="${VAL_EVERY:-0}"
 VAL_CLIPS="${VAL_CLIPS:-0}"
+WARMUP="${WARMUP:-0}"
+TX_WEIGHT="${TX_WEIGHT:-1.0}"
+K_TX_STAGES="${K_TX_STAGES:-}"
 SPLIT_FILE="${SPLIT_FILE:-${EXP}/progvc720_split.json}"
 DATASET_ROOT="${DATASET_ROOT:-/gdata1/zhaojy/datasets/progvc720}"
 FFMPEG="${FFMPEG:-/gdata1/zhaojy/tools/ffmpeg/ffmpeg}"
@@ -67,9 +70,12 @@ COMMON=(
   --max-minutes "${MAX_MINUTES}"
   --val-every "${VAL_EVERY}"
   --val-clips "${VAL_CLIPS}"
+  --warmup "${WARMUP}"
+  --tx-weight "${TX_WEIGHT}"
   --out "${RUN_DIR}"
   --model-args-file "${MODEL_ARGS_FILE}"
 )
+[ -n "${K_TX_STAGES}" ] && COMMON+=(--k-tx-stages "${K_TX_STAGES}")
 [ -n "${RESUME}" ] && COMMON+=(--resume "${RESUME}")
 
 if [ "${NPROC}" -gt 1 ]; then

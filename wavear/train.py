@@ -61,6 +61,10 @@ class TrainConfig:
     loss_on_tx_only: bool = False
     fixed_start: int | None = None  # pin the window (single-batch overfit)
     val_every: int = 0  # 0 = no validation
+    tx_weight: float = 1.0  # loss weight of *transmitted* cells (suffix = 1.0)
+    warmup: int = 0
+    cosine: bool = True
+    k_tx_stages: tuple[tuple[float, tuple[int, ...]], ...] = ()  # (until_fraction, choices)
 
     def __post_init__(self) -> None:
         if self.steps < 1:
@@ -345,11 +349,22 @@ def sample_window(plan: IPPlan, cfg: TrainConfig, generator) -> tuple[int, ...]:
     return plan.window_at(start, width)
 
 
-def sample_k_tx(cfg: TrainConfig, generator) -> int:
-    if len(cfg.k_tx_choices) == 1:
-        return int(cfg.k_tx_choices[0])
-    index = int(torch.randint(0, len(cfg.k_tx_choices), (1,), generator=generator).item())
-    return int(cfg.k_tx_choices[index])
+def stage_choices(cfg: TrainConfig, progress: float) -> tuple[int, ...]:
+    """k_tx choices at this point of training (curriculum), else ``cfg.k_tx_choices``."""
+    if not cfg.k_tx_stages:
+        return cfg.k_tx_choices
+    for until, choices in cfg.k_tx_stages:
+        if progress < until:
+            return choices
+    return cfg.k_tx_stages[-1][1]
+
+
+def sample_k_tx(cfg: TrainConfig, generator, progress: float = 0.0) -> int:
+    choices = stage_choices(cfg, progress)
+    if len(choices) == 1:
+        return int(choices[0])
+    index = int(torch.randint(0, len(choices), (1,), generator=generator).item())
+    return int(choices[index])
 
 
 def assert_first_batch(logits: torch.Tensor, bits: torch.Tensor, layout: VideoLayout) -> None:
@@ -406,6 +421,16 @@ def run(
     optimizer = optimizer or torch.optim.AdamW(
         params, lr=cfg.lr, weight_decay=cfg.weight_decay
     )
+    scheduler = None
+    if cfg.warmup or cfg.cosine:
+        def _lr_lambda(step_index: int) -> float:
+            warm = min(1.0, (step_index + 1) / cfg.warmup) if cfg.warmup else 1.0
+            if not cfg.cosine:
+                return warm
+            progress = min(1.0, step_index / max(cfg.steps - 1, 1))
+            return warm * (0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * progress)))
+
+        scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, _lr_lambda)
     kv_tokens = count_kv_tokens(grid, plan, cfg.geometry)
     history: list[dict] = []
     wall_started = time.time()
@@ -445,7 +470,7 @@ def run(
         i_frame_s = time.time() - i_started
 
         window = sample_window(plan, cfg, generator)
-        k_tx = sample_k_tx(cfg, generator)
+        k_tx = sample_k_tx(cfg, generator, progress=step / max(cfg.steps, 1))
 
         prefix = tuple(range(0, window[0])) if window[0] > 0 else ()
         fwd_started = time.time()
@@ -460,7 +485,19 @@ def run(
         if checks and step == 0:
             assert_first_batch(logits, bits, layout)
 
-        if cfg.loss_on_tx_only:
+        if cfg.tx_weight != 1.0:
+            # R-D: a transmitted cell's bits come from the stream, so its CE is
+            # only a regulariser; the suffix (k >= k_tx) is what the decoder
+            # must predict, so it carries full weight.
+            weights = torch.ones(logits.shape[:2], device=logits.device)
+            for cell in cells_of(layout):
+                if cell[0] < k_tx and not plan.is_i(cell[1]):
+                    sl = layout.token_slice(cell)
+                    weights[:, sl] = cfg.tx_weight
+            bce = bit_cross_entropy(logits, bits)  # (B, L, d)
+            per_token = bce.mean(dim=-1) * weights
+            loss = per_token.sum() / weights.sum().clamp_min(1.0)
+        elif cfg.loss_on_tx_only:
             keep = tx_cells(plan, layout, k_tx)
             if not keep:
                 raise ValueError(
@@ -481,6 +518,8 @@ def run(
         loss.backward()
         grad_norm = torch.nn.utils.clip_grad_norm_(params, cfg.grad_clip)
         optimizer.step()
+        if scheduler is not None:
+            scheduler.step()
 
         metrics = step_metrics(
             logits=logits.detach(),
@@ -615,6 +654,12 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
     parser.add_argument("--ffmpeg", default="/gdata1/zhaojy/tools/ffmpeg/ffmpeg")
     parser.add_argument("--clip-frames", type=int, default=81, help="frames per source clip")
     parser.add_argument("--save-every", type=int, default=0, help="debug: periodic ckpt")
+    parser.add_argument("--warmup", type=int, default=0)
+    parser.add_argument("--no-cosine", action="store_true")
+    parser.add_argument("--tx-weight", type=float, default=1.0,
+                        help="loss weight of transmitted cells (suffix is always 1.0)")
+    parser.add_argument("--k-tx-stages", default=None,
+                        help="curriculum, e.g. '0.3:12,10,8 0.7:8,6 1.0:6,4'")
     parser.add_argument("--val-every", type=int, default=0, help="validation cadence in steps")
     parser.add_argument("--val-clips", type=int, default=0, help="how many held-out clips per val")
     parser.add_argument("--milestones", default=None,
@@ -790,6 +835,10 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
         freeze_trunk=not args.no_freeze_trunk,
         fixed_start=args.fixed_start,
         val_every=args.val_every,
+        tx_weight=args.tx_weight,
+        warmup=args.warmup,
+        cosine=not args.no_cosine,
+        k_tx_stages=k_tx_stages,
     )
 
     val_fn = None
@@ -827,6 +876,15 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
                 "val_loss": sum(losses) / len(losses),
                 "val_clips": len(_clips),
             }
+
+    k_tx_stages: tuple[tuple[float, tuple[int, ...]], ...] = ()
+    if args.k_tx_stages:
+        stages = []
+        for part in args.k_tx_stages.replace(";", " ").split():
+            until, _, choices = part.partition(":")
+            stages.append((float(until), tuple(int(x) for x in choices.split(",") if x)))
+        k_tx_stages = tuple(sorted(stages))
+        print(f"[train] k_tx curriculum: {k_tx_stages}")
 
     if args.milestones:
         milestones = tuple(int(x) for x in args.milestones.split(",") if x.strip())
