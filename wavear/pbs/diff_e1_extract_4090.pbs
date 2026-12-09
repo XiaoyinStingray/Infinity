@@ -8,12 +8,13 @@
 #   ssh ghead
 #   cd /ghome/zhaojy/tasks/Infinity-diff
 #   qsub -q batch wavear/pbs/diff_e1_extract_4090.pbs
-# NOTE: `gpus=1:e` did not schedule ("not enough of the right type of
-# nodes"); the D0 ladder job used `gpus=1` and landed on G117 in <1 min.
+# NOTE: `gpus=1:e` did not schedule; `gpus=1` landed on G136 where docker is
+# denied for us (no /var/run/docker.sock access).  G117 ran the D0 ladder in
+# 2026-12-08, so the node is pinned until we know which 4090D nodes allow us.
 #PBS -N diffe1g
 #PBS -o /gdata1/zhaojy/exp/ProjectInfinity/logs/diffe1g.${PBS_JOBID}.out
 #PBS -e /gdata1/zhaojy/exp/ProjectInfinity/logs/diffe1g.${PBS_JOBID}.err
-#PBS -l nodes=1:gpus=1
+#PBS -l nodes=G117:ppn=8:gpus=1
 #PBS -l walltime=02:30:00
 #PBS -r y
 
