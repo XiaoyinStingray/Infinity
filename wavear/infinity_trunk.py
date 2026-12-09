@@ -37,13 +37,11 @@ from dataclasses import dataclass
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
 from .grid import Cell, Grid
 from .ip import IPPlan
 from .layout import VideoLayout, tile_rope_cache
-from .model import AdapterStep, CellInput, adapter_hooks, assemble_input, run_blocks
-from .slots import ref_slots
+from .model import AdapterStep, CellInput, assemble_input, run_blocks
 from .temporal import DenseTemporal, RefRoles, TemporalAdapter
 from .token import ClipCodes, codesum_at, ref_frame_cells, same_frame_cells
 
@@ -532,10 +530,13 @@ class TemporalInfinity(nn.Module):
         logits = self.model.get_logits(h, text.cond_BD)
         return logits, h, layout
 
-    def forward(self, codes: ClipCodes, text: TextCtx, *, frames=None, prefix=None, cache=None):
+    def forward(
+        self, codes: ClipCodes, text: TextCtx, *, frames=None, prefix=None,
+        cache=None, per_frame=None,
+    ):
         """Entry for ``DistributedDataParallel`` (DDP only hooks ``forward``)."""
         logits, hidden, layout = self.forward_window(
-            codes, text, frames=frames, prefix=prefix, cache=cache
+            codes, text, frames=frames, prefix=prefix, cache=cache, per_frame=per_frame
         )
         return logits, layout
 

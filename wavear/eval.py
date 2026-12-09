@@ -39,8 +39,7 @@ from .ip import IPPlan
 from .layout import VideoLayout
 from .mrtc import PrefixPlan, gop_plan
 from .protocol import Bitstream, Header, RawBitCoder
-from .slots import ref_slots
-from .token import ClipCodes, bits_to_codes, codesum_at, same_frame_cells
+from .token import ClipCodes, bits_to_codes
 from . import tok_vae
 
 GEN_MODE = "argmax"

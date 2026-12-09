@@ -294,3 +294,31 @@ def test_load_images_uses_natural_order(tmp_path) -> None:
     assert images.shape == (1, 4, 3, 4, 4)
     values = (images[0, :, 0, 0, 0] * 127.5 + 127.5).round().to(torch.int64)
     assert values.tolist() == [10, 20, 100, 110], values.tolist()
+
+
+def test_k_tx_curriculum_stages() -> None:
+    from wavear.train import TrainConfig, sample_k_tx, stage_choices
+
+    cfg = TrainConfig(k_tx_choices=(2, 4), k_tx_stages=((0.3, (12, 10, 8)), (0.7, (8, 6)), (1.0, (6, 4))))
+    assert stage_choices(cfg, 0.0) == (12, 10, 8)
+    assert stage_choices(cfg, 0.29) == (12, 10, 8)
+    assert stage_choices(cfg, 0.3) == (8, 6)
+    assert stage_choices(cfg, 0.95) == (6, 4)
+    gen = torch.Generator().manual_seed(0)
+    values = {sample_k_tx(cfg, gen, progress=0.0) for _ in range(200)}
+    assert values <= {12, 10, 8}
+    assert sample_k_tx(TrainConfig(k_tx_choices=(7,)), gen) == 7
+
+
+def test_parse_k_tx_stages() -> None:
+    from wavear.train import parse_k_tx_stages
+
+    assert parse_k_tx_stages(None) == ()
+    assert parse_k_tx_stages("") == ()
+    got = parse_k_tx_stages("0.7:8,6;0.3:12,10,8")
+    assert got == ((0.3, (12, 10, 8)), (0.7, (8, 6)))  # sorted by fraction
+    assert parse_k_tx_stages("1.0:6,4") == ((1.0, (6, 4)),)
+    import pytest as _pytest
+
+    with _pytest.raises(ValueError):
+        parse_k_tx_stages("0.3:")

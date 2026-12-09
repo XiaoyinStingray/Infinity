@@ -349,6 +349,20 @@ def sample_window(plan: IPPlan, cfg: TrainConfig, generator) -> tuple[int, ...]:
     return plan.window_at(start, width)
 
 
+def parse_k_tx_stages(text: str | None) -> tuple[tuple[float, tuple[int, ...]], ...]:
+    """``"0.3:12,10,8;0.7:8,6"`` -> ``((0.3, (12, 10, 8)), (0.7, (8, 6)))``."""
+    if not text:
+        return ()
+    stages = []
+    for part in text.replace(";", " ").split():
+        until, _, choices = part.partition(":")
+        values = tuple(int(x) for x in choices.split(",") if x)
+        if not values:
+            raise ValueError(f"bad curriculum stage {part!r}")
+        stages.append((float(until), values))
+    return tuple(sorted(stages))
+
+
 def stage_choices(cfg: TrainConfig, progress: float) -> tuple[int, ...]:
     """k_tx choices at this point of training (curriculum), else ``cfg.k_tx_choices``."""
     if not cfg.k_tx_stages:
@@ -550,6 +564,12 @@ def run(
 
         if is_main and log_fn is not None:
             log_fn(metrics)
+        if max_minutes and (time.time() - wall_started) / 60.0 > max_minutes:
+            print(
+                f"[train] wall-clock guard: stopping after {step + 1} steps "
+                f"({(time.time() - wall_started) / 60.0:.1f} min)"
+            )
+            break
         if is_main and step % cfg.log_every == 0:
             with open(metrics_path, "a", encoding="utf-8") as handle:
                 handle.write(json.dumps(metrics, ensure_ascii=False) + "\n")
@@ -633,7 +653,6 @@ def _init_ddp(enabled: bool):
 
 def main(argv=None) -> int:  # pragma: no cover - cluster only
     import argparse
-    from dataclasses import replace
 
     from .infinity_trunk import (
         TemporalInfinity,
@@ -825,6 +844,10 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
         print(f"[dry-run] gpu peak {torch.cuda.max_memory_allocated()/2**30:.2f} GiB")
         return 0
 
+    k_tx_stages = parse_k_tx_stages(args.k_tx_stages)
+    if k_tx_stages and is_main:
+        print(f"[train] k_tx curriculum: {k_tx_stages}")
+
     cfg = TrainConfig(
         steps=args.steps,
         window=args.window,
@@ -853,8 +876,6 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
         _val_window = plan.window_at(0, min(args.window, plan.p_per_gop))
 
         def val_fn(_clips=_val_clips, _window=_val_window, _core=_core):
-            from .layout import VideoLayout as _VL
-
             accs, losses = [], []
             with torch.no_grad():
                 for clip in _clips:
@@ -876,15 +897,6 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
                 "val_loss": sum(losses) / len(losses),
                 "val_clips": len(_clips),
             }
-
-    k_tx_stages: tuple[tuple[float, tuple[int, ...]], ...] = ()
-    if args.k_tx_stages:
-        stages = []
-        for part in args.k_tx_stages.replace(";", " ").split():
-            until, _, choices = part.partition(":")
-            stages.append((float(until), tuple(int(x) for x in choices.split(",") if x)))
-        k_tx_stages = tuple(sorted(stages))
-        print(f"[train] k_tx curriculum: {k_tx_stages}")
 
     if args.milestones:
         milestones = tuple(int(x) for x in args.milestones.split(",") if x.strip())

@@ -30,7 +30,7 @@ frame with a cache" (D2) sound, so it is covered by a unit test.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Callable, Iterable
 
 import torch
