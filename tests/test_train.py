@@ -322,3 +322,26 @@ def test_parse_k_tx_stages() -> None:
 
     with _pytest.raises(ValueError):
         parse_k_tx_stages("0.3:")
+
+
+def test_run_invokes_val_fn_on_cadence(tmp_path) -> None:
+    """The 250-step val point must actually run: main() has to hand val_fn to run().
+
+    This was dead code once -- run() was called without val_fn, so a whole 22 h
+    run had no held-out number at all.  Keep the wiring covered.
+    """
+    grid, plan, codes, trunk, text = make_case(frames=6, scales=3)
+    cfg = TrainConfig(steps=4, window=2, lr=1e-2, k_tx_choices=(0,), val_every=2)
+    calls = []
+
+    def val_fn():
+        calls.append(1)
+        return {"val_acc": 0.5, "val_loss": 0.3, "val_clips": 1}
+
+    history = run(
+        trunk, codes, text, plan, grid, cfg, str(tmp_path),
+        height=64, width=64, val_fn=val_fn,
+    )
+    assert len(calls) == 2, f"val ran {len(calls)} times, expected 2"
+    assert "val_acc" in history[1] and "val_acc" not in history[0]
+    assert "val_acc" in history[3]

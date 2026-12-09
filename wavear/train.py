@@ -943,6 +943,7 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
         milestones=milestones,
         save_dir=args.out,
         max_minutes=args.max_minutes,
+        val_fn=val_fn,
         log_fn=(lambda metrics: print(json.dumps(metrics, ensure_ascii=False)))
         if is_main
         else None,
