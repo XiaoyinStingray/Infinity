@@ -71,5 +71,6 @@ def test_psnr_per_frame_extremes() -> None:
     x = torch.rand(1, 3, 2, 8, 8)
     same = psnr_per_frame(x, x)
     assert torch.all(same > 60), same  # identical frames -> huge dB
-    off = psnr_per_frame(x, -x)  # max error 2.0 -> 10*log10(4/4) = 0 dB
-    assert torch.allclose(off, torch.zeros(2), atol=1e-3)
+    # constant error of 1.0 -> mse 1 -> 10*log10(4/1) = 6.02 dB
+    off = psnr_per_frame(torch.ones(1, 3, 2, 4, 4), torch.zeros(1, 3, 2, 4, 4))
+    assert torch.allclose(off, torch.full((2,), 10 * math.log10(4.0)), atol=1e-4)
