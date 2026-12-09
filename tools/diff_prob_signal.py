@@ -195,11 +195,10 @@ def main(argv=None) -> int:
             source_height=clip.source_height, source_width=clip.source_width,
             source_fps=clip.source_fps, fps=args.fps, height=height, width=width,
         )
-        gt = (raw.unsqueeze(0).float().to(args.device) / 127.5 - 1.0)
+        gt_frames = (raw.unsqueeze(0).float().to(args.device) / 127.5 - 1.0)
+        gt_frames = gt_frames.permute(0, 2, 1, 3, 4).contiguous()  # (B,3,T,H,W)
         with torch.no_grad():
-            gt_codes, _ = tok_vae.encode_clip(
-                vae, gt.permute(0, 2, 1, 3, 4), sched, temporal=False
-            )
+            gt_codes, _ = tok_vae.encode_clip(vae, gt_frames, sched, temporal=False)
 
         cells = torch.load(run_dir / "cells.pt", map_location="cpu", weights_only=False)
         unc = torch.load(run_dir / "uncertainty.pt", map_location="cpu", weights_only=False)
@@ -260,12 +259,12 @@ def main(argv=None) -> int:
         # per-scale perceptual probe on one frame
         if not args.skip_perceptual:
             t = args.perc_frame if args.perc_frame >= 0 else args.frames // 2
-            gt_t = gt[:, :, t:t + 1]
+            gt_t = gt_frames[:, :, t:t + 1]
             for k in range(k_tx, num_scales):
                 # only scale k differs; every other cell stays GT
                 q_mix = dict(gt_codes.q_by_cell)
                 if (k, t) in ar_q:
-                    q_mix[(k, t)] = ar_q[(k, t)].to(gt.device)
+                    q_mix[(k, t)] = ar_q[(k, t)].to(gt_frames.device)
                 codes_mix = ClipCodes(q_by_cell=q_mix, bits_by_cell={},
                                       scale_schedule=sched)
                 summed = tok_vae.sum_codes_from_cells(codes_mix, frames=(t,))
