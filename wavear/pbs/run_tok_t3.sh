@@ -5,6 +5,8 @@
 # the `lpips` package; set FORMAL=0 only for a smoke that will not be reported.
 set -euo pipefail
 source "$(dirname "$0")/tok_env.sh"
+# CUDA allocator fragmentation caused a 10k-step OOM with 16 GiB reserved
+export PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}
 
 FORMAL=${FORMAL:-1}
 OUT=${OUT:-${EXP}/tokenizer/t3_v1/r01}
