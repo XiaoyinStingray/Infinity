@@ -228,7 +228,10 @@ def step_metrics(
         "p_frame_nominal_bpp": p_nominal / p_pixels,
         "p_frame_tx_tokens": float(p_tokens),
         # ---- I-frame contribution --------------------------------------
-        "i_frame_rate_bpp_ideal": float(i_ideal),
+        # i_ideal is a *bit count*: keep the raw number, and make the bpp key
+        # actually a rate (it used to be mislabelled bits as bpp, review 2026-12-09)
+        "i_frame_rate_bits_ideal": float(i_ideal),
+        "i_frame_rate_bpp_ideal": i_ideal / (height * width),
         "i_frame_nominal_bits": float(i_nominal),
         "i_frame_tx_tokens": float(i_tokens),
         "tokens": float(layout.num_tokens),
@@ -849,7 +852,7 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
         if max(_choices) > grid.num_scales:
             raise SystemExit(
                 f"k_tx curriculum {_choices} exceeds num_scales={grid.num_scales} "
-                f"(pn={pn}); the tx set would reference cells outside the grid"
+                f"(pn={args.pn}); the tx set would reference cells outside the grid"
             )
     if k_tx_stages and is_main:
         print(f"[train] k_tx curriculum: {k_tx_stages}")
