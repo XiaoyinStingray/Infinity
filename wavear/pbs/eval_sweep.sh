@@ -7,9 +7,15 @@ REPO="${REPO:-/ghome/zhaojy/tasks/InfinityEval}"
 cd "${REPO}" || exit 1
 export PYTHONPATH="${REPO}:$(ls -d /gdata1/zhaojy/envs/infinity/venv/lib/*/site-packages | head -1):${PYTHONPATH:-}"
 PY=/opt/conda/bin/python3
-CKPT="${CKPT:-/gdata1/zhaojy/exp/ProjectInfinity/ar/v1_720p_probe/r01/ckpt_step1000.pth}"
-OUT="${OUT:-/gdata1/zhaojy/exp/ProjectInfinity/ar/v1_720p_probe/eval_r01_ckpt1000}"
-KTX="${KTX:-4 6 8 13}"
+# CKPT="" (explicitly empty) = gamma=0 control: base 2B, no milestone loaded
+CKPT="${CKPT-/gdata1/zhaojy/exp/ProjectInfinity/ar/v1_720p_probe/r01/ckpt_step1000.pth}"
+if [ -z "${CKPT}" ]; then
+  OUT="${OUT:-/gdata1/zhaojy/exp/ProjectInfinity/ar/v1_720p_probe/eval_r01_gamma0}"
+  KTX="${KTX:-4 6 8}"
+else
+  OUT="${OUT:-/gdata1/zhaojy/exp/ProjectInfinity/ar/v1_720p_probe/eval_r01_ckpt1000}"
+  KTX="${KTX:-4 6 8 13}"
+fi
 CLIPS="${CLIPS:-Beauty Bosphorus HoneyBee}"
 UVG=/gdata1/zhaojy/datasets/test/UVG
 mkdir -p "${OUT}"
