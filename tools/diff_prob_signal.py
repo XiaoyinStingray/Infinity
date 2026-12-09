@@ -211,14 +211,15 @@ def main(argv=None) -> int:
         for cell, u in unc.items():
             if cell not in ar_bits:
                 continue
-            gt_b = gt_codes.bits_by_cell[cell].reshape(-1).float()
+            gt_b = gt_codes.bits_by_cell[cell].reshape(-1).float().cpu()
             ar_b = ar_bits[cell].reshape(-1).float()
             n = min(gt_b.numel(), ar_b.numel())
             gt_b, ar_b = gt_b[:n], ar_b[:n]
             # per-token: 32 channels -> mean absolute error
             bit_err = (ar_b.view(-1, 32) - gt_b.view(-1, 32)).abs().mean(-1)
-            gt_q = gt_codes.q_by_cell[cell].reshape(gt_codes.q_by_cell[cell].shape[0], 32, -1)
-            ar_qt = ar_q[cell].reshape(ar_q[cell].shape[0], 32, -1)
+            gt_q = gt_codes.q_by_cell[cell].reshape(
+                gt_codes.q_by_cell[cell].shape[0], 32, -1).float().cpu()
+            ar_qt = ar_q[cell].reshape(ar_q[cell].shape[0], 32, -1).float().cpu()
             m = min(gt_q.shape[-1], ar_qt.shape[-1])
             diff = (ar_qt[..., :m] - gt_q[..., :m]).pow(2).sum(1).sqrt().reshape(-1)
             norm = gt_q[..., :m].pow(2).sum(1).sqrt().reshape(-1).clamp_min(1e-8)
