@@ -1,0 +1,130 @@
+"""Metrics for one `wavear.eval` output dir: codec bpp, PSNR, LPIPS.
+
+The recon came from `stream.war2` alone (decoder-only), so every PSNR/LPIPS
+number here is a **codec** number, not a diagnostic.  GT is rebuilt through the
+same pixel path the encoder used (`wavear.data.decode_yuv_clip`), so the
+comparison is apples-to-apples (same fps resample + same resize).
+
+CLI:
+
+```bash
+python -m wavear.eval_metrics --root <base dir with <run>/meta.json>
+```
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+
+import torch
+
+from .data import decode_yuv_clip
+
+
+def psnr_per_frame(recon: torch.Tensor, gt: torch.Tensor) -> torch.Tensor:
+    """``(1,3,T,H,W)`` in [-1,1] -> ``(T,)`` dB (peak = 2.0 for the [-1,1] range)."""
+    if recon.shape != gt.shape:
+        raise ValueError(f"shape mismatch {tuple(recon.shape)} vs {tuple(gt.shape)}")
+    mse = ((recon - gt) ** 2).mean(dim=(1, 3, 4))  # (B, T)
+    return 10.0 * torch.log10(torch.tensor(4.0)) - 10.0 * torch.log10(mse.clamp_min(1e-12))
+
+
+class Lpips:
+    """``lpips`` package if importable; weights are pre-downloaded on the cluster."""
+
+    def __init__(self, net: str = "alex", device: str = "cuda") -> None:
+        import lpips as lpips_pkg
+
+        self.fn = lpips_pkg.LPIPS(net=net).to(device).eval()
+        self.device = device
+
+    @torch.no_grad()
+    def __call__(self, recon: torch.Tensor, gt: torch.Tensor) -> torch.Tensor:
+        b, c, t, h, w = recon.shape
+        r = recon.permute(0, 2, 1, 3, 4).reshape(b * t, c, h, w).to(self.device)
+        g = gt.permute(0, 2, 1, 3, 4).reshape(b * t, c, h, w).to(self.device)
+        return self.fn(r, g).reshape(b, t).mean(dim=0)  # (T,)
+
+
+def load_gt(meta: dict) -> torch.Tensor:
+    """Rebuild the exact GT frames the encoder saw -> ``(1,3,T,H,W)`` in [-1,1]."""
+    frames = decode_yuv_clip(
+        meta["clip"],
+        meta["frames"],
+        source_height=meta["source_size"][0],
+        source_width=meta["source_size"][1],
+        source_fps=meta["source_fps"],
+        fps=meta["fps"],
+        height=meta["height"],
+        width=meta["width"],
+    )
+    # (T,3,H,W) uint8 -> (1,3,T,H,W) in [-1,1]
+    return (frames.permute(0, 3, 1, 2).float() / 127.5 - 1.0).unsqueeze(0)
+
+
+def evaluate_dir(path: str, lpips: Lpips | None = None, device: str = "cuda") -> dict:
+    with open(os.path.join(path, "meta.json"), encoding="utf-8") as handle:
+        meta = json.load(handle)
+    recon = torch.load(os.path.join(path, "recon.pt"), map_location=device)
+    gt = load_gt(meta).to(device)
+    psnr = psnr_per_frame(recon, gt)
+    out = {
+        "dir": path,
+        "k_tx": meta["k_tx"],
+        "i_period": meta["i_period"],
+        "frames": meta["frames"],
+        "height": meta["height"],
+        "width": meta["width"],
+        "nominal_bpp": meta["nominal_bpp"],
+        "rate_bpp_ideal": meta["rate_bpp_ideal"],
+        "bitstream_bytes": meta["bitstream_bytes"],
+        "psnr": float(psnr.mean()),
+        "psnr_min": float(psnr.min()),
+    }
+    if lpips is not None:
+        out["lpips"] = float(lpips(recon, gt).mean())
+    with open(os.path.join(path, "metrics_eval.json"), "w", encoding="utf-8") as handle:
+        json.dump(out, handle, indent=2)
+    return out
+
+
+def main(argv=None) -> int:  # pragma: no cover - cluster only
+    parser = argparse.ArgumentParser(description="bpp + PSNR/LPIPS for eval dirs")
+    parser.add_argument("--root", required=True)
+    parser.add_argument("--no-lpips", action="store_true")
+    parser.add_argument("--device", default="cuda")
+    args = parser.parse_args(argv)
+
+    dirs = []
+    for base, _subdirs, files in os.walk(args.root):
+        if "meta.json" in files and "recon.pt" in files:
+            dirs.append(base)
+    if not dirs:
+        raise FileNotFoundError(f"no eval dirs under {args.root}")
+    dirs.sort()
+
+    lpips = None
+    if not args.no_lpips:
+        try:
+            lpips = Lpips(device=args.device)
+        except Exception as exc:  # weights / package missing
+            print(f"[eval_metrics] LPIPS unavailable: {exc}")
+
+    rows = [evaluate_dir(d, lpips, args.device) for d in dirs]
+    head = f"{'dir':<44} {'k_tx':>4} {'bpp_ideal':>9} {'bytes':>8} {'psnr':>6} {'lpips':>6}"
+    print(head)
+    for row in rows:
+        lp = f"{row['lpips']:.4f}" if "lpips" in row else "  n/a"
+        print(
+            f"{os.path.basename(row['dir']):<44} {row['k_tx']:>4} "
+            f"{row['rate_bpp_ideal']:>9.5f} {row['bitstream_bytes']:>8} "
+            f"{row['psnr']:>6.2f} {lp:>6}"
+        )
+    return 0
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(main())

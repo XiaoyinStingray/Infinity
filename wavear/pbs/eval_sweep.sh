@@ -1,0 +1,33 @@
+#!/bin/bash
+# AR's own eval of ckpt_step1000: UVG clips x k_tx {4,6,8,13}.
+# k_tx=13 = every scale transmitted = the I-only / image-codec baseline.
+set -u
+set -o pipefail
+REPO="${REPO:-/ghome/zhaojy/tasks/InfinityEval}"
+cd "${REPO}" || exit 1
+export PYTHONPATH="${REPO}:/gdata1/zhaojy/pylib:${PYTHONPATH:-}"
+PY=/opt/conda/bin/python3
+CKPT="${CKPT:-/gdata1/zhaojy/exp/ProjectInfinity/ar/v1_720p_probe/r01/ckpt_step1000.pth}"
+OUT="${OUT:-/gdata1/zhaojy/exp/ProjectInfinity/ar/v1_720p_probe/eval_r01_ckpt1000}"
+KTX="${KTX:-4 6 8 13}"
+CLIPS="${CLIPS:-Beauty Bosphorus HoneyBee}"
+UVG=/gdata1/zhaojy/datasets/test/UVG
+mkdir -p "${OUT}"
+
+for c in ${CLIPS}; do
+  for k in ${KTX}; do
+    d="${OUT}/${c}_k${k}"
+    [ -f "${d}/meta.json" ] && { echo "skip ${c} k${k}"; continue; }
+    echo "=== ${c} k_tx=${k} ==="
+    "${PY}" -u -m wavear.eval \
+      --model-args "${REPO}/wavear/pbs/model_args_2b.json" \
+      --ckpt "${CKPT}" \
+      --clip "${UVG}/${c}_1920x1080_120fps_420_8bit_YUV.yuv" \
+      --source-fps 120 --fps 16 --source-height 1080 --source-width 1920 \
+      --height 720 --width 1280 --frames 17 --k-tx "${k}" --i-period 33 \
+      --pn 1M --out "${d}" 2>&1 | tail -4
+  done
+done
+
+echo "=== metrics ==="
+"${PY}" -u -m wavear.eval_metrics --root "${OUT}" 2>&1 | tail -20

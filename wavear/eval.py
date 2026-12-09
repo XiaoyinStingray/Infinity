@@ -508,6 +508,7 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
         commit = "unknown"
     meta = {
         "ckpt": args.ckpt,
+        "clip": args.clip,
         "commit": commit,
         "k_tx": args.k_tx,
         "i_period": args.i_period,

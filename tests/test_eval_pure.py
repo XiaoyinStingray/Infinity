@@ -63,3 +63,13 @@ def test_stream_stats_counts_i_frames_and_header() -> None:
     assert stats["nominal_bpp"] == pytest.approx(
         (expected_tokens * 32 + overhead) / (720 * 1280 * 4)
     )
+
+
+def test_psnr_per_frame_extremes() -> None:
+    from wavear.eval_metrics import psnr_per_frame
+
+    x = torch.rand(1, 3, 2, 8, 8)
+    same = psnr_per_frame(x, x)
+    assert torch.all(same > 60), same  # identical frames -> huge dB
+    off = psnr_per_frame(x, -x)  # max error 2.0 -> 10*log10(4/4) = 0 dB
+    assert torch.allclose(off, torch.zeros(2), atol=1e-3)
