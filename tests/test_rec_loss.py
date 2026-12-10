@@ -153,3 +153,16 @@ def test_suffix_cells_skips_i_frames_and_respects_k_tx() -> None:
     assert sorted({t for _, t in cells}) == [1, 2, 3]
     # k_tx beyond the ladder -> nothing to generate, not a crash
     assert suffix_cells(grid, plan, k_tx=99, frames=(1,)) == ()
+
+
+def test_quantizer_wrapper_is_unwrapped() -> None:
+    """The VAE hands over a ``MultiScaleBSQ``; the bit helpers live on ``.lfq``."""
+    class Wrapper:
+        def __init__(self, lfq):
+            self.lfq = lfq
+
+    lfq = make_lfq()
+    bits = torch.randint(0, 2, (1, 8, D_BITS)).float()
+    direct = st_codes_from_logits(lfq, logits_for(bits), height=2, width=4)
+    wrapped = st_codes_from_logits(Wrapper(lfq), logits_for(bits), height=2, width=4)
+    assert torch.equal(direct, wrapped)

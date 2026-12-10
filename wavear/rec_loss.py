@@ -64,7 +64,12 @@ def st_codes_from_logits(
     height: int,
     width: int,
 ) -> torch.Tensor:
-    """Codes for one cell: hard forward, soft backward (``(B, dim, h, w)``)."""
+    """Codes for one cell: hard forward, soft backward (``(B, dim, h, w)``).
+
+    ``lfq`` may be the VAE's ``MultiScaleBSQ`` wrapper; the bit helpers live on
+    its inner ``.lfq`` (same resolution as ``wavear.token.bits_to_codes``).
+    """
+    lfq = getattr(lfq, "lfq", lfq)
     batch, tokens, twice = logits.shape
     depth = twice // 2
     probs = logits.float().reshape(batch, tokens, depth, 2).softmax(dim=-1)
