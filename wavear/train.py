@@ -1180,10 +1180,9 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
         _val_sampler = _Sampler(split, "val", frames=grid.frames, seed=0)
         _val_clips = list(_val_sampler.clips)[: args.val_clips]
         _core = module if not hasattr(module, "module") else module.module
-        # start at 1: frame 0 is the I frame and must come in as the prefix cache
-        # (a window starting at 0 would be a mixed I/P layout, which the P-only
-        # modules reject, and would have no cached reference for (0, 1))
-        _val_window = plan.window_at(1, min(args.window, plan.p_per_gop))
+        # window_at(0, W) = P frames (1..W); the I frame comes in as the prefix
+        # cache.  Without the prefix the adapter has no reference for (0, 1).
+        _val_window = plan.window_at(0, min(args.window, plan.p_per_gop))
         _val_prefix = (0,)
         _val_k_tx = int(args.val_k_tx)
         _decode_clips = max(0, int(args.val_decode_clips))
