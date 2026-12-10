@@ -76,6 +76,26 @@ class Tokenizer:
         }
 
 
+def save_inflated_package(vae_path: str, out_path: str) -> str:
+    """Build the *un-finetuned* inflated 3D VAE and save it in package format.
+
+    The T3 package is "2D VAE -> inflate -> load the fine-tuned state", so this
+    reproduces the container exactly (with the 2D weights in the last temporal
+    slice).  It is what the loader / drift / eval paths are smoke-tested with
+    before the 20k checkpoint is released; it is NOT a usable tokenizer.
+    """
+    from .tok_inflate import build_vae_3d, inflate_args, load_inflated
+
+    vae2d, report = tok_vae.load_vae_2d(vae_path, test_mode=True)
+    if not report.ok:
+        raise RuntimeError(f"2D VAE load failed: {report.as_dict()}")
+    args3d = inflate_args(vae2d.args, use_checkpoint=True)
+    vae3d = build_vae_3d(args3d, trainable=False)
+    load_inflated(vae2d, vae3d)
+    torch.save({"model": vae3d.state_dict(), "step": 0, "fake": True}, out_path)
+    return out_path
+
+
 def load_tokenizer(
     vae_path: str,
     *,
