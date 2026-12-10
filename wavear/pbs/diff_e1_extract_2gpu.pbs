@@ -1,0 +1,22 @@
+#!/bin/bash
+# E1 (r02) on 4x4090D: 4 shards, ~15 min.  Use this instead of waiting for 1:S.
+#   ssh ghead; cd /ghome/zhaojy/tasks/Infinity-diff
+#   qsub -q batch wavear/pbs/diff_e1_extract_4090.pbs
+#PBS -N diffe1d
+#PBS -o /gdata1/zhaojy/exp/ProjectInfinity/logs/diffe1d.${PBS_JOBID}.out
+#PBS -e /gdata1/zhaojy/exp/ProjectInfinity/logs/diffe1d.${PBS_JOBID}.err
+#PBS -l nodes=1:gpus=2:d
+#PBS -l walltime=02:00:00
+#PBS -r y
+
+cd $PBS_O_WORKDIR
+ulimit -c 0 2>/dev/null || true
+mkdir -p /gdata1/zhaojy/exp/ProjectInfinity/logs
+EXTRA_ENV=""
+for v in OUT CKPT K_TX FRAMES CLIPS SHARDS; do
+  if [ -n "${!v:-}" ]; then EXTRA_ENV="${EXTRA_ENV} -e ${v}=${!v}"; fi
+done
+startdocker -P /ghome/zhaojy -D /gdata1/zhaojy/ \
+  -u "--shm-size 64G -e HOME=/gdata1/zhaojy -e USER=zhaojy -e LOGNAME=zhaojy -e TORCH_EXTENSIONS_DIR=/gdata1/zhaojy/.cache/torch_extensions ${EXTRA_ENV}" \
+  -c "bash $PBS_O_WORKDIR/wavear/pbs/run_diff_e1_extract_4090.sh" \
+  bit:5000/xiongzw_py310_torch26
