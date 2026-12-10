@@ -1,5 +1,5 @@
 #!/bin/bash
-# r03 Gate-1 (AGENTS §7.1 step 3): 2B load + 1-2 optimizer steps at 720p.
+# r03 Gate-1 (AGENTS sec 7.1 step 3): 2B load + 1-2 optimizer steps at 720p.
 # NOT a code smoke (that was Gate 0, random 152M).  What this answers:
 #   * 2B + 32 adapters + LoRA + input adapter + head load with missing=0
 #   * peak GiB and s/step with the real 32-layer stack on 4x A800 4:Q

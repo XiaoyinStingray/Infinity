@@ -9,7 +9,7 @@
 # This is a measurement job (~15 min), not a training run.
 # Resource: one 4090D.  `gpus=1` (no class letter) is what a currently running
 # single-GPU 4090 job on this cluster uses (qstat: 24953 on G136); the 8-GPU
-# jobs use `1:gpus=8:e`.  CLUSTER.md §1 lists `1:s` for 4090D -- if this sits
+# jobs use `1:gpus=8:e`.  CLUSTER.md sec 1 lists `1:s` for 4090D -- if this sits
 # unrouted in `mcc`, resubmit with that letter.
 #PBS -N diffladder
 #PBS -o /gdata1/zhaojy/exp/ProjectInfinity/logs/diffladder.${PBS_JOBID}.out
