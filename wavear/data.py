@@ -102,6 +102,71 @@ def load_split(path: str) -> dict:
 #: file types that count as test videos when a directory is passed
 TEST_EXTS = (".mp4", ".mkv", ".webm", ".yuv", ".avi", ".mov")
 
+#: ``Beauty_1920x1080_120fps_420_8bit_YUV.yuv`` / ``BQTerrace_1920x1080_60fps.yuv``
+YUV_NAME_RE = re.compile(r"(\d{3,5})x(\d{3,5})_([\d.]+)fps")
+
+
+def parse_yuv_name(path: str) -> dict:
+    """Source ``width / height / fps`` encoded in a raw YUV filename."""
+    match = YUV_NAME_RE.search(os.path.basename(path))
+    if match is None:
+        raise ValueError(f"cannot parse WxH/fps from {path!r}")
+    return {
+        "width": int(match.group(1)),
+        "height": int(match.group(2)),
+        "fps": float(match.group(3)),
+    }
+
+
+def decode_yuv(
+    path: str,
+    frames: int,
+    start: int = 0,
+    *,
+    width: int | None = None,
+    height: int | None = None,
+    fps: float | None = None,
+    out_width: int = WIDTH,
+    out_height: int = HEIGHT,
+    ffmpeg: str = DEFAULT_FFMPEG,
+) -> torch.Tensor:
+    """Decode ``frames`` from a raw ``yuv420p`` file, resized to 720p.
+
+    Test sets (HEVC-B / UVG) are 1920x1080; the codec contract is 1280x720, so
+    this is an explicit resize (record it in RESULT).  Source W/H/fps come from
+    the filename unless passed.
+    """
+    info = parse_yuv_name(path)
+    width = info["width"] if width is None else width
+    height = info["height"] if height is None else height
+    fps = info["fps"] if fps is None else fps
+    if frames < 1 or start < 0:
+        raise ValueError(f"bad frames={frames} start={start}")
+    cmd = [
+        ffmpeg, "-hide_banner", "-loglevel", "error",
+        "-f", "rawvideo", "-pix_fmt", "yuv420p",
+        "-s", f"{width}x{height}", "-r", str(fps),
+    ]
+    if start > 0:
+        cmd += ["-ss", f"{start / fps:.6f}"]
+    cmd += [
+        "-i", path,
+        "-vf", f"scale={out_width}:{out_height}:flags=bicubic,setsar=1",
+        "-frames:v", str(frames),
+        "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
+    ]
+    raw = subprocess.run(cmd, check=True, capture_output=True).stdout
+    frame_bytes = out_height * out_width * 3
+    available = len(raw) // frame_bytes
+    if available < frames:
+        raise ValueError(
+            f"{path}: needed {frames} frames, decoded {available} "
+            f"(source {width}x{height}@{fps})"
+        )
+    buffer = np.frombuffer(raw, dtype=np.uint8, count=frames * frame_bytes)
+    buffer = buffer.reshape(frames, out_height, out_width, 3)
+    return torch.from_numpy(buffer.copy()).permute(0, 3, 1, 2).contiguous()
+
 
 def clip_key(path: str) -> str:
     """Basename without extension, used for the test-overlap check."""

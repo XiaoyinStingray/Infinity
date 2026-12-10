@@ -46,25 +46,17 @@ def main(argv=None) -> int:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
     from wavear.data import decode_clip, frames_to_float, load_split
+    from wavear.tok_eval import delta_metrics, paired_eval
     from wavear.tok_inflate import build_vae_3d, inflate_args, load_inflated, set_temporal_chunk
-    from wavear.tok_metrics import Perceptual, mean_metrics, recon_metrics, try_dists
-    from wavear.tok_vae import (
-        bits_to_q,
-        decode,
-        encode_clip,
-        load_vae_2d,
-        schedule_169,
-        sum_codes_from_cells,
-        to_bcthw,
-    )
-    from wavear.tok_train import eval_clip
+    from wavear.tok_metrics import Perceptual, mean_metrics, try_dists
+    from wavear.tok_vae import load_vae_2d, schedule_169, to_bcthw
 
     device = torch.device(args.device)
     schedule = schedule_169()
     split = load_split(args.split)
     clips = list(split["val"])[: args.clips]
     perceptual = Perceptual(device=device)
-    dists = try_dists(device)
+    dists = try_dists(device, chunk=2)
 
     vae2d, report = load_vae_2d(args.vae, test_mode=True)
     if not report.ok:
@@ -82,35 +74,15 @@ def main(argv=None) -> int:
     for i, clip in enumerate(clips):
         raw = decode_clip(clip, args.frames, args.start, seek=args.start > 0)
         frames = to_bcthw(frames_to_float(raw, device=device))
-        with torch.no_grad():
-            codes2, _ = encode_clip(vae2d, frames, schedule, temporal=False)
-            q2 = bits_to_q(codes2, vae2d)
-            summed2 = sum_codes_from_cells(q2)
-            recon2 = decode(vae2d, summed2, temporal=False)
-            m2 = recon_metrics(frames, recon2, perceptual=perceptual, dists=dists)
-            m3 = eval_clip(
-                vae3d,
-                frames,
-                schedule,
-                i_period=args.frames,
-                perceptual=perceptual,
-                dists=dists,
-            )
-        rows.append(
-            {
-                "clip": clip,
-                "two_d": m2.as_dict(),
-                "three_d": {k: m3[k] for k in ("lpips", "dists", "psnr", "t_lpips")},
-            }
+        m2, m3 = paired_eval(
+            vae2d, vae3d, frames, schedule, perceptual=perceptual, dists=dists
         )
+        rows.append({"clip": clip, "two_d": m2.as_dict(), "three_d": m3})
         print(f"[{i + 1}/{len(clips)}] {Path(clip).name}", flush=True)
 
     s2 = mean_metrics([r["two_d"] for r in rows])
     s3 = mean_metrics([r["three_d"] for r in rows])
-    delta = {
-        k: (None if s2[k] is None or s3[k] is None else s3[k] - s2[k])
-        for k in ("lpips", "dists", "psnr", "t_lpips")
-    }
+    delta = delta_metrics(s2, s3)
     payload = {
         "ckpt": args.ckpt,
         "step": blob.get("step"),

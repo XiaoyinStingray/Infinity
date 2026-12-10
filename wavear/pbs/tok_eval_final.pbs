@@ -1,0 +1,29 @@
+#!/bin/bash
+# Final tokenizer eval (internal 200-val + HEVC-B/UVG) on one A800 80G.
+# The 3D T=8 eval does not fit 24 GB; run this only on an A800.
+# Submit from the repo root:
+#   ssh ghead
+#   cd /ghome/zhaojy/tasks/Infinity
+#   qsub -q batch wavear/pbs/tok_eval_final.pbs
+# Optional: qsub -v CKPT=/gdata1/.../ckpt_step20000.pth ...
+# Output:
+#   /gdata1/zhaojy/exp/ProjectInfinity/tokenizer/t3_v1_eval/r03/eval_200.json
+#   /gdata1/zhaojy/exp/ProjectInfinity/tokenizer/t3_eval_test_v1/r01/test.json
+#PBS -N tokeval
+#PBS -o /gdata1/zhaojy/exp/ProjectInfinity/logs/tokeval.${PBS_JOBID}.out
+#PBS -e /gdata1/zhaojy/exp/ProjectInfinity/logs/tokeval.${PBS_JOBID}.err
+#PBS -l nodes=1:gpus=1:S
+#PBS -l walltime=04:00:00
+#PBS -r y
+
+cd $PBS_O_WORKDIR
+ulimit -c 0 2>/dev/null || true
+mkdir -p /gdata1/zhaojy/exp/ProjectInfinity/logs
+
+CKPT_ENV=""
+[ -n "${CKPT:-}" ] && CKPT_ENV="-e CKPT=${CKPT}"
+
+startdocker -P /ghome/zhaojy -D /gdata1/zhaojy/ \
+  -u "--shm-size 32G -e HOME=/gdata1/zhaojy -e USER=zhaojy -e LOGNAME=zhaojy -e TORCH_EXTENSIONS_DIR=/gdata1/zhaojy/.cache/torch_extensions ${CKPT_ENV}" \
+  -c "bash $PBS_O_WORKDIR/wavear/pbs/run_tok_eval_final.sh" \
+  bit:5000/xiongzw_py310_torch26
