@@ -169,8 +169,10 @@ def main(argv=None) -> int:
                         continue
                     q_full = {c: gt_suffix[c] for c in gt_suffix}
                     latents = [tok_vae.sum_codes(
-                        [[q_full[(k, t)] for k in range(K)]], sched) for t in range(frames)]
-                lat = torch.cat(latents, dim=2)
+                        [[q_full[(k, t)] for k in range(K)]], sched).squeeze(2)
+                        for t in range(frames)]
+                # each latent is (1,32,h,w); stack along a new time axis
+                lat = torch.stack(latents, dim=2)
                 rec = tok_vae.decode(vae, lat, temporal=False)
                 m = recon_metrics(gt, rec, perceptual=perceptual, dists=dists).as_dict()
                 rows.append({"set": set_name, "clip": clip_name, "k_tx": k_tx,
