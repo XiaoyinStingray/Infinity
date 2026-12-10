@@ -66,6 +66,7 @@ class TrainConfig:
     lambda_rec: float = 0.0  # code-sum distortion (PLAN_r03 §4.2)
     lambda_temporal: float = 0.0  # flicker term (PLAN_r03 §4.3)
     lambda_ramp: int = 0  # ramp both lambdas 0 -> target over this many steps
+    lambda_calibrate: bool = False  # step-0 gradient-norm calibration (PLAN §4.4)
     warmup: int = 0
     cosine: bool = True
     lr_input: float = 0.0  # input adapter / P head copy; 0 -> use lr
@@ -708,6 +709,7 @@ def run(
         loss_rate = loss
         loss_rec = None
         loss_temporal = None
+        calibrated = None
         if cfg.lambda_rec > 0 or cfg.lambda_temporal > 0:
             from .rec_loss import (
                 code_sums,
@@ -727,10 +729,40 @@ def run(
             loss_rec = reconstruction_loss(sums)
             loss_temporal = temporal_loss(sums, layout.frames)
             ramp = lambda_scale(step, cfg.lambda_ramp)
+            if cfg.lambda_calibrate and step == 0:
+                # PLAN_r03 §4.4: lambda_rec = clamp(0.2 * ||g_rate|| / ||g_rec||, .1, 2)
+                try:
+                    g_rate = torch.autograd.grad(
+                        loss_rate, params, retain_graph=True, allow_unused=True
+                    )
+                    g_rec = torch.autograd.grad(
+                        loss_rec, params, retain_graph=True, allow_unused=True
+                    )
+                    n_rate = torch.sqrt(
+                        sum((g.detach() ** 2).sum() for g in g_rate if g is not None)
+                    )
+                    n_rec = torch.sqrt(
+                        sum((g.detach() ** 2).sum() for g in g_rec if g is not None)
+                    )
+                    lam = float(
+                        torch.clamp(
+                            0.2 * n_rate / n_rec.clamp_min(1e-12), 0.1, 2.0
+                        )
+                    )
+                    cfg.lambda_rec = lam
+                    cfg.lambda_temporal = 0.05 * lam
+                    calibrated = {"g_rate": float(n_rate), "g_rec": float(n_rec), "lambda_rec": lam}
+                except RuntimeError as exc:  # pragma: no cover - OOM guard
+                    calibrated = {"error": str(exc)[:200]}
+                    if is_main:
+                        print(f"[train] lambda calibration skipped: {exc}")
+            loss = loss_rate
             if loss_rec is not None:
                 loss = loss + ramp * cfg.lambda_rec * loss_rec
             if loss_temporal is not None:
                 loss = loss + ramp * cfg.lambda_temporal * loss_temporal
+            if calibrated is not None and is_main:
+                print("[train] lambda calibration: " + json.dumps(calibrated))
 
         if not torch.isfinite(loss):
             raise FloatingPointError(f"non-finite loss at step {step}: {loss}")
@@ -905,6 +937,8 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
                         help="code-sum distortion weight (PLAN_r03 §4.2)")
     parser.add_argument("--lambda-temporal", type=float, default=0.0,
                         help="flicker weight (PLAN_r03 §4.3)")
+    parser.add_argument("--lambda-calibrate", action="store_true",
+                        help="step-0 gradient-norm calibration of lambda_rec (PLAN §4.4)")
     parser.add_argument("--lambda-ramp", type=int, default=0,
                         help="ramp lambdas 0 -> target over this many steps")
     parser.add_argument("--lr-input", type=float, default=0.0,
@@ -1166,6 +1200,7 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
         lambda_rec=args.lambda_rec,
         lambda_temporal=args.lambda_temporal,
         lambda_ramp=args.lambda_ramp,
+        lambda_calibrate=args.lambda_calibrate,
         lr_input=args.lr_input,
         lr_lora=args.lr_lora,
         warmup=args.warmup,

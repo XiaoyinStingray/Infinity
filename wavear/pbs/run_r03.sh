@@ -49,6 +49,7 @@ SUFFIX_WEIGHT="${SUFFIX_WEIGHT:-0.25}"
 LAMBDA_REC="${LAMBDA_REC:-0.5}"
 LAMBDA_TEMPORAL="${LAMBDA_TEMPORAL:-0.025}"
 LAMBDA_RAMP="${LAMBDA_RAMP:-100}"
+LAMBDA_CALIBRATE="${LAMBDA_CALIBRATE:-1}"
 K_TX="${K_TX:-10}"
 K_TX_STAGES="${K_TX_STAGES:-0.2:12,10,8 0.6:10,8,6 1.0:10,8,6,4}"
 
@@ -81,7 +82,7 @@ VERIFY_I_FRAME="${VERIFY_I_FRAME:-0}"
   echo "pn=${PN} frames=${FRAMES} window=${WINDOW} steps=${STEPS} start=${START_STEP:-0}"
   echo "adapters_every=${ADAPTER_EVERY} lora=${LORA_RANK}/${LORA_ALPHA} input=${INPUT_ADAPTER} p_head=${P_HEAD}"
   echo "lr=${LR} lr_input=${LR_INPUT} lr_lora=${LR_LORA} warmup=${WARMUP}"
-  echo "tx=${TX_WEIGHT} suffix=${SUFFIX_WEIGHT} lam_rec=${LAMBDA_REC} lam_t=${LAMBDA_TEMPORAL} ramp=${LAMBDA_RAMP}"
+  echo "tx=${TX_WEIGHT} suffix=${SUFFIX_WEIGHT} lam_rec=${LAMBDA_REC} lam_t=${LAMBDA_TEMPORAL} ramp=${LAMBDA_RAMP} calib=${LAMBDA_CALIBRATE}"
   echo "k_tx=${K_TX} stages=${K_TX_STAGES}"
   echo "val=${VAL_EVERY}/${VAL_CLIPS} k_tx=${VAL_K_TX} decode=${VAL_DECODE_CLIPS} no_replace=${NO_REPLACE}"
   echo "tokenizer=${TOKENIZER_CKPT} chunk=${TEMPORAL_CHUNK} sha=${TOKENIZER_SHA:-unpinned}"
@@ -137,6 +138,7 @@ COMMON=(
 [ "${P_HEAD}" != "0" ] && COMMON+=(--p-head)
 [ "${NO_REPLACE}" != "0" ] && COMMON+=(--no-replace)
 [ "${VERIFY_I_FRAME}" != "0" ] && COMMON+=(--verify-i-frame)
+[ "${LAMBDA_CALIBRATE}" != "0" ] && COMMON+=(--lambda-calibrate)
 [ "${RANDOM}" != "0" ] && COMMON+=(--random --model-type "${MODEL_TYPE}")
 [ -n "${K_TX_STAGES}" ] && COMMON+=(--k-tx-stages "${K_TX_STAGES}")
 [ -n "${TOKENIZER_CKPT}" ] && COMMON+=(--tokenizer-ckpt "${TOKENIZER_CKPT}")

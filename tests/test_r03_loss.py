@@ -148,3 +148,21 @@ def test_clip_sampler_skip_continues_the_epoch() -> None:
         fresh.sample()[0] for _ in range(2)
     ], "skip(n) must reproduce the stream state after n samples"
     assert walked  # the first two are consumed
+
+
+def test_lambda_calibration_at_step_zero(tmp_path) -> None:
+    grid, plan, codes, trunk, text = make_case(frames=4, scales=3)
+    cfg = TrainConfig(
+        steps=2, window=2, lr=1e-2, k_tx_choices=(1,), log_every=1,
+        suffix_weight=0.25, lambda_rec=0.5, lambda_temporal=0.025,
+        lambda_calibrate=True,
+    )
+    history = run(
+        trunk, codes, text, plan, grid, cfg, str(tmp_path),
+        height=64, width=64, quantizer=make_quantizer(4),
+    )
+    first = history[0]
+    assert 0.1 <= first["lambda_rec"] <= 2.0, first["lambda_rec"]
+    assert abs(first["lambda_temporal"] - 0.05 * first["lambda_rec"]) < 1e-9
+    # later steps keep the calibrated value (not re-calibrated every step)
+    assert history[1]["lambda_rec"] == first["lambda_rec"]
