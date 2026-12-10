@@ -31,7 +31,7 @@ PN="${PN:-1M}"
 FRAMES="${FRAMES:-33}"
 WINDOW="${WINDOW:-8}"
 STEPS="${STEPS:-1000}"
-MAX_MINUTES="${MAX_MINUTES:-1380}"
+MAX_MINUTES="${MAX_MINUTES:-5400}"
 START_STEP="${START_STEP:-}"
 
 # ---- capacity (PLAN §2.1-§2.4) -------------------------------------------

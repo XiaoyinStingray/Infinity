@@ -1,14 +1,15 @@
 #!/bin/bash
-# r03 formal run: AR v0 on T3-20k, 4x A800 (4:Q), 24 h per segment.
+# r03 formal run: AR v0 on T3-20k, 4x A800 (4:Q), 96 h walltime.
 #
-# Segment 1 is 0 -> 500 (ckpt_step500 carries optimizer + step), segment 2 is
-# 500 -> 1000 with START_STEP=500 RESUME=.../ckpt_step500.pth.
+# One 96 h job covers the whole 1000 steps (110-130 s/step ~ 30-36 h) with a
+# MAX_MINUTES=5400 guard, so no split is needed; ckpt 250/500/1000 still land.
+# If it ever stops early, resume with START_STEP=<step> RESUME=<ckpt>.
 # Submit from ghead only:  ssh ghead; cd /ghome/zhaojy/tasks/Infinity; qsub -q batch ...
 #PBS -N wavear720r03
 #PBS -o /gdata1/zhaojy/exp/ProjectInfinity/logs/wavear720r03.${PBS_JOBID}.out
 #PBS -e /gdata1/zhaojy/exp/ProjectInfinity/logs/wavear720r03.${PBS_JOBID}.err
 #PBS -l nodes=1:gpus=4:Q
-#PBS -l walltime=24:00:00
+#PBS -l walltime=96:00:00
 #PBS -r y
 
 cd $PBS_O_WORKDIR
@@ -17,5 +18,5 @@ ulimit -c 0 2>/dev/null || true
 # The container does not inherit this shell, so the recipe lives in run_r03.sh.
 startdocker -P /ghome/zhaojy -D /gdata1/zhaojy/ \
   -u "--shm-size 64G -e HOME=/gdata1/zhaojy -e USER=zhaojy -e LOGNAME=zhaojy" \
-  -c "env NPROC=4 STEPS=1000 MAX_MINUTES=1380 bash /ghome/zhaojy/tasks/Infinity/wavear/pbs/run_r03.sh" \
+  -c "env NPROC=4 STEPS=1000 MAX_MINUTES=5400 bash /ghome/zhaojy/tasks/Infinity/wavear/pbs/run_r03.sh" \
   bit:5000/xiongzw_py310_torch26
