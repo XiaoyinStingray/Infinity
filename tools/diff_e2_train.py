@@ -173,7 +173,9 @@ def main(argv=None) -> int:
     print("[e2] precomputing frame tensors ...", flush=True)
     dataset = []
     for dir_path, k_tx, frames in items:
-        for f in range(frames):
+        # frame 0 is the I anchor: every cell is transmitted, so the cache has no
+        # uncertainty for it and the head has nothing to do -> P frames only
+        for f in range(1, frames):
             c_tx, c_ar, c_gt, conf = prepare(dir_path, k_tx, f)
             dataset.append((
                 c_tx.half().cpu(), c_ar.half().cpu(), c_gt.half().cpu(), conf.half().cpu(),
