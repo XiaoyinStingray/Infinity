@@ -57,7 +57,8 @@ VAL_DECODE_CLIPS="${VAL_DECODE_CLIPS:-2}"
 NO_REPLACE="${NO_REPLACE:-1}"
 
 # ---- tokenizer pin (docs/groups/tokenizer/DELIVERABLE.md) ----------------
-TOKENIZER_CKPT="${TOKENIZER_CKPT:-${EXP}/tokenizer/t3_v1/r07/ckpt_step20000.pth}"
+# an explicit empty value must stay empty (Gate 0 runs the stock 2D VAE)
+TOKENIZER_CKPT="${TOKENIZER_CKPT-${EXP}/tokenizer/t3_v1/r07/ckpt_step20000.pth}"
 TOKENIZER_SHA="${TOKENIZER_SHA:-}"     # fill once the deliverable pins it
 TEMPORAL_CHUNK="${TEMPORAL_CHUNK:-2}"
 
