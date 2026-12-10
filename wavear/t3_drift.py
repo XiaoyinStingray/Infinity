@@ -32,23 +32,22 @@ def _sum(codes, schedule, t: int = 0) -> torch.Tensor:
     return sum_codes(q_list, schedule)
 
 
-def compare_codes(a, b, grid=None) -> dict:
+def compare_codes(a, b, codebook_scale: float = 1.0) -> dict:
     flips = 0
     total = 0
     max_q = 0.0
-    max_q_rel = 0.0
     for cell in a.bits_by_cell:
         ba, bb = a.bits_by_cell[cell], b.bits_by_cell[cell]
         flips += int((ba != bb).sum())
         total += ba.numel()
         dq = (a.q_by_cell[cell] - b.q_by_cell[cell]).abs()
         max_q = max(max_q, float(dq.max()))
-        denom = float(a.q_by_cell[cell].abs().max().clamp_min(1e-12))
-        max_q_rel = max(max_q_rel, float(dq.max()) / denom)
     return {
         "bit_flip_frac": flips / max(total, 1),
         "q_max": max_q,
-        "q_max_rel": max_q_rel,
+        # a bit flip moves a coordinate by 2 * codebook_scale, so this reads
+        # "how many code units" the two encoders disagree by
+        "q_max_code_units": max_q / max(codebook_scale, 1e-12),
         "bits_compared": total,
     }
 
@@ -106,7 +105,10 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only (needs the VAE)
 
             row = {
                 "clip": os.path.basename(clip),
-                **compare_codes(codes2d, codes3d, None),
+                **compare_codes(
+                    codes2d, codes3d,
+                    codebook_scale=float(getattr(tok2d.vae.quantizer.lfq, "codebook_scale", 1.0)),
+                ),
                 "psnr_2d": float(psnr_per_frame(recon2d, gt).mean()),
                 "psnr_3d": float(psnr_per_frame(recon3d, gt).mean()),
                 "lpips_2d": float(lpips(recon2d, gt).mean()),
@@ -121,7 +123,7 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only (needs the VAE)
 
     means = {
         key: sum(r[key] for r in rows) / len(rows)
-        for key in ("bit_flip_frac", "q_max_rel", "d_lpips", "d_psnr", "pixel_mean")
+        for key in ("bit_flip_frac", "q_max_code_units", "d_lpips", "d_psnr", "pixel_mean")
     }
     summary = {
         "t3_ckpt": ckpt,
