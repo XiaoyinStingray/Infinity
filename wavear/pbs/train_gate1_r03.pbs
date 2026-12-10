@@ -1,0 +1,25 @@
+#!/bin/bash
+# r03 Gate-1 (AGENTS §7.1 step 3): 2B load + 1-2 optimizer steps at 720p.
+# NOT a code smoke (that was Gate 0, random 152M).  What this answers:
+#   * 2B + 32 adapters + LoRA + input adapter + head load with missing=0
+#   * peak GiB and s/step with the real 32-layer stack on 4x A800 4:Q
+#   * the I-frame purity probe on the real checkpoint
+# The tokenizer here is the stock 2D VAE: T3-20k is not released yet, and the
+# tokenizer only changes the encode cost (measured separately once it lands).
+#
+# Submit from ghead ONLY after the owner agrees:
+#   ssh ghead; cd /ghome/zhaojy/tasks/InfinityR03; qsub -q batch wavear/pbs/train_gate1_r03.pbs
+#PBS -N wavear720r03g1
+#PBS -o /gdata1/zhaojy/exp/ProjectInfinity/logs/wavear720r03g1.${PBS_JOBID}.out
+#PBS -e /gdata1/zhaojy/exp/ProjectInfinity/logs/wavear720r03g1.${PBS_JOBID}.err
+#PBS -l nodes=1:gpus=4:Q
+#PBS -l walltime=1:00:00
+#PBS -r y
+
+cd $PBS_O_WORKDIR
+ulimit -c 0 2>/dev/null || true
+
+startdocker -P /ghome/zhaojy -D /gdata1/zhaojy/ \
+  -u "--shm-size 64G -e HOME=/gdata1/zhaojy -e USER=zhaojy -e LOGNAME=zhaojy" \
+  -c "env NPROC=4 CAMPAIGN=_debug RUN=r03_gate1 STEPS=2 MAX_MINUTES=40 VAL_CLIPS=0 VAL_EVERY=0 VERIFY_I_FRAME=1 TOKENIZER_CKPT= bash /ghome/zhaojy/tasks/InfinityR03/wavear/pbs/run_r03.sh" \
+  bit:5000/xiongzw_py310_torch26
