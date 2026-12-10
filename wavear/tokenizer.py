@@ -1,0 +1,134 @@
+"""Tokenizer handle for AR training/eval: 2D VAE or the frozen T3-20k package.
+
+``PLAN_r03`` pins one tokenizer package (``docs/groups/tokenizer/DELIVERABLE.md``:
+``tok-t3v1-20k-r07``) and forbids mixing packages, so everything the AR does
+(encode / decode) goes through this single object and records the pin
+(path + sha256 + commit) next to the metrics.
+
+The T3 package is the *inflated 3D* model at ``tau=1``: it is built from the 2D
+VAE architecture, the 2D weights are copied into the last temporal slice
+(``wavear.tok_inflate``) and the fine-tuned state is loaded strictly.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+from dataclasses import dataclass, field
+
+import torch
+import torch.nn as nn
+
+from . import tok_vae
+from .token import ClipCodes
+
+
+def sha256_file(path: str, chunk: int = 1 << 20) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        while True:
+            block = handle.read(chunk)
+            if not block:
+                break
+            digest.update(block)
+    return digest.hexdigest()
+
+
+@dataclass
+class Tokenizer:
+    """Frozen tokenizer + the codec-level helpers the AR needs."""
+
+    vae: nn.Module
+    temporal: bool
+    kind: str = "2d"
+    ckpt: str | None = None
+    sha256: str | None = None
+    chunk: int = 2
+    extra: dict = field(default_factory=dict)
+
+    def encode(self, pixels_btchw: torch.Tensor, schedule) -> ClipCodes:
+        """``(B,T,3,H,W)`` in [-1,1] -> :class:`ClipCodes` (per-frame quantizer)."""
+        if pixels_btchw.ndim != 5:
+            raise ValueError(
+                f"pixels must be (B,T,3,H,W), got {tuple(pixels_btchw.shape)}"
+            )
+        frames = tok_vae.to_bcthw(pixels_btchw)
+        with torch.no_grad():
+            codes, _ = tok_vae.encode_clip(
+                self.vae, frames, schedule, temporal=self.temporal, chunk=self.chunk
+            )
+        return codes
+
+    def decode(self, codes_summed: torch.Tensor) -> torch.Tensor:
+        """``(B,d,T,h,w)`` code-sum -> ``(B,3,T,H,W)`` in [-1,1]."""
+        return tok_vae.decode(
+            self.vae, codes_summed, temporal=self.temporal, chunk=self.chunk
+        )
+
+    def describe(self) -> dict:
+        return {
+            "tokenizer": self.kind,
+            "tokenizer_ckpt": self.ckpt,
+            "tokenizer_sha256": self.sha256,
+            "tokenizer_temporal": bool(self.temporal),
+            "tokenizer_chunk": int(self.chunk),
+            **self.extra,
+        }
+
+
+def load_tokenizer(
+    vae_path: str,
+    *,
+    vae_type: int = 32,
+    ckpt: str | None = None,
+    chunk: int = 2,
+    device: str = "cuda",
+    require_sha256: str | None = None,
+) -> Tokenizer:
+    """Load the frozen tokenizer (``ckpt=None`` -> the stock 2D VAE)."""
+    if not ckpt:
+        from .infinity_trunk import load_vae
+
+        vae = load_vae(vae_path, vae_type)
+        vae.eval()
+        vae.requires_grad_(False)
+        return Tokenizer(vae=vae, temporal=False, kind="2d", chunk=chunk)
+
+    if not os.path.exists(ckpt):
+        raise FileNotFoundError(f"tokenizer checkpoint not found: {ckpt}")
+
+    from .tok_inflate import build_vae_3d, inflate_args, load_inflated, set_temporal_chunk
+
+    vae2d, report = tok_vae.load_vae_2d(vae_path, test_mode=True)
+    if not report.ok:
+        raise RuntimeError(f"2D VAE load failed: {report.as_dict()}")
+    args3d = inflate_args(vae2d.args, use_checkpoint=True)
+    vae3d = build_vae_3d(args3d, trainable=False).to(device)
+    inflate = load_inflated(vae2d, vae3d)
+    n_chunk = set_temporal_chunk(vae3d, chunk)
+
+    blob = torch.load(ckpt, map_location="cpu", weights_only=False)
+    state = blob["model"] if isinstance(blob, dict) and "model" in blob else blob
+    # strict=True is the missing=0 / unexpected=0 gate: a silent key mismatch
+    # here would train the AR on codes from a half-random tokenizer.
+    vae3d.load_state_dict(state, strict=True)
+    digest = sha256_file(ckpt)
+    if require_sha256 and digest != require_sha256:
+        raise RuntimeError(
+            f"tokenizer sha256 mismatch: {digest} != pinned {require_sha256}"
+        )
+    vae3d.eval()
+    vae3d.requires_grad_(False)
+    return Tokenizer(
+        vae=vae3d,
+        temporal=True,
+        kind="t3",
+        ckpt=ckpt,
+        sha256=digest,
+        chunk=chunk,
+        extra={
+            "inflate": inflate.as_dict(),
+            "temporal_chunk_patched": int(n_chunk),
+            "tokenizer_step": int(blob.get("step", 0)) if isinstance(blob, dict) else 0,
+        },
+    )

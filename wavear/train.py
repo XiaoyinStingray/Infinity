@@ -391,6 +391,54 @@ def trainable_parameters(module, freeze_trunk: bool = True):
     return params
 
 
+P_ONLY_OWNERS = ("input_adapter", "p_head", "lora")
+
+
+def verify_i_frame_ignores_p_only(module, codes, text, *, frames=(0,)) -> dict:
+    """Perturb every P-only module and require the I frame to stay bit-identical.
+
+    This is the cheapest *complete* check of the ``PLAN_r03`` §2.2-§2.4 hard
+    constraint: with ``p_frame=False`` the input adapter, the LoRA packs and the
+    P head must all be bypassed, so +0.5 on their weights cannot change the I
+    frame.  A leak (e.g. a LoRA pack left enabled) shows up as a non-zero delta
+    instead of silently shifting the k13/I-only baseline.
+    """
+    core = core_module(module)
+    owners = [name for name in P_ONLY_OWNERS if getattr(core, name, None) is not None]
+    if not owners:
+        return {"p_only_owners": []}
+    with torch.no_grad():
+        base, _, _ = core.forward_window(codes, text, frames=frames)
+        saved = {}
+        for name in owners:
+            sub = getattr(core, name)
+            for pname, param in sub.named_parameters():
+                saved[(name, pname)] = param.detach().clone()
+                param.add_(0.5)
+        try:
+            after, _, _ = core.forward_window(codes, text, frames=frames)
+        finally:
+            for name in owners:
+                sub = getattr(core, name)
+                for pname, param in sub.named_parameters():
+                    param.copy_(saved[(name, pname)])
+    if base.shape != after.shape:
+        raise AssertionError(f"I-frame logits changed shape {tuple(base.shape)} -> {tuple(after.shape)}")
+    delta = float((after - base).abs().max())
+    if delta != 0.0:
+        raise AssertionError(
+            "I frame depends on P-only parameters (max |Δlogit| = "
+            f"{delta:.3e}) -- the frozen image codec is not bit-identical"
+        )
+    return {
+        "p_only_owners": owners,
+        "p_only_params": sum(
+            p.numel() for name in owners for p in getattr(core, name).parameters()
+        ),
+        "i_frame_logits_max_delta": delta,
+    }
+
+
 def build_param_groups(module, cfg: TrainConfig) -> list[dict]:
     """Layered learning rates (PLAN_r03 §3).
 
@@ -547,6 +595,7 @@ def run(
     val_fn: Callable | None = None,
     quantizer=None,
     start_step: int = 0,
+    meta: dict | None = None,
 ) -> list[dict]:
     """Train ``module`` for ``cfg.steps`` steps; append metrics to ``out_dir``.
 
@@ -747,7 +796,7 @@ def run(
             save_new_parameters(
                 core_module(module),
                 path,
-                extra=asdict(cfg),
+                extra={**asdict(cfg), **(meta or {})},
                 optimizer=optimizer,
                 step=step + 1,
             )
@@ -759,7 +808,7 @@ def run(
         save_new_parameters(
             core_module(module),
             save_path,
-            extra=asdict(cfg),
+            extra={**asdict(cfg), **(meta or {})},
             optimizer=optimizer,
             step=len(history) + int(start_step),
         )
@@ -837,12 +886,11 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
         build_random_infinity,
         load_infinity_checkpoint,
         load_new_parameters,
-        load_vae,
         null_label,
         prepare_text,
     )
     from .resolution import H_DIV_W_169, register_169, scales_for
-    from .token import encode_clip, scale_schedule
+    from .token import scale_schedule
 
     parser = argparse.ArgumentParser(description="v2 temporal AR probe")
     parser.add_argument("--frames-dir", default=None, help="folder of im000.png ...")
@@ -873,6 +921,14 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
                         help="one temporal adapter every N blocks (1 = all 32)")
     parser.add_argument("--start-step", type=int, default=None,
                         help="resume the schedule at this step (default: ckpt step)")
+    parser.add_argument("--tokenizer-ckpt", default=None,
+                        help="T3 package ckpt; empty = stock 2D VAE")
+    parser.add_argument("--tokenizer-sha256", default=None,
+                        help="pinned digest; a mismatch refuses to run")
+    parser.add_argument("--temporal-chunk", type=int, default=2,
+                        help="temporal chunk of the inflated 3D Conv (cuDNN workspace)")
+    parser.add_argument("--verify-i-frame", action="store_true",
+                        help="perturb the P-only modules and require a bit-identical I frame")
     parser.add_argument("--no-replace", action="store_true",
                         help="sample clips without replacement (PLAN_r03 §3)")
     parser.add_argument("--warmup", type=int, default=0)
@@ -934,11 +990,19 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
     )
 
     model_args = json.loads(open(args.model_args_file).read()) if args.model_args_file else json.loads(args.model_args)
-    vae = load_vae(
+    from .tokenizer import load_tokenizer
+
+    tokenizer = load_tokenizer(
         model_args["vae_path"],
-        model_args.get("vae_type", 32),
-        model_args.get("apply_spatial_patchify", 0),
+        vae_type=model_args.get("vae_type", 32),
+        ckpt=args.tokenizer_ckpt,
+        chunk=args.temporal_chunk,
+        device="cuda",
+        require_sha256=args.tokenizer_sha256,
     )
+    vae = tokenizer.vae
+    if is_main:
+        print("[train] tokenizer: " + json.dumps(tokenizer.describe(), sort_keys=True))
     if args.random:
         model = build_random_infinity(
             vae, model_type=args.model_type, pn=args.pn, batch_size=1
@@ -1007,12 +1071,8 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
     sched = scale_schedule(grid)
 
     def encode_images(images):
-        with torch.no_grad():
-            raws = []
-            for t in range(images.shape[1]):
-                raw = vae.encode_for_raw_features(images[:, t], scale_schedule=sched)[0]
-                raws.append(raw.squeeze(2) if raw.dim() == 5 else raw)
-            return encode_clip(vae.quantizer, torch.stack(raws, dim=1), sched)
+        # 2D: per-frame (same math as r01/r02); 3D: the tokenizer sees the clip
+        return tokenizer.encode(images, sched)
 
     if args.split_file:
         from .data import ClipSampler, decode_clip, frames_to_float, freeze_split, list_clips, load_split
@@ -1048,6 +1108,12 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
 
     label = null_label(model, 1)
     text = lambda: prepare_text(model, label)  # noqa: E731 - per step, see run()
+
+    if args.verify_i_frame:
+        probe_codes = codes() if callable(codes) else codes
+        report_i = verify_i_frame_ignores_p_only(module, probe_codes, text())
+        if is_main:
+            print("[train] I-frame purity: " + json.dumps(report_i, sort_keys=True))
     if args.dry_run:
         from .layout import VideoLayout
 
@@ -1081,6 +1147,7 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
     if k_tx_stages and is_main:
         print(f"[train] k_tx curriculum: {k_tx_stages}")
 
+    tokenizer_info = tokenizer.describe()
     cfg = TrainConfig(
         steps=args.steps,
         window=args.window,
@@ -1122,10 +1189,7 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
             from .rec_loss import code_sums as _code_sums
             from .rec_loss import codes_from_logits as _gen_codes
             from .rec_loss import suffix_cells as _suffix
-            from .tok_vae import decode as _vae_decode
-
             _metrics = Lpips(device="cuda")
-            _temporal_vae = bool(getattr(vae, "temporal", False))
 
         def val_fn(
             _clips=_val_clips,
@@ -1171,7 +1235,7 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
                     )
                     recon = torch.stack([sums[t][0] for t in layout_v.frames], dim=2)
                     recon = recon.to(next(vae.parameters()).dtype)
-                    decoded = _vae_decode(vae, recon, temporal=_temporal_vae)
+                    decoded = tokenizer.decode(recon)
                     gt = pixels[:, :, list(layout_v.frames)]
                     metrics_v["val_decode_psnr"] = float(
                         psnr_per_frame(decoded, gt).mean()
@@ -1229,6 +1293,7 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
         val_fn=val_fn,
         quantizer=vae.quantizer,
         start_step=start_step,
+        meta=tokenizer_info,
         log_fn=(lambda metrics: print(json.dumps(metrics, ensure_ascii=False)))
         if is_main
         else None,
