@@ -95,7 +95,8 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only (needs the VAE)
                 height=args.height, width=args.width,
             )  # (T,3,H,W) uint8
             gt = (frames.float() / 127.5 - 1.0).permute(1, 0, 2, 3).unsqueeze(0).cuda()
-            pixels = gt  # already (B,3,T,H,W)
+            # metrics want (B,3,T,H,W); tokenizer.encode wants (B,T,3,H,W)
+            pixels = gt.permute(0, 2, 1, 3, 4).contiguous()
 
             codes2d = tok2d.encode(pixels, schedule)
             codes3d = tok3d.encode(pixels, schedule)
