@@ -1,5 +1,5 @@
 #!/bin/bash
-# r02 v2 = R-D oriented tier-0 recipe (docs/groups/ar/TRAIN_NOTES.md §4/§6/§9).
+# r02 v2 = R-D oriented tier-0 recipe (docs/groups/ar/TRAIN_NOTES.md sec 4/sec 6/sec 9).
 #
 # What changed vs r01 (both are R-P motivated):
 #   * loss: transmitted cells (k < k_tx) get --tx-weight 0.2; the suffix

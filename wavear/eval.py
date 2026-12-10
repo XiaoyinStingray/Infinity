@@ -295,6 +295,7 @@ def decode_stream(
 
     cache: dict = {}
     recon_frames = []
+    code_sums: list[torch.Tensor] = []
     schedule = tuple(
         (1, grid.scale(k).height, grid.scale(k).width) for k in range(grid.num_scales)
     )
@@ -350,9 +351,18 @@ def decode_stream(
 
         q_list = [q_by_cell[(k, t)] for k in range(grid.num_scales)]
         code_sum = tok_vae.sum_codes([q_list], schedule)
-        recon_frames.append(tok_vae.decode(vae, code_sum, temporal=temporal_vae))
+        code_sums.append(code_sum)
+        if not temporal_vae:
+            recon_frames.append(tok_vae.decode(vae, code_sum, temporal=False))
 
-    recon = torch.cat(recon_frames, dim=2)
+    if temporal_vae:
+        # The inflated 3D decoder is causal *across frames* (no cache API), so a
+        # P frame cannot be decoded alone: decode the whole clip in one call.
+        recon = tok_vae.decode(
+            vae, torch.cat(code_sums, dim=2), temporal=True
+        )
+    else:
+        recon = torch.cat(recon_frames, dim=2)
     if cursor != expected_bits:
         raise AssertionError(f"read {cursor} bits, header declares {expected_bits}")
 
@@ -428,11 +438,18 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
     parser.add_argument("--h-div-w", type=float, default=None,
                         help="ladder ratio h/w (default: 16:9 0.5625; stock 0.571 = 1344x768)")
     parser.add_argument("--num-scales", type=int, default=None)
+    parser.add_argument("--tokenizer-ckpt", default=None,
+                        help="T3 package ckpt; empty = stock 2D VAE")
+    parser.add_argument("--tokenizer-sha256", default=None,
+                        help="pinned digest; a mismatch refuses to run")
+    parser.add_argument("--temporal-chunk", type=int, default=2,
+                        help="temporal chunk of the inflated 3D Conv (cuDNN workspace)")
     parser.add_argument("--decode-only", action="store_true",
                         help="skip the encoder; decode the existing --out/stream.war2")
     args = parser.parse_args(argv)
 
-    from .infinity_trunk import TemporalInfinity, load_infinity_checkpoint, load_vae, null_label, prepare_text
+    from .infinity_trunk import TemporalInfinity, load_infinity_checkpoint, null_label, prepare_text
+    from .tokenizer import load_tokenizer
     from .resolution import H_DIV_W_169, register_169, scales_for
 
     register_169()
@@ -440,7 +457,16 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
     pn = args.pn or model_args.get("pn", "1M")
     ratio = args.h_div_w if args.h_div_w is not None else H_DIV_W_169
     num_scales = args.num_scales or len(scales_for(pn, ratio))
-    vae = load_vae(model_args["vae_path"], model_args.get("vae_type", 32))
+    tokenizer = load_tokenizer(
+        model_args["vae_path"],
+        vae_type=model_args.get("vae_type", 32),
+        ckpt=args.tokenizer_ckpt,
+        chunk=args.temporal_chunk,
+        device="cuda",
+        require_sha256=args.tokenizer_sha256,
+    )
+    vae = tokenizer.vae
+    print("[eval] tokenizer: " + json.dumps(tokenizer.describe(), sort_keys=True))
     # two pieces: the frozen 2B from --model-args, then the milestone
     # (new parameters only) from --ckpt, exactly like training saves it
     model = load_infinity_checkpoint(
@@ -475,16 +501,13 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
             source_fps=args.source_fps, fps=args.fps,
             out_height=args.height, out_width=args.width,
         )
-        with torch.no_grad():
-            # load_clip returns (B,T,3,H,W); the VAE API wants (B,3,T,H,W)
-            codes, _ = tok_vae.encode_clip(
-                vae, frames.permute(0, 2, 1, 3, 4).cuda(), schedule, temporal=False
-            )
+        codes = tokenizer.encode(frames.cuda(), schedule)
         stream = encode_stream(codes, plan, header)
 
     text = prepare_text(model, null_label(model, 1))
     result = decode_stream(
-        stream.to_bytes(), model=model, vae=vae, text=text, grid=grid, temporal=temporal
+        stream.to_bytes(), model=model, vae=vae, text=text, grid=grid, temporal=temporal,
+        temporal_vae=tokenizer.temporal,
     )
 
     os.makedirs(args.out, exist_ok=True)
@@ -522,6 +545,7 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
         "mask_id": header.mask_id,
         "gen_mode": header.gen_mode,
         "vae_path": model_args["vae_path"],
+        **tokenizer.describe(),
         **load_meta,
         **result.stats,
     }

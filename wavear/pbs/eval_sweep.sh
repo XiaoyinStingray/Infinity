@@ -17,6 +17,12 @@ else
   KTX="${KTX:-4 6 8 13}"
 fi
 CLIPS="${CLIPS:-Beauty Bosphorus HoneyBee}"
+# tokenizer pin (T3 package); empty = the stock 2D VAE (r01/r02 comparisons)
+TOKENIZER_CKPT="${TOKENIZER_CKPT-}"
+TOKENIZER_SHA="${TOKENIZER_SHA-}"
+TOK_ARGS=()
+[ -n "${TOKENIZER_CKPT}" ] && TOK_ARGS+=(--tokenizer-ckpt "${TOKENIZER_CKPT}")
+[ -n "${TOKENIZER_SHA}" ] && TOK_ARGS+=(--tokenizer-sha256 "${TOKENIZER_SHA}")
 UVG=/gdata1/zhaojy/datasets/test/UVG
 mkdir -p "${OUT}"
 
@@ -31,7 +37,7 @@ for c in ${CLIPS}; do
       --clip "${UVG}/${c}_1920x1080_120fps_420_8bit_YUV.yuv" \
       --source-fps 120 --fps 16 --source-height 1080 --source-width 1920 \
       --height 720 --width 1280 --frames 17 --k-tx "${k}" --i-period 33 \
-      --pn 1M --out "${d}" 2>&1 | tail -4
+      --pn 1M --out "${d}" "${TOK_ARGS[@]}" 2>&1 | tail -4
   done
 done
 

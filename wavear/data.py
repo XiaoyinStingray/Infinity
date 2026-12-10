@@ -429,6 +429,10 @@ class ClipSampler:
     root_key: str = "train"
     frames: int = 33
     seed: int = 0
+    #: ``True`` = sample with replacement (r01/r02).  ``False`` = one shuffled
+    #: pass over the split per epoch, so 4k samples do not repeat clips
+    #: (PLAN_r03 §3: 5k pool, 0.8 epoch).
+    replace: bool = True
 
     def __post_init__(self) -> None:
         self.clips = list(self.split[self.root_key])
@@ -436,9 +440,28 @@ class ClipSampler:
             raise ValueError(f"split has no {self.root_key} clips")
         self.rng = np.random.default_rng(self.seed)
         self.clip_frames = int(self.split.get("clip_frames", 81))
+        self._queue: list[str] = []
+        self.epochs = 0
+
+    def skip(self, count: int) -> None:
+        """Advance the stream by ``count`` samples (resume without replaying data).
+
+        The RNG is consumed exactly as :meth:`sample` would, so a run resumed at
+        step ``n`` continues the same no-replacement epoch instead of restarting
+        it and re-sampling clips already seen (PLAN_r03 §3).
+        """
+        for _ in range(int(count)):
+            self.sample()
 
     def sample(self) -> tuple[str, int]:
-        clip = self.clips[int(self.rng.integers(len(self.clips)))]
+        if self.replace:
+            clip = self.clips[int(self.rng.integers(len(self.clips)))]
+        else:
+            if not self._queue:
+                order = self.rng.permutation(len(self.clips))
+                self._queue = [self.clips[int(i)] for i in order]
+                self.epochs += 1
+            clip = self._queue.pop()
         hi = max(self.clip_frames - self.frames, 0)
         start = int(self.rng.integers(hi + 1)) if hi else 0
         return clip, start
