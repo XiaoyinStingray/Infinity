@@ -1203,6 +1203,7 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
             _decode_clips=_decode_clips,
         ):
             accs, losses, suffix_accs = [], [], []
+            decode_psnr, decode_lpips = [], []
             with torch.no_grad():
                 for index, clip in enumerate(_clips):
                     frames_u8 = _decode(
@@ -1243,11 +1244,8 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
                     decoded = tokenizer.decode(recon)
                     # frames_to_float is (B,T,3,H,W); metrics want (B,3,T,H,W)
                     gt = pixels.permute(0, 2, 1, 3, 4)[:, :, list(layout_v.frames)]
-                    metrics_v["val_decode_psnr"] = float(
-                        psnr_per_frame(decoded, gt).mean()
-                    )
-                    metrics_v["val_decode_lpips"] = float(_metrics(decoded, gt).mean())
-                    accs[-1] = metrics_v["bit_acc"]
+                    decode_psnr.append(float(psnr_per_frame(decoded, gt).mean()))
+                    decode_lpips.append(float(_metrics(decoded, gt).mean()))
 
             out = {
                 "val_acc": sum(accs) / len(accs),
@@ -1258,6 +1256,10 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
             finite = [v for v in suffix_accs if v == v]
             if finite:
                 out["val_acc_suffix"] = sum(finite) / len(finite)
+            if decode_psnr:
+                # pixel sanity check: latent losses must not be gamed
+                out["val_decode_psnr"] = sum(decode_psnr) / len(decode_psnr)
+                out["val_decode_lpips"] = sum(decode_lpips) / len(decode_lpips)
             return out
 
     if args.milestones:
