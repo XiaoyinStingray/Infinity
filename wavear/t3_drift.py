@@ -21,7 +21,7 @@ import os
 
 import torch
 
-from .data import ClipSampler, decode_yuv_clip, load_split
+from .data import ClipSampler, decode_clip, load_split
 from .resolution import H_DIV_W_169, register_169, scales_for
 from .tokenizer import load_tokenizer, save_inflated_package
 from .tok_vae import sum_codes
@@ -89,9 +89,10 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only (needs the VAE)
     rows = []
     with torch.no_grad():
         for clip in list(sampler.clips)[: args.clips]:
-            frames = decode_yuv_clip(
-                clip, 1, source_height=1080, source_width=1920, source_fps=120,
-                fps=16, height=args.height, width=args.width,
+            # progvc720 is mp4 (1280x720 / 16 fps): decode_clip is the one reader
+            frames = decode_clip(
+                clip, 1, 0, ffmpeg=args.ffmpeg,
+                height=args.height, width=args.width,
             )  # (T,3,H,W) uint8
             gt = (frames.float() / 127.5 - 1.0).permute(1, 0, 2, 3).unsqueeze(0).cuda()
             pixels = gt  # already (B,3,T,H,W)
