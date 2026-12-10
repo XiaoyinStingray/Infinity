@@ -22,9 +22,9 @@ import os
 import torch
 
 from .data import ClipSampler, decode_clip, load_split
-from .resolution import H_DIV_W_169, register_169, scales_for
+from .resolution import H_DIV_W_169, register_169
 from .tokenizer import load_tokenizer, save_inflated_package
-from .tok_vae import sum_codes
+from .tok_vae import schedule_for, sum_codes
 
 
 def _sum(codes, schedule, t: int = 0) -> torch.Tensor:
@@ -68,7 +68,8 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only (needs the VAE)
     args = parser.parse_args(argv)
 
     register_169()
-    schedule = scales_for("1M", H_DIV_W_169)
+    # per-frame tokenizer schedule: t == 1 at every scale (PLAN §0.3)
+    schedule = schedule_for(H_DIV_W_169, 13)
     split = load_split(args.split) if os.path.exists(args.split) else None
     if split is None:
         raise FileNotFoundError(args.split)
