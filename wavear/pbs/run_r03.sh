@@ -10,7 +10,10 @@ set -euo pipefail
 
 REPO="${REPO:-/ghome/zhaojy/tasks/InfinityR03}"
 EXP="${EXP:-/gdata1/zhaojy/exp/ProjectInfinity}"
-export PYTHONPATH="${REPO}:${PYTHONPATH:-}"
+# the venv only adds extras (lpips for the val pixel check); it has no torch, so
+# prepending cannot shadow the container's torch
+VENV_SITE="$(ls -d /gdata1/zhaojy/envs/infinity/venv/lib/*/site-packages 2>/dev/null | head -1)"
+export PYTHONPATH="${REPO}:${VENV_SITE:-}:${PYTHONPATH:-}"
 cd "${REPO}"
 
 CAMPAIGN="${CAMPAIGN:-v1_720p_r03}"
