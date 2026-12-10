@@ -1241,7 +1241,8 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
                     recon = torch.stack([sums[t][0] for t in layout_v.frames], dim=2)
                     recon = recon.to(next(vae.parameters()).dtype)
                     decoded = tokenizer.decode(recon)
-                    gt = pixels[:, :, list(layout_v.frames)]
+                    # frames_to_float is (B,T,3,H,W); metrics want (B,3,T,H,W)
+                    gt = pixels.permute(0, 2, 1, 3, 4)[:, :, list(layout_v.frames)]
                     metrics_v["val_decode_psnr"] = float(
                         psnr_per_frame(decoded, gt).mean()
                     )
