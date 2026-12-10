@@ -70,7 +70,8 @@ def _to_finest(q_by_cell, sched, k_tx=None):
 
     K = len(sched)
     q_list = [q_by_cell[(k, 0)] for k in range(K)]
-    return tok_vae.sum_codes([q_list], sched, k_tx=k_tx)
+    # sum_codes returns (B,d,1,h,w); the head works on (B,d,h,w)
+    return tok_vae.sum_codes([q_list], sched, k_tx=k_tx).squeeze(2)
 
 
 def main(argv=None) -> int:
