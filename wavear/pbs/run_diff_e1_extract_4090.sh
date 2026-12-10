@@ -14,6 +14,7 @@ SHARDS=${SHARDS:-4}
 
 export HOME=${HOME:-/gdata1/zhaojy}
 export TORCH_EXTENSIONS_DIR=${TORCH_EXTENSIONS_DIR:-/gdata1/zhaojy/.cache/torch_extensions}
+export PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}
 mkdir -p "${OUT}" || true
 cd "${REPO}" || exit 2
 [ -f "${CKPT}" ] || { echo "[e1] missing ${CKPT}" >&2; exit 2; }
