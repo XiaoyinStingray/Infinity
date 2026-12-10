@@ -4,7 +4,11 @@
 # Everything is env-overridable so the same script runs the Gate-0 preflight and
 # the formal job.  Defaults are the plan's §3 recipe.
 #
-#   env STEPS=3 PN=0.25M RANDOM=1 VERIFY_I_FRAME=1 VAL_CLIPS=1 bash run_r03.sh
+#   env STEPS=3 PN=0.25M SMALL_MODEL=1 VERIFY_I_FRAME=1 VAL_CLIPS=1 bash run_r03.sh
+#
+# NOTE: do not call this knob RANDOM -- bash's $RANDOM builtin silently wins and
+# would make every formal run a random small model (that is exactly what the
+# first Gate-1 did).
 #
 set -euo pipefail
 
@@ -72,7 +76,7 @@ DATASET_ROOT="${DATASET_ROOT:-/gdata1/zhaojy/datasets/progvc720}"
 FFMPEG="${FFMPEG:-/gdata1/zhaojy/tools/ffmpeg/ffmpeg}"
 MODEL_ARGS_FILE="${MODEL_ARGS_FILE:-${REPO}/wavear/pbs/model_args_2b.json}"
 GEOMETRY="${GEOMETRY:-ben}"
-RANDOM="${RANDOM:-0}"
+SMALL_MODEL="${SMALL_MODEL:-0}"
 MODEL_TYPE="${MODEL_TYPE:-infinity_layer12_po2}"
 RESUME="${RESUME:-}"
 VERIFY_I_FRAME="${VERIFY_I_FRAME:-0}"
@@ -86,7 +90,8 @@ VERIFY_I_FRAME="${VERIFY_I_FRAME:-0}"
   echo "k_tx=${K_TX} stages=${K_TX_STAGES}"
   echo "val=${VAL_EVERY}/${VAL_CLIPS} k_tx=${VAL_K_TX} decode=${VAL_DECODE_CLIPS} no_replace=${NO_REPLACE}"
   echo "tokenizer=${TOKENIZER_CKPT} chunk=${TEMPORAL_CHUNK} sha=${TOKENIZER_SHA:-unpinned}"
-  echo "split=${SPLIT_FILE} root=${DATASET_ROOT}"
+  echo "small_model=${SMALL_MODEL} model_args=${MODEL_ARGS_FILE}"
+echo "split=${SPLIT_FILE} root=${DATASET_ROOT}"
   echo "host=$(hostname)"; date
   nvidia-smi --query-gpu=index,name,memory.total --format=csv,noheader || true
 } | tee "${RUN_DIR}/env.txt"
@@ -139,7 +144,7 @@ COMMON=(
 [ "${NO_REPLACE}" != "0" ] && COMMON+=(--no-replace)
 [ "${VERIFY_I_FRAME}" != "0" ] && COMMON+=(--verify-i-frame)
 [ "${LAMBDA_CALIBRATE}" != "0" ] && COMMON+=(--lambda-calibrate)
-[ "${RANDOM}" != "0" ] && COMMON+=(--random --model-type "${MODEL_TYPE}")
+[ "${SMALL_MODEL}" != "0" ] && COMMON+=(--random --model-type "${MODEL_TYPE}")
 [ -n "${K_TX_STAGES}" ] && COMMON+=(--k-tx-stages "${K_TX_STAGES}")
 [ -n "${TOKENIZER_CKPT}" ] && COMMON+=(--tokenizer-ckpt "${TOKENIZER_CKPT}")
 [ -n "${TOKENIZER_SHA}" ] && COMMON+=(--tokenizer-sha256 "${TOKENIZER_SHA}")

@@ -1081,6 +1081,13 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
         input_adapter=args.input_adapter,
         p_head=args.p_head,
     ).to("cuda")
+    # one decisive line: the trunk size tells a 2B from a random 152M at a glance
+    # (the first Gate-1 silently ran the small model because of a $RANDOM clash)
+    trunk_params = sum(p.numel() for p in model.parameters())
+    print(
+        f"[train] trunk: {trunk_params:,} params "
+        f"random={bool(args.random)} model_type={args.model_type}"
+    )
     print(f"[train] new params: {sum(p.numel() for p in module.parameters() if p.requires_grad):,}")
     _report = {}
     for _name in NEW_PARAM_OWNERS:
