@@ -123,7 +123,10 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only (needs the VAE)
 
     means = {
         key: sum(r[key] for r in rows) / len(rows)
-        for key in ("bit_flip_frac", "q_max_code_units", "d_lpips", "d_psnr", "pixel_mean")
+        for key in (
+            "bit_flip_frac", "q_max_code_units", "d_lpips", "d_psnr",
+            "lpips_2d", "lpips_3d", "psnr_2d", "psnr_3d", "pixel_mean",
+        )
     }
     summary = {
         "t3_ckpt": ckpt,
@@ -134,8 +137,12 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only (needs the VAE)
         "width": args.width,
         "mean": means,
         "i_frame_gate": {
-            "threshold_d_lpips": 0.002,
-            "pass": abs(means["d_lpips"]) <= 0.002,
+            # one-sided on purpose: the contract is "not worse than the 2D image
+            # codec".  A negative d_lpips (T3 better) is a pass and simply means
+            # the I-only ceiling moved, so r01/r02 k13 numbers are not comparable.
+            "threshold_worse_d_lpips": 0.002,
+            "pass": means["d_lpips"] <= 0.002,
+            "direction": "T3 better" if means["d_lpips"] < 0 else "T3 worse",
             "note": "I frames transmit every cell, so the AR cannot change their "
                     "reconstruction: d_lpips is the tokenizer's T=1 drift",
         },
