@@ -1087,6 +1087,9 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
             split, "train", frames=grid.frames, seed=rank * 1000 + 7,
             replace=not args.no_replace,
         )
+        if start_step:
+            # one clip per rank per optimizer step: replay the stream state
+            sampler.skip(start_step)
 
         def codes(step_idx=None, _sampler=sampler):
             clip, start = _sampler.sample()

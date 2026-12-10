@@ -135,3 +135,16 @@ def test_clip_sampler_with_replacement_may_repeat() -> None:
 def test_new_param_owners_include_the_r03_modules() -> None:
     for name in ("input_adapter", "p_head", "lora"):
         assert name in NEW_PARAM_OWNERS
+
+
+def test_clip_sampler_skip_continues_the_epoch() -> None:
+    split = {"train": [f"c{i}" for i in range(6)], "clip_frames": 81}
+    fresh = ClipSampler(split, "train", frames=33, seed=3, replace=False)
+    walked = [fresh.sample()[0] for _ in range(2)]
+
+    resumed = ClipSampler(split, "train", frames=33, seed=3, replace=False)
+    resumed.skip(2)
+    assert [resumed.sample()[0] for _ in range(2)] == [
+        fresh.sample()[0] for _ in range(2)
+    ], "skip(n) must reproduce the stream state after n samples"
+    assert walked  # the first two are consumed

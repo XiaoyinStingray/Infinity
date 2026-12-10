@@ -443,6 +443,16 @@ class ClipSampler:
         self._queue: list[str] = []
         self.epochs = 0
 
+    def skip(self, count: int) -> None:
+        """Advance the stream by ``count`` samples (resume without replaying data).
+
+        The RNG is consumed exactly as :meth:`sample` would, so a run resumed at
+        step ``n`` continues the same no-replacement epoch instead of restarting
+        it and re-sampling clips already seen (PLAN_r03 §3).
+        """
+        for _ in range(int(count)):
+            self.sample()
+
     def sample(self) -> tuple[str, int]:
         if self.replace:
             clip = self.clips[int(self.rng.integers(len(self.clips)))]

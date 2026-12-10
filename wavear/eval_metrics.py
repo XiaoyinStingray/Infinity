@@ -24,6 +24,31 @@ import torch
 from .data import decode_yuv_clip
 
 
+class _PerceptualBundle:
+    """LPIPS + t-LPIPS (+ DISTS when importable), reusing ``wavear.tok_metrics``."""
+
+    def __init__(self, device: str = "cuda") -> None:
+        from .tok_metrics import Dists, Perceptual
+
+        self.perceptual = Perceptual(device=device)
+        self.dists = None
+        try:
+            self.dists = Dists(device=device)
+        except ImportError as exc:
+            print(f"[eval] DISTS unavailable: {exc}")
+
+    def lpips(self, recon, gt):
+        return self.perceptual(recon, gt)
+
+    def t_lpips(self, recon, gt):
+        return self.perceptual.temporal(gt, recon)
+
+    def dists_score(self, recon, gt):
+        if self.dists is None:
+            return None
+        return self.dists(recon, gt)
+
+
 def psnr_per_frame(recon: torch.Tensor, gt: torch.Tensor) -> torch.Tensor:
     """``(1,3,T,H,W)`` in [-1,1] -> ``(T,)`` dB (peak = 2.0 for the [-1,1] range)."""
     if recon.shape != gt.shape:
@@ -85,7 +110,15 @@ def evaluate_dir(path: str, lpips: Lpips | None = None, device: str = "cuda") ->
         "psnr_min": float(psnr.min()),
     }
     if lpips is not None:
-        out["lpips"] = float(lpips(recon, gt).mean())
+        if hasattr(lpips, "lpips"):
+            out["lpips"] = float(lpips.lpips(recon, gt).mean())
+            if recon.shape[2] > 1:
+                out["t_lpips"] = float(lpips.t_lpips(recon, gt).mean())
+            dists = lpips.dists_score(recon, gt)
+            if dists is not None:
+                out["dists"] = float(dists.mean())
+        else:  # plain callable (back-compat)
+            out["lpips"] = float(lpips(recon, gt).mean())
     with open(os.path.join(path, "metrics_eval.json"), "w", encoding="utf-8") as handle:
         json.dump(out, handle, indent=2)
     return out
@@ -109,19 +142,24 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
     lpips = None
     if not args.no_lpips:
         try:
-            lpips = Lpips(device=args.device)
+            lpips = _PerceptualBundle(device=args.device)
         except Exception as exc:  # weights / package missing
             print(f"[eval_metrics] LPIPS unavailable: {exc}")
 
     rows = [evaluate_dir(d, lpips, args.device) for d in dirs]
-    head = f"{'dir':<44} {'k_tx':>4} {'bpp_ideal':>9} {'bytes':>8} {'psnr':>6} {'lpips':>6}"
+    head = (
+        f"{'dir':<44} {'k_tx':>4} {'bpp_ideal':>9} {'bytes':>8} "
+        f"{'lpips':>6} {'t-LPIPS':>7} {'DISTS':>6} {'psnr':>6}"
+    )
     print(head)
     for row in rows:
         lp = f"{row['lpips']:.4f}" if "lpips" in row else "  n/a"
+        tl = f"{row['t_lpips']:.4f}" if "t_lpips" in row else "   n/a"
+        ds = f"{row['dists']:.4f}" if "dists" in row else "  n/a"
         print(
             f"{os.path.basename(row['dir']):<44} {row['k_tx']:>4} "
             f"{row['rate_bpp_ideal']:>9.5f} {row['bitstream_bytes']:>8} "
-            f"{row['psnr']:>6.2f} {lp:>6}"
+            f"{lp:>6} {tl:>7} {ds:>6} {row['psnr']:>6.2f}"
         )
     return 0
 
