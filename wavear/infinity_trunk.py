@@ -33,6 +33,7 @@ script decides to unfreeze; this module only owns the new parameters
 
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass
 
 import torch
@@ -41,6 +42,7 @@ import torch.nn as nn
 from .grid import Cell, Grid
 from .ip import IPPlan
 from .layout import VideoLayout, tile_rope_cache
+from .lora import build_lora, lora_enabled
 from .model import AdapterStep, CellInput, assemble_input, run_blocks
 from .temporal import DenseTemporal, RefRoles, TemporalAdapter
 from .token import ClipCodes, codesum_at, ref_frame_cells, same_frame_cells
@@ -209,6 +211,23 @@ class FrameRope:
         return q, torch.cat(parts, dim=2)
 
 
+def build_input_adapter(dim: int, hidden: int | None = None) -> nn.Sequential:
+    """P-only MLP between the token embedding and block 0 (PLAN_r03 §2.2).
+
+    ``x <- x + MLP(x)`` with a zero-initialised last layer, so at step 0 the P
+    frame is still bit-identical to the frozen model.
+    """
+    hidden = hidden or max(dim // 4, 1)
+    mlp = nn.Sequential(
+        nn.Linear(dim, hidden),
+        nn.GELU(),
+        nn.Linear(hidden, dim),
+    )
+    nn.init.zeros_(mlp[-1].weight)
+    nn.init.zeros_(mlp[-1].bias)
+    return mlp
+
+
 # ----------------------------------------------------------------------
 # the temporal wrapper
 # ----------------------------------------------------------------------
@@ -226,6 +245,12 @@ class TemporalInfinity(nn.Module):
         adapter_every: int = 4,
         checkpoint_blocks: bool = False,
         per_frame: bool = False,
+        lora_rank: int = 0,
+        lora_alpha: int = 32,
+        lora_layers: tuple[int, ...] | None = None,
+        input_adapter: bool = False,
+        input_adapter_hidden: int | None = None,
+        p_head: bool = False,
     ) -> None:
         super().__init__()
         self.model = model
@@ -276,6 +301,31 @@ class TemporalInfinity(nn.Module):
         nn.init.zeros_(self.e_time.weight.data)
         self.max_dt = max_dt
 
+        # ---- r03 tokenizer-interface modules (PLAN_r03 §2.2-§2.4) ----------
+        # All three are P-only: an I frame must stay bit-identical to the frozen
+        # image codec, so they are switched off per forward (not just untrained).
+        if input_adapter:
+            self.input_adapter = build_input_adapter(dim, input_adapter_hidden)
+        else:
+            self.input_adapter = None
+        if p_head:
+            base_head = getattr(model, "head", None)
+            if base_head is None:
+                raise AttributeError("model exposes no .head to copy for the P head")
+            self.p_head = copy.deepcopy(base_head)
+            self.p_head.requires_grad_(True)
+        else:
+            self.p_head = None
+        if lora_rank:
+            self.lora = build_lora(
+                model.unregistered_blocks,
+                rank=lora_rank,
+                alpha=lora_alpha,
+                layers=lora_layers,
+            )
+        else:
+            self.lora = nn.ModuleDict()
+
         self._rope_keys: dict[str, torch.Tensor] = {}
         self._per_frame_rope: torch.Tensor | None = None
         self._attn_cache: dict[tuple[int, int], "TemporalAttn"] = {}
@@ -283,6 +333,30 @@ class TemporalInfinity(nn.Module):
     # ------------------------------------------------------------------
     # small pieces
     # ------------------------------------------------------------------
+    def p_frame_for(self, layout: VideoLayout) -> bool:
+        """True for an all-P layout, False for an all-I layout.
+
+        Mixed layouts are rejected: the P-only modules are toggled per forward
+        and ``torch.utils.checkpoint`` re-runs the blocks during backward, so a
+        single forward must have a single frame type.
+        """
+        flags = [self.plan.is_i(t) for t in layout.frames]
+        if all(flags):
+            return False
+        if any(flags):
+            raise ValueError(
+                f"mixed I/P layout {layout.frames}: run with per_frame=True so each "
+                "forward carries one frame type (P-only LoRA/input adapter)"
+            )
+        return True
+
+    def _logits(self, h: torch.Tensor, cond, p_frame: bool) -> torch.Tensor:
+        """P frames may use the trainable head copy; I frames never do."""
+        if p_frame and self.p_head is not None:
+            with torch.amp.autocast("cuda", enabled=False):
+                return self.p_head(self.model.head_nm(h.float(), cond.float()))
+        return self.model.get_logits(h, cond)
+
     def autocast(self):
         """The blocks are bf16 when loaded with bf16=True; the stock forward and
         our own loop must run under the same autocast or F.linear dtype-mismatches."""
@@ -483,8 +557,22 @@ class TemporalInfinity(nn.Module):
         cache: dict | None = None,
         capture_detach: bool = True,
         capture: bool = True,
+        p_frame: bool | None = None,
     ):
         """Block loop for an already assembled sequence (shared by both paths)."""
+        if p_frame is None:
+            p_frame = self.p_frame_for(layout)
+        if not p_frame and self.checkpoint_blocks and torch.is_grad_enabled():
+            raise RuntimeError(
+                "I-frame forward under gradient checkpointing: the P-only flags are "
+                "restored before backward, so the recompute would differ; run the "
+                "I frame under torch.no_grad()"
+            )
+        if p_frame and self.input_adapter is not None:
+            # token-embedding space, before block 0 (PLAN_r03 §2.2)
+            weight_dtype = self.input_adapter[0].weight.dtype
+            delta = self.input_adapter(x.to(weight_dtype))
+            x = x + delta.to(x.dtype)
         key = self.register_rope(layout)
         attn = self.build_attn(layout, x.shape[0])
         step = AdapterStep.for_frames(
@@ -507,27 +595,28 @@ class TemporalInfinity(nn.Module):
         cond = text.cond_BD_or_gss
         ca_kv = text.ca_kv
 
-        with self.autocast():
-            h = run_blocks(
-                x,
-                blocks,
-                step_fn=lambda block, tensor: call_block(
-                    block,
-                    tensor,
-                    cond,
-                    ca_kv,
-                    attn,
-                    schedule,
-                    rope,
-                    step=step,
-                    adapters=self._adapter_by_layer,
-                    layout=layout,
-                    layer=self._layer_of(block),
+        with lora_enabled(self.lora.values(), p_frame):
+            with self.autocast():
+                h = run_blocks(
+                    x,
+                    blocks,
+                    step_fn=lambda block, tensor: call_block(
+                        block,
+                        tensor,
+                        cond,
+                        ca_kv,
+                        attn,
+                        schedule,
+                        rope,
+                        step=step,
+                        adapters=self._adapter_by_layer,
+                        layout=layout,
+                        layer=self._layer_of(block),
+                        checkpoint_blocks=self.checkpoint_blocks,
+                    ),
                     checkpoint_blocks=self.checkpoint_blocks,
-                ),
-                checkpoint_blocks=self.checkpoint_blocks,
-            )
-        logits = self.model.get_logits(h, text.cond_BD)
+                )
+        logits = self._logits(h, text.cond_BD, p_frame)
         return logits, h, layout
 
     def forward(
@@ -952,7 +1041,11 @@ def remap_block_chunk_keys(state: dict, depth: int) -> tuple[dict, int]:
 # ----------------------------------------------------------------------
 def new_parameter_state(module) -> dict:
     state = {}
-    for name in ("dense", "roles", "adapters", "e_time", "e_type", "e_start"):
+    for name in (
+        "dense", "roles", "adapters", "e_time", "e_type", "e_start",
+        # r03 tokenizer-interface modules
+        "input_adapter", "p_head", "lora",
+    ):
         sub = getattr(module, name, None)
         if sub is None:
             continue
@@ -964,21 +1057,49 @@ def new_parameter_state(module) -> dict:
     return state
 
 
-def save_new_parameters(module, path: str, extra: dict | None = None) -> str:
-    import json
+def save_new_parameters(
+    module,
+    path: str,
+    extra: dict | None = None,
+    *,
+    optimizer=None,
+    step: int | None = None,
+) -> str:
+    """Milestone checkpoint: new parameters (+ optimizer state for the 2-stage run).
+
+    AGENTS §7.8 keeps only three milestones; the optimizer state is what lets
+    the second job (500 -> 1000) resume the schedule instead of restarting it.
+    """
     import os as _os
 
     _os.makedirs(_os.path.dirname(path) or ".", exist_ok=True)
-    torch.save(
-        {
-            "state": new_parameter_state(module),
-            "extra": extra or {},
-            "adapter_layers": getattr(module, "adapter_layers", ()),
-            "geometry": getattr(module, "geometry", None),
-        },
-        path,
-    )
+    blob = {
+        "state": new_parameter_state(module),
+        "extra": extra or {},
+        "adapter_layers": getattr(module, "adapter_layers", ()),
+        "geometry": getattr(module, "geometry", None),
+        "step": int(step) if step is not None else None,
+    }
+    if optimizer is not None:
+        blob["optimizer"] = optimizer.state_dict()
+    torch.save(blob, path)
     return path
+
+
+def load_optimizer_state(optimizer, path: str) -> bool:
+    """Restore optimizer state if the checkpoint carries it (resume path)."""
+    blob = torch.load(path, map_location="cpu")
+    state = blob.get("optimizer") if isinstance(blob, dict) else None
+    if not state:
+        return False
+    optimizer.load_state_dict(state)
+    return True
+
+
+def checkpoint_step(path: str) -> int | None:
+    blob = torch.load(path, map_location="cpu")
+    step = blob.get("step") if isinstance(blob, dict) else None
+    return int(step) if step is not None else None
 
 
 def load_new_parameters(module, path: str, *, strict: bool = True) -> dict:
@@ -1009,4 +1130,8 @@ def load_new_parameters(module, path: str, *, strict: bool = True) -> dict:
                 sub.copy_(value)
     for name, sub_state in target.items():
         getattr(module, name).load_state_dict(sub_state)
-    return {"missing": missing, "unexpected": unexpected}
+    return {
+        "missing": missing,
+        "unexpected": unexpected,
+        "step": blob.get("step") if isinstance(blob, dict) else None,
+    }

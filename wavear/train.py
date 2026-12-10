@@ -61,9 +61,15 @@ class TrainConfig:
     loss_on_tx_only: bool = False
     fixed_start: int | None = None  # pin the window (single-batch overfit)
     val_every: int = 0  # 0 = no validation
-    tx_weight: float = 1.0  # loss weight of *transmitted* cells (suffix = 1.0)
+    tx_weight: float = 1.0  # loss weight of *transmitted* cells
+    suffix_weight: float = 1.0  # loss weight of generated (k >= k_tx) cells
+    lambda_rec: float = 0.0  # code-sum distortion (PLAN_r03 §4.2)
+    lambda_temporal: float = 0.0  # flicker term (PLAN_r03 §4.3)
+    lambda_ramp: int = 0  # ramp both lambdas 0 -> target over this many steps
     warmup: int = 0
     cosine: bool = True
+    lr_input: float = 0.0  # input adapter / P head copy; 0 -> use lr
+    lr_lora: float = 0.0  # LoRA packs; 0 -> use lr
     k_tx_stages: tuple[tuple[float, tuple[int, ...]], ...] = ()  # (until_fraction, choices)
 
     def __post_init__(self) -> None:
@@ -161,6 +167,46 @@ def step_metrics(
     bit_acc = correct.mean()
     token_acc = (correct.min(dim=-1).values > 0).float().mean()
 
+    # ------------------------------------------------------------------
+    # Split by role (PLAN_r03 §3): the aggregate bit_acc mixes two very
+    # different populations.  Transmitted cells are already in the stream
+    # (their accuracy is the entropy model), the suffix is what the decoder
+    # has to generate; r02's flattering acc curve came entirely from tx.
+    # ------------------------------------------------------------------
+    tx_p_cells = tuple(
+        (k, t) for t in layout.frames if not plan.is_i(t) for k in range(k_tx)
+    )
+    suffix_cells_ = tuple(
+        (k, t)
+        for t in layout.frames
+        if not plan.is_i(t)
+        for k in range(k_tx, layout.grid.num_scales)
+    )
+
+    def _role_stats(cells: tuple[Cell, ...]):
+        if not cells:
+            return None
+        return (
+            float(gather_cells(bit_loss, layout, cells).mean()),
+            float(gather_cells(correct, layout, cells).mean()),
+            float(sum(layout.grid.cell_tokens(cell[0]) for cell in cells)),
+        )
+
+    role: dict[str, float] = {}
+    for tag, cells in (("tx", tx_p_cells), ("suffix", suffix_cells_)):
+        stats = _role_stats(cells)
+        if stats is None:
+            role[f"tokens_{tag}"] = 0.0
+        else:
+            role[f"loss_{tag}"], role[f"bit_acc_{tag}"], role[f"tokens_{tag}"] = stats
+
+    # per-scale accuracy/loss: a single bad scale is invisible in the mean
+    for k in range(layout.grid.num_scales):
+        cells = tuple((k, t) for t in layout.frames if (k, t) in layout.ranges)
+        stats = _role_stats(cells)
+        if stats is not None:
+            role[f"loss_k{k}"], role[f"acc_k{k}"] = stats[0], stats[1]
+
     # ideal rate of the transmitted set: -log2 p(y_true), no entropy coder
     probs = torch.softmax(logits.reshape(*logits.shape[:2], -1, 2), dim=-1)
     true_p = probs.gather(-1, bits.long().unsqueeze(-1)).squeeze(-1).clamp_min(1e-12)
@@ -238,6 +284,7 @@ def step_metrics(
         "k_tx": float(k_tx),
         "frames": float(len(layout.frames)),
     }
+    out.update(role)
     if set(layout.frames) == set(range(plan.frames)):
         full_pixels = height * width * plan.frames
         out.update(
@@ -297,7 +344,11 @@ def count_kv_tokens(grid: Grid, plan: IPPlan, geometry: str) -> int:
 # ----------------------------------------------------------------------
 # trainable parameters
 # ----------------------------------------------------------------------
-NEW_PARAM_OWNERS = ("dense", "roles", "adapters", "e_time", "e_type", "e_start")
+NEW_PARAM_OWNERS = (
+    "dense", "roles", "adapters", "e_time", "e_type", "e_start",
+    # r03 tokenizer-interface modules (PLAN_r03 §2.2-§2.4)
+    "input_adapter", "p_head", "lora",
+)
 
 
 def core_module(module):
@@ -340,6 +391,42 @@ def trainable_parameters(module, freeze_trunk: bool = True):
     return params
 
 
+def build_param_groups(module, cfg: TrainConfig) -> list[dict]:
+    """Layered learning rates (PLAN_r03 §3).
+
+    The input adapter and P head are small and must adapt the tokenizer
+    interface first, so they get the highest lr; LoRA (a low-rank correction of
+    frozen weights) is the most sensitive and gets the lowest.
+    """
+    module = core_module(module)
+    lr_input = cfg.lr_input or cfg.lr
+    lr_lora = cfg.lr_lora or cfg.lr
+    buckets: dict[float, list] = {}
+    seen: set[int] = set()
+    for name in NEW_PARAM_OWNERS:
+        sub = getattr(module, name, None)
+        if sub is None:
+            continue
+        if name in ("input_adapter", "p_head"):
+            lr = lr_input
+        elif name == "lora":
+            lr = lr_lora
+        else:
+            lr = cfg.lr
+        params = [sub] if isinstance(sub, torch.nn.Parameter) else list(sub.parameters())
+        for param in params:
+            if not param.requires_grad or id(param) in seen:
+                continue
+            seen.add(id(param))
+            buckets.setdefault(float(lr), []).append(param)
+    if not buckets:
+        raise RuntimeError("no trainable parameter groups; check NEW_PARAM_OWNERS")
+    return [
+        {"params": params, "lr": lr, "name": f"lr{lr:g}"}
+        for lr, params in sorted(buckets.items(), reverse=True)
+    ]
+
+
 # ----------------------------------------------------------------------
 # loop
 # ----------------------------------------------------------------------
@@ -364,6 +451,13 @@ def parse_k_tx_stages(text: str | None) -> tuple[tuple[float, tuple[int, ...]], 
             raise ValueError(f"bad curriculum stage {part!r}")
         stages.append((float(until), values))
     return tuple(sorted(stages))
+
+
+def lambda_scale(step: int, ramp: int) -> float:
+    """0 -> target over ``ramp`` steps (PLAN_r03 §4.4: align the interface first)."""
+    if not ramp:
+        return 1.0
+    return min(1.0, (step + 1) / float(ramp))
 
 
 def stage_choices(cfg: TrainConfig, progress: float) -> tuple[int, ...]:
@@ -399,6 +493,35 @@ def assert_first_batch(logits: torch.Tensor, bits: torch.Tensor, layout: VideoLa
         )
 
 
+def _loss_metrics(
+    loss_rate,
+    loss_rec,
+    loss_temporal,
+    cfg,
+    grad_norm,
+    *,
+    start_time: float = 0.0,
+    timings: dict | None = None,
+) -> dict:
+    """Loss split, written only when a term actually exists (no NaN in jsonl)."""
+    import time as _time
+
+    out = {
+        "loss_rate": float(loss_rate.detach()),
+        "lambda_rec": float(cfg.lambda_rec),
+        "lambda_temporal": float(cfg.lambda_temporal),
+        "grad_norm": float(grad_norm),
+        "step_time_s": _time.time() - start_time if start_time else 0.0,
+    }
+    if loss_rec is not None:
+        out["loss_rec"] = float(loss_rec.detach())
+    if loss_temporal is not None:
+        out["loss_temporal"] = float(loss_temporal.detach())
+    if timings:
+        out.update(timings)
+    return out
+
+
 def run(
     module,
     codes: ClipCodes,
@@ -422,6 +545,8 @@ def run(
     milestones: tuple[int, ...] = (),
     save_dir: str | None = None,
     val_fn: Callable | None = None,
+    quantizer=None,
+    start_step: int = 0,
 ) -> list[dict]:
     """Train ``module`` for ``cfg.steps`` steps; append metrics to ``out_dir``.
 
@@ -436,7 +561,7 @@ def run(
 
     params = trainable_parameters(module, freeze_trunk=cfg.freeze_trunk)
     optimizer = optimizer or torch.optim.AdamW(
-        params, lr=cfg.lr, weight_decay=cfg.weight_decay
+        build_param_groups(module, cfg), lr=cfg.lr, weight_decay=cfg.weight_decay
     )
     scheduler = None
     if cfg.warmup or cfg.cosine:
@@ -452,7 +577,7 @@ def run(
     history: list[dict] = []
     wall_started = time.time()
 
-    for step in range(cfg.steps):
+    for step in range(int(start_step), cfg.steps):
         started = time.time()
         # The text front-end is cheap; rebuilding it each step keeps the graph
         # per-step.  Reusing one TextCtx would fail on the second backward as
@@ -502,15 +627,18 @@ def run(
         if checks and step == 0:
             assert_first_batch(logits, bits, layout)
 
-        if cfg.tx_weight != 1.0:
-            # R-D: a transmitted cell's bits come from the stream, so its CE is
-            # only a regulariser; the suffix (k >= k_tx) is what the decoder
-            # must predict, so it carries full weight.
+        if cfg.tx_weight != 1.0 or cfg.suffix_weight != 1.0:
+            # r03 reverses r02: the transmitted cells *are* the real rate, so
+            # their CE gets full weight; the suffix CE is only a proxy for
+            # distortion, which L_rec models directly (PLAN_r03 §3.1/§4.1).
             weights = torch.ones(logits.shape[:2], device=logits.device)
             for cell in cells_of(layout):
-                if cell[0] < k_tx and not plan.is_i(cell[1]):
-                    sl = layout.token_slice(cell)
-                    weights[:, sl] = cfg.tx_weight
+                if plan.is_i(cell[1]):
+                    continue  # I frames never enter the loss
+                sl = layout.token_slice(cell)
+                weights[:, sl] = (
+                    cfg.tx_weight if cell[0] < k_tx else cfg.suffix_weight
+                )
             bce = bit_cross_entropy(logits, bits)  # (B, L, d)
             per_token = bce.mean(dim=-1) * weights
             loss = per_token.sum() / weights.sum().clamp_min(1.0)
@@ -527,6 +655,33 @@ def run(
             loss = loss_bits.mean(dim=-1).mean()
         else:
             loss = bit_cross_entropy(logits, bits).mean(dim=-1).mean()
+
+        loss_rate = loss
+        loss_rec = None
+        loss_temporal = None
+        if cfg.lambda_rec > 0 or cfg.lambda_temporal > 0:
+            from .rec_loss import (
+                code_sums,
+                codes_from_logits,
+                reconstruction_loss,
+                suffix_cells,
+                temporal_loss,
+            )
+
+            gen_cells = suffix_cells(grid, plan, k_tx, layout.frames)
+            generated = (
+                codes_from_logits(quantizer, logits, layout, gen_cells)
+                if gen_cells
+                else {}
+            )
+            sums = code_sums(step_codes.q_by_cell, grid, layout.frames, generated)
+            loss_rec = reconstruction_loss(sums)
+            loss_temporal = temporal_loss(sums, layout.frames)
+            ramp = lambda_scale(step, cfg.lambda_ramp)
+            if loss_rec is not None:
+                loss = loss + ramp * cfg.lambda_rec * loss_rec
+            if loss_temporal is not None:
+                loss = loss + ramp * cfg.lambda_temporal * loss_temporal
 
         if not torch.isfinite(loss):
             raise FloatingPointError(f"non-finite loss at step {step}: {loss}")
@@ -548,16 +703,24 @@ def run(
             width=width,
             kv_tokens=kv_tokens,
             i_frame=i_frame,
-            extra={
-                "grad_norm": float(grad_norm),
-                "step_time_s": time.time() - started,
-                "data_s": data_s,
-                "i_frame_s": i_frame_s,
-                "fwd_s": fwd_s,
-                "gpu_peak_gib": torch.cuda.max_memory_allocated() / 2**30
-                if torch.cuda.is_available()
-                else 0.0,
-            },
+            extra=_loss_metrics(
+                loss_rate,
+                loss_rec,
+                loss_temporal,
+                cfg,
+                grad_norm,
+                start_time=started,
+                timings={
+                    "data_s": data_s,
+                    "i_frame_s": i_frame_s,
+                    "fwd_s": fwd_s,
+                    "gpu_peak_gib": (
+                        torch.cuda.max_memory_allocated() / 2**30
+                        if torch.cuda.is_available()
+                        else 0.0
+                    ),
+                },
+            ),
         )
         metrics.update(gate_stats(module))
         if val_fn is not None and cfg.val_every and (step + 1) % cfg.val_every == 0:
@@ -581,13 +744,25 @@ def run(
             from .infinity_trunk import save_new_parameters
 
             path = os.path.join(save_dir, f"ckpt_step{step + 1}.pth")
-            save_new_parameters(core_module(module), path, extra=asdict(cfg))
+            save_new_parameters(
+                core_module(module),
+                path,
+                extra=asdict(cfg),
+                optimizer=optimizer,
+                step=step + 1,
+            )
             print(f"[train] milestone checkpoint step {step + 1} -> {path}")
 
     if is_main and save_path:
         from .infinity_trunk import save_new_parameters
 
-        save_new_parameters(core_module(module), save_path, extra=asdict(cfg))
+        save_new_parameters(
+            core_module(module),
+            save_path,
+            extra=asdict(cfg),
+            optimizer=optimizer,
+            step=len(history) + int(start_step),
+        )
         print(f"[train] saved new parameters to {save_path}")
     return history
 
@@ -676,6 +851,30 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
     parser.add_argument("--ffmpeg", default="/gdata1/zhaojy/tools/ffmpeg/ffmpeg")
     parser.add_argument("--clip-frames", type=int, default=81, help="frames per source clip")
     parser.add_argument("--save-every", type=int, default=0, help="debug: periodic ckpt")
+    parser.add_argument("--suffix-weight", type=float, default=1.0,
+                        help="CE weight of generated (k>=k_tx) cells; r03 = 0.25")
+    parser.add_argument("--lambda-rec", type=float, default=0.0,
+                        help="code-sum distortion weight (PLAN_r03 §4.2)")
+    parser.add_argument("--lambda-temporal", type=float, default=0.0,
+                        help="flicker weight (PLAN_r03 §4.3)")
+    parser.add_argument("--lambda-ramp", type=int, default=0,
+                        help="ramp lambdas 0 -> target over this many steps")
+    parser.add_argument("--lr-input", type=float, default=0.0,
+                        help="lr of the input adapter / P head copy (0 -> --lr)")
+    parser.add_argument("--lr-lora", type=float, default=0.0,
+                        help="lr of the LoRA packs (0 -> --lr)")
+    parser.add_argument("--lora-rank", type=int, default=0, help="0 = no LoRA")
+    parser.add_argument("--lora-alpha", type=int, default=32)
+    parser.add_argument("--input-adapter", action="store_true",
+                        help="P-only MLP before block 0 (PLAN_r03 §2.2)")
+    parser.add_argument("--p-head", action="store_true",
+                        help="trainable copy of the head, used on P frames only")
+    parser.add_argument("--adapter-every", type=int, default=4,
+                        help="one temporal adapter every N blocks (1 = all 32)")
+    parser.add_argument("--start-step", type=int, default=None,
+                        help="resume the schedule at this step (default: ckpt step)")
+    parser.add_argument("--no-replace", action="store_true",
+                        help="sample clips without replacement (PLAN_r03 §3)")
     parser.add_argument("--warmup", type=int, default=0)
     parser.add_argument("--no-cosine", action="store_true")
     parser.add_argument("--tx-weight", type=float, default=1.0,
@@ -684,6 +883,10 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
                         help="curriculum, e.g. '0.3:12,10,8 0.7:8,6 1.0:6,4'")
     parser.add_argument("--val-every", type=int, default=0, help="validation cadence in steps")
     parser.add_argument("--val-clips", type=int, default=0, help="how many held-out clips per val")
+    parser.add_argument("--val-k-tx", type=int, default=8,
+                        help="k_tx used for the val loss split (logits do not depend on it)")
+    parser.add_argument("--val-decode-clips", type=int, default=0,
+                        help="how many val clips to push through the VAE decoder (0 = latent only)")
     parser.add_argument("--milestones", default=None,
                         help="comma list; default = steps/4, steps/2, steps (§7.8)")
     parser.add_argument("--max-minutes", type=float, default=0.0)
@@ -774,11 +977,29 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
         geometry=args.geometry,
         checkpoint_blocks=args.checkpoint_blocks,
         per_frame=args.per_frame,
+        adapter_every=args.adapter_every,
+        lora_rank=args.lora_rank,
+        lora_alpha=args.lora_alpha,
+        input_adapter=args.input_adapter,
+        p_head=args.p_head,
     ).to("cuda")
     print(f"[train] new params: {sum(p.numel() for p in module.parameters() if p.requires_grad):,}")
+    _report = {}
+    for _name in NEW_PARAM_OWNERS:
+        _sub = getattr(module, _name, None)
+        if _sub is None:
+            continue
+        _params = [_sub] if isinstance(_sub, torch.nn.Parameter) else list(_sub.parameters())
+        _report[_name] = sum(p.numel() for p in _params)
+    if is_main:
+        print("[train] new params by owner: " + json.dumps(_report, sort_keys=True))
+    start_step = 0
     if args.resume:
         report = load_new_parameters(module, args.resume)
         print(f"[train] resumed {args.resume} {report}")
+        start_step = int(report.get("step") or 0)
+    if args.start_step is not None:
+        start_step = int(args.start_step)
     info = module.self_check()
     if is_main:
         print(json.dumps(info, indent=2, default=str))
@@ -802,7 +1023,10 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
             root = args.dataset_root or os.path.dirname(args.split_file)
             split = freeze_split(list_clips(root), args.split_file, seed=0)
         split.setdefault("clip_frames", args.clip_frames)
-        sampler = ClipSampler(split, "train", frames=grid.frames, seed=rank * 1000 + 7)
+        sampler = ClipSampler(
+            split, "train", frames=grid.frames, seed=rank * 1000 + 7,
+            replace=not args.no_replace,
+        )
 
         def codes(step_idx=None, _sampler=sampler):
             clip, start = _sampler.sample()
@@ -868,6 +1092,12 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
         fixed_start=args.fixed_start,
         val_every=args.val_every,
         tx_weight=args.tx_weight,
+        suffix_weight=args.suffix_weight,
+        lambda_rec=args.lambda_rec,
+        lambda_temporal=args.lambda_temporal,
+        lambda_ramp=args.lambda_ramp,
+        lr_input=args.lr_input,
+        lr_lora=args.lr_lora,
         warmup=args.warmup,
         cosine=not args.no_cosine,
         k_tx_stages=k_tx_stages,
@@ -879,33 +1109,86 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
         from .data import decode_clip as _decode
         from .data import frames_to_float as _to_float
 
+        # Fixed val clips, fixed window: comparable across milestones (PLAN §3).
         _val_sampler = _Sampler(split, "val", frames=grid.frames, seed=0)
         _val_clips = list(_val_sampler.clips)[: args.val_clips]
         _core = module if not hasattr(module, "module") else module.module
         _val_window = plan.window_at(0, min(args.window, plan.p_per_gop))
+        _val_k_tx = int(args.val_k_tx)
+        _decode_clips = max(0, int(args.val_decode_clips))
+        _metrics = None
+        if _decode_clips:
+            from .eval_metrics import Lpips, psnr_per_frame
+            from .rec_loss import code_sums as _code_sums
+            from .rec_loss import codes_from_logits as _gen_codes
+            from .rec_loss import suffix_cells as _suffix
+            from .tok_vae import decode as _vae_decode
 
-        def val_fn(_clips=_val_clips, _window=_val_window, _core=_core):
-            accs, losses = [], []
+            _metrics = Lpips(device="cuda")
+            _temporal_vae = bool(getattr(vae, "temporal", False))
+
+        def val_fn(
+            _clips=_val_clips,
+            _window=_val_window,
+            _core=_core,
+            _k_tx=_val_k_tx,
+            _decode_clips=_decode_clips,
+        ):
+            accs, losses, suffix_accs = [], [], []
             with torch.no_grad():
-                for clip in _clips:
+                for index, clip in enumerate(_clips):
                     frames_u8 = _decode(
                         clip, grid.frames, 0, ffmpeg=args.ffmpeg,
                         height=height, width=width,
                     )
-                    codes_v = encode_images(_to_float(frames_u8, "cuda"))
+                    pixels = _to_float(frames_u8, "cuda")
+                    codes_v = encode_images(pixels)
                     logits_v, _, layout_v = _core.forward_window(
                         codes_v, text(), frames=_window, per_frame=True
                     )
                     bits_v = gather_targets(codes_v.bits_by_cell, cells_of(layout_v))
-                    bl = bit_cross_entropy(logits_v, bits_v)
-                    pred = logits_v.reshape(*logits_v.shape[:2], -1, 2).argmax(dim=-1)
-                    accs.append(float((pred == bits_v.long()).float().mean()))
-                    losses.append(float(bl.mean()))
-            return {
+                    metrics_v = step_metrics(
+                        logits=logits_v,
+                        bits=bits_v,
+                        layout=layout_v,
+                        plan=plan,
+                        k_tx=_k_tx,
+                        height=height,
+                        width=width,
+                    )
+                    accs.append(metrics_v["bit_acc"])
+                    losses.append(metrics_v["loss"])
+                    suffix_accs.append(metrics_v.get("bit_acc_suffix", float("nan")))
+                    if index >= _decode_clips or _metrics is None:
+                        continue
+                    # pixel sanity check: latent losses must not be gamed
+                    generated = _gen_codes(
+                        vae.quantizer, logits_v, layout_v,
+                        _suffix(grid, plan, _k_tx, layout_v.frames),
+                    )
+                    sums = _code_sums(
+                        codes_v.q_by_cell, grid, layout_v.frames, generated
+                    )
+                    recon = torch.stack([sums[t][0] for t in layout_v.frames], dim=2)
+                    recon = recon.to(next(vae.parameters()).dtype)
+                    decoded = _vae_decode(vae, recon, temporal=_temporal_vae)
+                    gt = pixels[:, :, list(layout_v.frames)]
+                    metrics_v["val_decode_psnr"] = float(
+                        psnr_per_frame(decoded, gt).mean()
+                    )
+                    metrics_v["val_decode_lpips"] = float(_metrics(decoded, gt).mean())
+                    accs[-1] = metrics_v["bit_acc"]
+
+            out = {
                 "val_acc": sum(accs) / len(accs),
                 "val_loss": sum(losses) / len(losses),
                 "val_clips": len(_clips),
+                "val_k_tx": float(_k_tx),
             }
+            finite = [v for v in suffix_accs if v == v]
+            if finite:
+                out["val_acc_suffix"] = sum(finite) / len(finite)
+            return out
 
     if args.milestones:
         milestones = tuple(int(x) for x in args.milestones.split(",") if x.strip())
@@ -944,6 +1227,8 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
         save_dir=args.out,
         max_minutes=args.max_minutes,
         val_fn=val_fn,
+        quantizer=vae.quantizer,
+        start_step=start_step,
         log_fn=(lambda metrics: print(json.dumps(metrics, ensure_ascii=False)))
         if is_main
         else None,
