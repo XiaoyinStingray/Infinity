@@ -3,7 +3,7 @@
 #
 # Segment 1 is 0 -> 500 (ckpt_step500 carries optimizer + step), segment 2 is
 # 500 -> 1000 with START_STEP=500 RESUME=.../ckpt_step500.pth.
-# Submit from ghead only:  ssh ghead; cd /ghome/zhaojy/tasks/InfinityR03; qsub -q batch ...
+# Submit from ghead only:  ssh ghead; cd /ghome/zhaojy/tasks/Infinity; qsub -q batch ...
 #PBS -N wavear720r03
 #PBS -o /gdata1/zhaojy/exp/ProjectInfinity/logs/wavear720r03.${PBS_JOBID}.out
 #PBS -e /gdata1/zhaojy/exp/ProjectInfinity/logs/wavear720r03.${PBS_JOBID}.err
@@ -17,5 +17,5 @@ ulimit -c 0 2>/dev/null || true
 # The container does not inherit this shell, so the recipe lives in run_r03.sh.
 startdocker -P /ghome/zhaojy -D /gdata1/zhaojy/ \
   -u "--shm-size 64G -e HOME=/gdata1/zhaojy -e USER=zhaojy -e LOGNAME=zhaojy" \
-  -c "env NPROC=4 STEPS=1000 MAX_MINUTES=1380 bash /ghome/zhaojy/tasks/InfinityR03/wavear/pbs/run_r03.sh" \
+  -c "env NPROC=4 STEPS=1000 MAX_MINUTES=1380 bash /ghome/zhaojy/tasks/Infinity/wavear/pbs/run_r03.sh" \
   bit:5000/xiongzw_py310_torch26

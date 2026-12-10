@@ -11,7 +11,7 @@
 set -u
 set -o pipefail
 
-REPO="${REPO:-/ghome/zhaojy/tasks/InfinityR03}"
+REPO="${REPO:-/ghome/zhaojy/tasks/Infinity}"
 export REPO
 export NPROC="${NPROC:-2}"
 export PN="${PN:-0.25M}"

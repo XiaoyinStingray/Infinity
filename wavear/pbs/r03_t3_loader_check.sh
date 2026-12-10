@@ -15,7 +15,7 @@
 #       bash <clone>/wavear/pbs/r03_t3_loader_check.sh
 set -u
 set -o pipefail
-REPO="${REPO:-/ghome/zhaojy/tasks/InfinityR03}"
+REPO="${REPO:-/ghome/zhaojy/tasks/Infinity}"
 export PYTHONPATH="${REPO}:${PYTHONPATH:-}"
 cd "${REPO}" || exit 1
 export TORCH_EXTENSIONS_DIR="${TORCH_EXTENSIONS_DIR:-/gdata1/zhaojy/.cache/torch_extensions}"

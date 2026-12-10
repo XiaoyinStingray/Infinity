@@ -8,7 +8,7 @@
 # tokenizer only changes the encode cost (measured separately once it lands).
 #
 # Submit from ghead ONLY after the owner agrees:
-#   ssh ghead; cd /ghome/zhaojy/tasks/InfinityR03; qsub -q batch wavear/pbs/train_gate1_r03.pbs
+#   ssh ghead; cd /ghome/zhaojy/tasks/Infinity; qsub -q batch wavear/pbs/train_gate1_r03.pbs
 #PBS -N wavear720r03g1
 #PBS -o /gdata1/zhaojy/exp/ProjectInfinity/logs/wavear720r03g1.${PBS_JOBID}.out
 #PBS -e /gdata1/zhaojy/exp/ProjectInfinity/logs/wavear720r03g1.${PBS_JOBID}.err
@@ -21,5 +21,5 @@ ulimit -c 0 2>/dev/null || true
 
 startdocker -P /ghome/zhaojy -D /gdata1/zhaojy/ \
   -u "--shm-size 64G -e HOME=/gdata1/zhaojy -e USER=zhaojy -e LOGNAME=zhaojy" \
-  -c "env NPROC=4 CAMPAIGN=_debug RUN=r03_gate1 STEPS=2 MAX_MINUTES=40 VAL_CLIPS=0 VAL_EVERY=0 VERIFY_I_FRAME=1 TOKENIZER_CKPT= bash /ghome/zhaojy/tasks/InfinityR03/wavear/pbs/run_r03.sh" \
+  -c "env NPROC=4 CAMPAIGN=_debug RUN=r03_gate1 STEPS=2 MAX_MINUTES=40 VAL_CLIPS=0 VAL_EVERY=0 VERIFY_I_FRAME=1 TOKENIZER_CKPT= bash /ghome/zhaojy/tasks/Infinity/wavear/pbs/run_r03.sh" \
   bit:5000/xiongzw_py310_torch26
