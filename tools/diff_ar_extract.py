@@ -68,6 +68,8 @@ def get_args(argv=None):
     parser.add_argument("--ffmpeg", default=DEFAULT_FFMPEG)
     parser.add_argument("--out", required=True)
     parser.add_argument("--skip-existing", action="store_true")
+    parser.add_argument("--shard", default="0/1", help="i/N, clip-level")
+    parser.add_argument("--gpu", type=int, default=0)
     parser.add_argument("--random", action="store_true",
                         help="Gate 0: random small trunk (never the 2B); needs --pn 0.06M")
     parser.add_argument("--model-type", default="infinity_layer12_po2")
@@ -114,6 +116,10 @@ def main(argv=None) -> int:
 
     import torch
 
+    if torch.cuda.is_available():
+        torch.cuda.set_device(args.gpu)
+        print(f"[extract] gpu {args.gpu} -> {torch.cuda.get_device_name()}", flush=True)
+
     from wavear import tok_vae
     from wavear.eval import decode_stream, encode_stream, header_for, load_clip
     from wavear.infinity_trunk import (
@@ -139,7 +145,11 @@ def main(argv=None) -> int:
     height = schedule[-1][1] * 16
     width = schedule[-1][2] * 16
     k_txs = tuple(int(x) for x in args.k_tx.split(",") if x.strip())
-    clips = _resolve(args.clips, args.test_root)
+    shard_index, shard_count = (int(x) for x in args.shard.split("/"))
+    if not 0 <= shard_index < shard_count:
+        raise SystemExit(f"bad --shard {args.shard}")
+    clips = _resolve(args.clips, args.test_root)[shard_index::shard_count]
+    print(f"[extract] shard {shard_index}/{shard_count}: {len(clips)} clips", flush=True)
 
     grid = Grid(
         scales=tuple(Scale(i, h, w) for i, (_, h, w) in enumerate(schedule)),
