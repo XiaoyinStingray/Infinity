@@ -1,0 +1,17 @@
+#!/bin/bash
+# One-off: does T3-20k at T=9 fit in a 24 GiB 4090D?
+# T=17 needs >24 GiB (measured: OOM asking for 7.47 GiB on top of 17.5 GiB, job
+# 27854), so the gate may have to move to T=9 -- this measures that, on Beauty/k10.
+#PBS -N wavear720r03p9
+#PBS -o /gdata1/zhaojy/exp/ProjectInfinity/logs/wavear720r03p9.${PBS_JOBID}.out
+#PBS -e /gdata1/zhaojy/exp/ProjectInfinity/logs/wavear720r03p9.${PBS_JOBID}.err
+#PBS -l nodes=1:gpus=1:e
+#PBS -l walltime=1:00:00
+#PBS -r y
+
+cd $PBS_O_WORKDIR
+ulimit -c 0 2>/dev/null || true
+startdocker -P /ghome/zhaojy -D /gdata1/zhaojy/ \
+  -u "--shm-size 32G -e HOME=/gdata1/zhaojy -e USER=zhaojy -e LOGNAME=zhaojy -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True" \
+  -c "env FRAMES=9 KTX=10 CLIPS=Beauty OUT=/gdata1/zhaojy/exp/ProjectInfinity/ar/v1_720p_r03/eval_t3_base_t9 bash /ghome/zhaojy/tasks/Infinity/wavear/pbs/eval_r03_t3_base.sh" \
+  bit:5000/xiongzw_py310_torch26

@@ -14,6 +14,7 @@ TAG="${TAG:-ckpt$STEP}"
 export CKPT="${CKPT:-$E/r01/ckpt_step$STEP.pth}"
 export OUT="${OUT:-$E/eval_$TAG}"
 export KTX="${KTX:-8 10}"
+export FRAMES="${FRAMES:-17}"
 export CLIPS="${CLIPS:-Beauty}"
 # r03 checkpoints are trained on T3-20k tokens.  Evaluating them with the stock
 # 2D VAE is not a slower/worse number -- it is a *different experiment* (the

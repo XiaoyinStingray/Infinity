@@ -19,6 +19,7 @@ TOK_SHA="${TOK_SHA:-9d82e6f343911a3dc7d820e3f54317eb5ed9fecf351a359a5b7e64a26ec6
 export CKPT=""                      # base 2B only: no milestone, no adapters
 export OUT="${OUT:-$E/ar/v1_720p_r03/eval_t3_base}"
 export KTX="${KTX:-8 10 13}"
+export FRAMES="${FRAMES:-17}"
 export CLIPS="${CLIPS:-Beauty Bosphorus}"
 export TOKENIZER_CKPT="${TOKENIZER_CKPT:-$TOK_CKPT}"
 export TOKENIZER_SHA="${TOKENIZER_SHA:-$TOK_SHA}"
