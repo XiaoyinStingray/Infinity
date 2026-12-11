@@ -33,6 +33,7 @@ WINDOW="${WINDOW:-8}"
 STEPS="${STEPS:-1000}"
 MAX_MINUTES="${MAX_MINUTES:-5400}"
 START_STEP="${START_STEP:-}"
+MILESTONES="${MILESTONES:-}"
 
 # ---- capacity (PLAN §2.1-§2.4) -------------------------------------------
 ADAPTER_EVERY="${ADAPTER_EVERY:-1}"
@@ -148,6 +149,7 @@ COMMON=(
 [ -n "${K_TX_STAGES}" ] && COMMON+=(--k-tx-stages "${K_TX_STAGES}")
 [ -n "${TOKENIZER_CKPT}" ] && COMMON+=(--tokenizer-ckpt "${TOKENIZER_CKPT}")
 [ -n "${TOKENIZER_SHA}" ] && COMMON+=(--tokenizer-sha256 "${TOKENIZER_SHA}")
+[ -n "${MILESTONES}" ] && COMMON+=(--milestones "${MILESTONES}")
 [ -n "${START_STEP}" ] && COMMON+=(--start-step "${START_STEP}")
 [ -n "${RESUME}" ] && COMMON+=(--resume "${RESUME}")
 

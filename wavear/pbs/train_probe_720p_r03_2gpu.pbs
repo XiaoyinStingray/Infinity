@@ -1,0 +1,27 @@
+#!/bin/bash
+# r03 formal run on TWO A800 (option A): 2000 optimizer steps x 2 clips = 4000
+# samples, the same budget as r02, so the comparison stays clean.
+#
+# Why 2 GPUs: four free A800 never happen.  Memory is identical (DDP replicates
+# the 2B + 32 adapters), only throughput halves, so the step count doubles to
+# keep 4k samples.  Wall clock 61-72 h at 110-130 s/step, inside 96 h.
+#
+# Milestones 250 / 1000 / 2000 (3 ckpts, AGENTS 7.8): 250 is the PLAN_r03 early
+# R-D gate (<= 8 h on 2 cards), 1000 is the mid point, 2000 is the delivery.
+# If the 250-step gate fails, the job is stopped and nothing is delivered.
+#
+#   ssh ghead; cd /ghome/zhaojy/tasks/Infinity; qsub -h -q batch wavear/pbs/train_probe_720p_r03_2gpu.pbs
+#PBS -N wavear720r03x2
+#PBS -o /gdata1/zhaojy/exp/ProjectInfinity/logs/wavear720r03x2.${PBS_JOBID}.out
+#PBS -e /gdata1/zhaojy/exp/ProjectInfinity/logs/wavear720r03x2.${PBS_JOBID}.err
+#PBS -l nodes=1:gpus=2:Q
+#PBS -l walltime=96:00:00
+#PBS -r y
+
+cd $PBS_O_WORKDIR
+ulimit -c 0 2>/dev/null || true
+
+startdocker -P /ghome/zhaojy -D /gdata1/zhaojy/ \
+  -u "--shm-size 64G -e HOME=/gdata1/zhaojy -e USER=zhaojy -e LOGNAME=zhaojy" \
+  -c "env NPROC=2 STEPS=2000 MAX_MINUTES=5400 MILESTONES=250,1000,2000 TOKENIZER_SHA=9d82e6f343911a3dc7d820e3f54317eb5ed9fecf351a359a5b7e64a26ec62c52 bash /ghome/zhaojy/tasks/Infinity/wavear/pbs/run_r03.sh" \
+  bit:5000/xiongzw_py310_torch26
