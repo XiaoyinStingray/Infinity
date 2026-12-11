@@ -708,9 +708,12 @@ class TemporalInfinity(nn.Module):
             )
             if self.checkpoint_frames and torch.is_grad_enabled() and x.requires_grad:
                 def _one_frame(x_, layout_, cache_):
+                    # Nested on purpose: the outer checkpoint stores only the
+                    # frame input, the inner (block) one keeps the per-layer
+                    # attention score matrices from being saved for all 8 frames.
                     return self.forward_from_x(
                         x_, layout_, text, cache=cache_, capture_detach=False,
-                        checkpoint_blocks=False,
+                        checkpoint_blocks=True,
                     )
 
                 logits_t, hidden, _ = torch.utils.checkpoint.checkpoint(
