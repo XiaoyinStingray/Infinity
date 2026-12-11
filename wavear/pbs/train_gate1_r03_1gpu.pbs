@@ -1,5 +1,5 @@
 #!/bin/bash
-# r03 Gate-1, single-GPU edition (AGENTS §7.1 step 3).
+# r03 Gate-1, single-GPU edition (AGENTS sec 7.1 step 3).
 #
 # Why 1 GPU: 4xA800 (4:Q) never has four free cards, and the two numbers this
 # gate exists for are identical on one card -- DDP replicates, it does not shard.
