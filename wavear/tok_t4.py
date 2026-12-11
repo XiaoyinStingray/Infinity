@@ -45,6 +45,7 @@ from .data import ClipSampler, decode_clip, frames_to_float, load_split
 from .grid import Grid
 from .infinity_trunk import (
     TemporalInfinity,
+    build_random_infinity,
     load_infinity_checkpoint,
     load_new_parameters,
     null_label,
@@ -71,7 +72,7 @@ from .tok_vae import (
     sum_codes_from_cells,
     to_bcthw,
 )
-from .token import ClipCodes
+from .token import ClipCodes, bits_to_codes
 
 
 # ----------------------------------------------------------------------
@@ -554,9 +555,7 @@ def tf_clip(
                 q_by_cell[cell] = codes.q_by_cell[cell]
             else:
                 bits = teacher.logits_by_cell[cell].argmax(dim=-1)
-                from .token import bits_to_codes as _b2c
-
-                q_by_cell[cell] = _b2c(
+                q_by_cell[cell] = bits_to_codes(
                     vae.quantizer,
                     bits,
                     grid.scale(k).height,
@@ -672,8 +671,11 @@ def load_t4_tokenizer(vae_path: str, ckpt: str, *, device: str, chunk: int):
 def build_temporal(
     vae,
     model_args_path: str,
-    ar_ckpt: str,
+    ar_ckpt: str | None,
     *,
+    random_init: bool = False,
+    model_type: str | None = None,
+    pn: str | None = None,
     grid: Grid,
     i_period: int,
     geometry: str = "ben",
@@ -684,16 +686,28 @@ def build_temporal(
     adapter_every: int = 1,
     input_adapter: bool = True,
     p_head: bool = True,
+    encoder_trainable: bool = False,
 ) -> TemporalInfinity:
     """Frozen AR v0 on the T3 tokenizer (r03 recipe, PLAN_r03 §2)."""
     model_args = json.loads(Path(model_args_path).read_text(encoding="utf-8"))
-    model = load_infinity_checkpoint(
-        vae,
-        model_args["model_path"],
-        model_type=model_args.get("model_type", "infinity_2b"),
-        pn=model_args.get("pn", "1M"),
-        bf16=bool(model_args.get("bf16", 1)),
-    )
+    if random_init:
+        # Gate-0 only (AGENTS 7.1): same module tree, random small trunk
+        model = build_random_infinity(
+            vae,
+            model_type=model_type or "infinity_layer12_po2",
+            pn=pn or "0.06M",
+            bf16=True,
+        )
+    else:
+        if not ar_ckpt:
+            raise ValueError("build_temporal needs an AR checkpoint (or random_init)")
+        model = load_infinity_checkpoint(
+            vae,
+            model_args["model_path"],
+            model_type=model_type or model_args.get("model_type", "infinity_2b"),
+            pn=pn or model_args.get("pn", "1M"),
+            bf16=bool(model_args.get("bf16", 1)),
+        )
     temporal = TemporalInfinity(
         model,
         grid=grid,
@@ -709,8 +723,19 @@ def build_temporal(
         per_frame=per_frame,
         checkpoint_blocks=checkpoint_blocks,
     )
-    report = load_new_parameters(temporal, ar_ckpt)
+    report = (
+        {"random_init": True}
+        if not ar_ckpt
+        else load_new_parameters(temporal, ar_ckpt)
+    )
+    # ``Infinity(vae_local=vae)`` keeps the tokenizer as a submodule, so freezing
+    # the AR also freezes the shared VAE: re-open exactly the encoder (T4 trains
+    # E + Q; the decoder stays frozen).
     temporal.requires_grad_(False)
+    vae.requires_grad_(False)
+    if encoder_trainable:
+        vae.encoder.requires_grad_(True)
+    vae.decoder.requires_grad_(False)
     temporal.eval()
     temporal.ar_report = report  # type: ignore[attr-defined]
     return temporal
@@ -727,7 +752,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--tokenizer-ckpt", required=True,
                         help="T3-20k package: the T4 init pin")
     parser.add_argument("--model-args", required=True, help="wavear/pbs/model_args_2b.json")
-    parser.add_argument("--ar-ckpt", required=True, help="AR v0 (r03) milestone checkpoint")
+    parser.add_argument("--ar-ckpt", default=None, help="AR v0 (r03) milestone checkpoint")
+    parser.add_argument("--ar-random", action="store_true",
+                        help="Gate-0: random trunk of the same module tree, no AR ckpt")
+    parser.add_argument("--model-type", default=None, help="override model_args model_type")
+    parser.add_argument("--pn", default=None, help="override pn (Gate-0 small model)")
     parser.add_argument("--split", required=True, help="frozen progvc720_split.json")
     parser.add_argument("--out", required=True, help="exp/<group>/<campaign>/<run>")
     parser.add_argument("--device", default="cuda")
@@ -796,6 +825,8 @@ def main(argv: Iterable[str] | None = None) -> int:
         seed=args.seed,
     )
     cfg.weights().check()
+    if not args.ar_ckpt and not args.ar_random:
+        raise SystemExit("give --ar-ckpt (AR v0) or --ar-random (Gate 0 only)")
     if args.formal and cfg.perc <= 0:
         raise SystemExit(
             "a formal T4 run needs LPIPS (--perc > 0); install `lpips` first"
@@ -805,13 +836,11 @@ def main(argv: Iterable[str] | None = None) -> int:
 
     overlap = _split_guard(split, test_list=args.test_list, formal=args.formal)
     total_frames = int(split.get("clip_frames", 81))
-    if total_frames <= cfg.steps and total_frames <= args.i_period:
-        pass  # clips are 81 frames; the 33-frame GOP is what matters
     gop = args.i_period
     n_gops = max(1, total_frames // gop)
 
     perceptual = Perceptual(device=args.device) if cfg.perc or cfg.temporal_perc else None
-    dists = try_dists(args.device, chunk=2) if cfg.perc else None
+    dists = try_dists(args.device, chunk=2)  # recorded, never a gate / loss
 
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -842,6 +871,10 @@ def main(argv: Iterable[str] | None = None) -> int:
         i_period=gop,
         checkpoint_blocks=True,
         per_frame=True,
+        encoder_trainable=True,
+        random_init=args.ar_random,
+        model_type=args.model_type,
+        pn=args.pn,
     )
     # the AR ckpt must cover every new parameter (r03 recipe); a silent partial
     # load would make the rate term score with a half-random model
@@ -901,4 +934,147 @@ def main(argv: Iterable[str] | None = None) -> int:
     for step in range(start_step, cfg.steps):
         if args.max_minutes and (time.time() - started) / 60 > args.max_minutes:
             say(f"wall guard: stopping at step {step}")
-          
+            break
+        clip_path, clip_start, target = sample_target()
+        frames_win, offset, extra = load_t4_window(
+            clip_path,
+            target,
+            cfg.ctx,
+            clip_start=clip_start,
+            total_frames=total_frames,
+            device=args.device,
+        )
+        k_tx = int(rng.integers(1, len(schedule) + 1))
+        plan = gop_plan(grid, k_tx, i_period=gop)
+        temporal.plan = IPPlan(
+            frames=grid.frames, num_scales=grid.num_scales, k_tx=k_tx, i_period=gop
+        )
+
+        if args.grad_ratio:
+            ratio = gradient_ratio(
+                vae,
+                temporal,
+                text,
+                frames_win,
+                schedule,
+                plan,
+                target,
+                cfg,
+                perceptual=perceptual,
+                ctx_pixels=extra,
+                frame_offset=offset,
+            )
+            say(json.dumps({"grad_ratio": ratio}))
+            log.close()
+            return 0
+
+        for group in optimizer.param_groups:
+            group["lr"] = cfg.lr_at(step)
+        stats = t4_step(
+            vae,
+            temporal,
+            text,
+            frames_win,
+            schedule,
+            plan,
+            target,
+            cfg,
+            optimizer,
+            perceptual=perceptual,
+            ctx_pixels=extra,
+            frame_offset=offset,
+        )
+        stats["step"] = step
+        stats["lr"] = cfg.lr_at(step)
+        stats["elapsed_s"] = time.time() - started
+        stats["clip_start"] = float(clip_start)
+        if torch.cuda.is_available():
+            stats["peak_mem_gib"] = torch.cuda.max_memory_allocated() / 2**30
+        with metrics_path.open("a", encoding="utf-8") as fp:
+            fp.write(json.dumps(stats) + "\n")
+        if step % cfg.log_every == 0 or step + 1 == cfg.steps:
+            say(json.dumps(stats))
+
+        if (
+            not args.dry_run
+            and cfg.val_every
+            and step > 0
+            and step % cfg.val_every == 0
+            and cfg.val_k_tx
+        ):
+            if torch.cuda.is_available():
+                optimizer.zero_grad(set_to_none=True)
+                torch.cuda.empty_cache()
+            vae.eval()
+            summary, _rows = validate_rollout(
+                vae,
+                temporal,
+                text,
+                split,
+                grid_169(args.eval_frames),
+                device=args.device,
+                eval_frames=args.eval_frames,
+                val_clips=cfg.val_clips,
+                k_tx=int(cfg.val_k_tx),
+                i_period=gop,
+                perceptual=perceptual,
+                dists=dists,
+            )
+            vae.train()
+            with metrics_path.open("a", encoding="utf-8") as fp:
+                fp.write(json.dumps({"step": step, "val": summary}) + "\n")
+            say(json.dumps({"step": step, "val": summary}))
+
+        if (
+            step + 1 in milestones
+            and not args.dry_run
+            and not args.no_checkpoints
+            and not args.lambda_probe
+        ):
+            path = out / f"ckpt_step{step + 1}.pth"
+            save_checkpoint(
+                path,
+                vae,
+                optimizer,
+                step + 1,
+                cfg,
+                {
+                    "split": args.split,
+                    "tokenizer_ckpt": args.tokenizer_ckpt,
+                    "ar_ckpt": args.ar_ckpt,
+                    "lambda_star": cfg.lambda_star,
+                },
+            )
+            say(f"saved {path}")
+        if args.dry_run:
+            break
+
+    if args.dry_run:
+        say("dry-run: skipping final validation")
+        log.close()
+        return 0
+
+    vae.eval()
+    if cfg.val_k_tx:
+        summary, rows = validate_rollout(
+            vae,
+            temporal,
+            text,
+            split,
+            grid_169(args.eval_frames),
+            device=args.device,
+            eval_frames=args.eval_frames,
+            val_clips=cfg.val_clips,
+            k_tx=int(cfg.val_k_tx),
+            i_period=gop,
+            perceptual=perceptual,
+            dists=dists,
+        )
+        say(json.dumps({"val": summary}))
+        (out / "val.json").write_text(json.dumps(rows, indent=2), encoding="utf-8")
+    log.close()
+    return 0
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(main())

@@ -1,0 +1,33 @@
+#!/bin/bash
+# T4-v1 MRTC formal fine-tune: 1x A800 80G (1:S), 10k steps, 120h wall.
+# PLAN_MRTC sec.5: AR 2B backward + VAE window; if it does not fit, go ctx=2 before
+# touching T / 16:9 / the contract.
+# Submit from the repo root (ask the owner first):
+#   qsub -q batch wavear/pbs/tok_t4_train.pbs
+# Resume:
+#   qsub -v RESUME=/gdata1/.../ckpt_step5000.pth -q batch wavear/pbs/tok_t4_train.pbs
+#PBS -N tokt4
+#PBS -o /gdata1/zhaojy/exp/ProjectInfinity/logs/tokt4.${PBS_JOBID}.out
+#PBS -e /gdata1/zhaojy/exp/ProjectInfinity/logs/tokt4.${PBS_JOBID}.err
+#PBS -l nodes=1:gpus=1:S
+#PBS -l walltime=120:00:00
+#PBS -r y
+
+cd $PBS_O_WORKDIR
+ulimit -c 0 2>/dev/null || true
+mkdir -p /gdata1/zhaojy/exp/ProjectInfinity/logs
+
+# qsub -v TEST_LIST=... [STEPS CTX LAMBDA_STAR OUT TOKENIZER_CKPT AR_CKPT ...]
+# Every listed variable is forwarded into the container only when set.
+EXTRA_ENV=""
+for v in STEPS CTX OUT MAX_MINUTES PERC TEMPORAL_L1 TEMPORAL_PERC TEMPORAL_CHUNK \
+         VAL_EVERY VAL_CLIPS VAL_K_TX TEST_LIST RESUME RESUME_MODEL_ONLY \
+         TOKENIZER_CKPT AR_CKPT MODEL_ARGS LAMBDA_STAR LAMBDA_PROBE NO_CHECKPOINTS \
+         GRAD_RATIO FORMAL LR LR_MIN WARMUP I_PERIOD EVAL_FRAMES DRY_RUN          AR_RANDOM MODEL_TYPE PN L1 TEMPORAL_PAIRS C SEED; do
+  if [ -n "${!v:-}" ]; then EXTRA_ENV="${EXTRA_ENV} -e ${v}=${!v}"; fi
+done
+
+startdocker -P /ghome/zhaojy -D /gdata1/zhaojy/ \
+  -u "--shm-size 32G -e HOME=/gdata1/zhaojy -e USER=zhaojy -e LOGNAME=zhaojy -e TORCH_EXTENSIONS_DIR=/gdata1/zhaojy/.cache/torch_extensions ${EXTRA_ENV}" \
+  -c "bash $PBS_O_WORKDIR/wavear/pbs/run_tok_t4.sh" \
+  bit:5000/xiongzw_py310_torch26

@@ -1,0 +1,194 @@
+"""T4 MRTC training loop: wiring, freezing, and the target-only window step."""
+
+from __future__ import annotations
+
+import pytest
+import torch
+
+from wavear.grid import Grid, Scale
+from wavear.mrtc import gop_plan
+from wavear.tok_t4 import (
+    T4Config,
+    detach_frames,
+    merge_codes,
+    shift_codes,
+    t4_step,
+)
+from wavear.tok_vae import encode_clip, encode_latents, quantize_latents
+
+from tok_tiny import TINY_SCHEDULE, rand_frames, tiny_pair
+
+
+def tiny_grid(frames: int = 4) -> Grid:
+    return Grid(
+        scales=(Scale(0, 1, 1), Scale(1, 2, 2), Scale(2, 4, 4)), frames=frames
+    )
+
+
+class _Layout:
+    """Minimum of ``VideoLayout`` that ``temporal_infinity_frame`` slices."""
+
+    def __init__(self, grid: Grid) -> None:
+        self.grid = grid
+        self._offsets = {}
+        start = 0
+        for k in range(grid.num_scales):
+            count = grid.cell_tokens(k)
+            self._offsets[k] = (start, count)
+            start += count
+
+    def token_slice(self, cell) -> slice:
+        start, count = self._offsets[cell[0]]
+        return slice(start, start + count)
+
+
+class ToyAR:
+    """Same interface as ``TemporalInfinity``; logits are linear in ``q``."""
+
+    def __init__(self, grid: Grid) -> None:
+        self.grid = grid
+        self.seen_cache_frames: list[tuple[int, ...]] = []
+
+    def build_prefix_cache(self, codes, text, frames):
+        self.seen_cache_frames.append(tuple(frames))
+        return {"frames": tuple(frames)}
+
+    def forward_window(self, codes, text, *, frames=None, cache=None):
+        if frames is None or len(frames) != 1:
+            raise ValueError("ToyAR scores exactly one target frame")
+        t = frames[0]
+        pieces = [
+            codes.q_by_cell[(k, t)].flatten(2).transpose(1, 2)
+            for k in range(self.grid.num_scales)
+        ]
+        x = torch.cat(pieces, dim=1)
+        logits = torch.cat([-x, x], dim=-1)
+        return logits, None, _Layout(self.grid)
+
+
+def _unfrozen_vae():
+    _vae2d, vae3d, _ = tiny_pair(trainable=False)
+    vae3d.requires_grad_(False)
+    vae3d.encoder.requires_grad_(True)
+    return vae3d
+
+
+def _optimizer(vae):
+    return torch.optim.AdamW([p for p in vae.parameters() if p.requires_grad], lr=1e-4)
+
+
+def test_shift_merge_detach_roundtrip() -> None:
+    vae = _unfrozen_vae()
+    frames = rand_frames(1, 2, 16)
+    codes, _ = encode_clip(vae, frames, TINY_SCHEDULE, temporal=True)
+    shifted = shift_codes(codes, 5)
+    assert {t for _, t in shifted.q_by_cell} == {5, 6}
+    assert shifted.q_by_cell[(0, 5)] is codes.q_by_cell[(0, 0)]
+    merged = merge_codes(shifted, shift_codes(codes, 9))
+    assert {t for _, t in merged.q_by_cell} == {5, 6, 9, 10}
+    kept = detach_frames(merged, keep=(6,))
+    assert kept.q_by_cell[(0, 6)].requires_grad == merged.q_by_cell[(0, 6)].requires_grad
+    assert not kept.q_by_cell[(0, 5)].requires_grad
+
+
+def test_t4_step_updates_encoder_only() -> None:
+    vae = _unfrozen_vae()
+    opt = _optimizer(vae)
+    before = {name: p.detach().clone() for name, p in vae.encoder.named_parameters()}
+    decoder_before = {
+        name: p.detach().clone() for name, p in vae.decoder.named_parameters()
+    }
+
+    grid = tiny_grid(4)
+    plan = gop_plan(grid, k_tx=1, i_period=4)
+    ar = ToyAR(grid)
+    cfg = T4Config(
+        steps=2,
+        ctx=2,
+        amp="fp32",
+        perc=0.0,
+        temporal_perc=0.0,
+        temporal_l1=0.5,
+        lambda_star=0.1,
+        i_period=4,
+    )
+    frames_win = rand_frames(1, 3, 16)
+    extra = {0: rand_frames(1, 1, 16)}
+
+    stats = t4_step(
+        vae,
+        ar,
+        text=None,
+        frames_win=frames_win,
+        schedule=TINY_SCHEDULE,
+        plan=plan,
+        target=3,
+        cfg=cfg,
+        optimizer=opt,
+        ctx_pixels=extra,
+        frame_offset=1,
+    )
+    assert torch.isfinite(torch.tensor(stats["total"]))
+    assert stats["rate_bits"] > 0.0
+    assert stats["k_tx"] == 1.0
+    assert stats["window"] == 3.0
+    assert stats["lambda_denominator_tokens"] == float(plan.target_tx_tokens(3))
+    assert stats["suffix_tokens"] > 0.0
+    # cache covers the past window frames, not the target
+    assert ar.seen_cache_frames == [(1, 2)]
+    # only the encoder moved; the frozen decoder is bit-identical
+    for name, p in vae.encoder.named_parameters():
+        assert not torch.equal(p.detach(), before[name]), name
+    for name, p in vae.decoder.named_parameters():
+        assert torch.equal(p.detach(), decoder_before[name]), name
+
+
+def test_t4_step_rejects_misaligned_window() -> None:
+    vae = _unfrozen_vae()
+    grid = tiny_grid(4)
+    plan = gop_plan(grid, k_tx=1, i_period=4)
+    cfg = T4Config(steps=1, ctx=2, amp="fp32", perc=0.0, temporal_perc=0.0, i_period=4)
+    with pytest.raises(ValueError):
+        t4_step(
+            vae,
+            ToyAR(grid),
+            text=None,
+            frames_win=rand_frames(1, 3, 16),
+            schedule=TINY_SCHEDULE,
+            plan=plan,
+            target=3,
+            cfg=cfg,
+            optimizer=_optimizer(vae),
+            frame_offset=0,
+        )
+
+
+def test_t4_step_rejects_i_target() -> None:
+    vae = _unfrozen_vae()
+    grid = tiny_grid(4)
+    plan = gop_plan(grid, k_tx=1, i_period=4)
+    cfg = T4Config(steps=1, ctx=2, amp="fp32", perc=0.0, temporal_perc=0.0, i_period=4)
+    with pytest.raises(ValueError):
+        t4_step(
+            vae,
+            ToyAR(grid),
+            text=None,
+            frames_win=rand_frames(1, 3, 16),
+            schedule=TINY_SCHEDULE,
+            plan=plan,
+            target=0,
+            cfg=cfg,
+            optimizer=_optimizer(vae),
+        )
+
+
+def test_config_guards() -> None:
+    with pytest.raises(ValueError):
+        T4Config(ctx=0)
+    with pytest.raises(ValueError):
+        T4Config(temporal_pairs="nope")
+    with pytest.raises(ValueError):
+        T4Config(lambda_star=-1.0)
+    cfg = T4Config(steps=8)
+    assert cfg.window == cfg.ctx + 1
+    assert cfg.milestones() == (2, 4, 8)
