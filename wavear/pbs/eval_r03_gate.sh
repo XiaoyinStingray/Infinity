@@ -15,6 +15,13 @@ export CKPT="${CKPT:-$E/r01/ckpt_step$STEP.pth}"
 export OUT="${OUT:-$E/eval_$TAG}"
 export KTX="${KTX:-8 10}"
 export CLIPS="${CLIPS:-Beauty}"
-export TOKENIZER_CKPT="${TOKENIZER_CKPT-}"
-export TOKENIZER_SHA="${TOKENIZER_SHA-}"
+# r03 checkpoints are trained on T3-20k tokens.  Evaluating them with the stock
+# 2D VAE is not a slower/worse number -- it is a *different experiment* (the
+# milestone's input adapter/head were fitted to T3's token distribution).  So the
+# pin is a default, not an optional pass-through: an empty value here was a bug
+# (found 2026-12-11), and `:-` also overrides an explicitly empty env.
+TOK_CKPT="${TOK_CKPT:-/gdata1/zhaojy/exp/ProjectInfinity/tokenizer/t3_v1/r07/ckpt_step20000.pth}"
+TOK_SHA="${TOK_SHA:-9d82e6f343911a3dc7d820e3f54317eb5ed9fecf351a359a5b7e64a26ec62c52}"
+export TOKENIZER_CKPT="${TOKENIZER_CKPT:-$TOK_CKPT}"
+export TOKENIZER_SHA="${TOKENIZER_SHA:-$TOK_SHA}"
 exec bash "$(dirname "$0")/eval_sweep.sh"

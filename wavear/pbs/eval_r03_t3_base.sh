@@ -1,0 +1,25 @@
+#!/bin/bash
+# r03 baseline: T3-20k tokens + the FROZEN 2B, no milestone (= gamma 0 at the new
+# tokenizer).  This is the denominator r03's adapters must beat; the r01/r02
+# numbers were measured on the 2D VAE and are NOT comparable, because a different
+# tokenizer changes both the codes and the decoder.
+#
+# It also answers two PLAN_r03 §2.4 diagnostics for free:
+#   k_tx=13 -> every cell transmitted, no AR path -> T3's I-frame ceiling
+#              (2D baseline: Beauty 0.30929 bpp / LPIPS 0.0592 / 32.64 dB)
+#   k_tx=8/10 -> base 2B generating under T3 -> the "is the adapter adding
+#              anything at all" reference.
+#
+#   env bash eval_r03_t3_base.sh          (inside the container)
+set -u
+E="${EXP:-/gdata1/zhaojy/exp/ProjectInfinity}"
+TOK_CKPT="${TOK_CKPT:-$E/tokenizer/t3_v1/r07/ckpt_step20000.pth}"
+TOK_SHA="${TOK_SHA:-9d82e6f343911a3dc7d820e3f54317eb5ed9fecf351a359a5b7e64a26ec62c52}"
+
+export CKPT=""                      # base 2B only: no milestone, no adapters
+export OUT="${OUT:-$E/ar/v1_720p_r03/eval_t3_base}"
+export KTX="${KTX:-8 10 13}"
+export CLIPS="${CLIPS:-Beauty Bosphorus}"
+export TOKENIZER_CKPT="${TOKENIZER_CKPT:-$TOK_CKPT}"
+export TOKENIZER_SHA="${TOKENIZER_SHA:-$TOK_SHA}"
+exec bash "$(dirname "$0")/eval_sweep.sh"
