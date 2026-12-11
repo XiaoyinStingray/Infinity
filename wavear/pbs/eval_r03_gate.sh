@@ -8,6 +8,12 @@
 # startdocker joins argv with spaces -> values are derived from STEP/TAG:
 #   env STEP=250 TAG=ckpt250 bash eval_r03_gate.sh
 set -u
+# REPO pin: eval_sweep.sh defaults to the InfinityEval clone, NOT the main tree.
+# A flag added to the main tree but not pulled here is silently ignored -- that
+# cost two 4090 runs on 2026-12-11.  Pin it and echo the commit so every result
+# file can be traced to the code that produced it.
+export REPO="${REPO:-/ghome/zhaojy/tasks/InfinityEval}"
+echo "[eval] repo=${REPO} commit=$(git -C "${REPO}" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 E=/gdata1/zhaojy/exp/ProjectInfinity/ar/v1_720p_r03
 STEP="${STEP:-250}"
 TAG="${TAG:-ckpt$STEP}"

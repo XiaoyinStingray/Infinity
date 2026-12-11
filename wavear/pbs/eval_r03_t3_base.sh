@@ -12,6 +12,12 @@
 #
 #   env bash eval_r03_t3_base.sh          (inside the container)
 set -u
+# REPO pin: eval_sweep.sh defaults to the InfinityEval clone, NOT the main tree.
+# A flag added to the main tree but not pulled here is silently ignored -- that
+# cost two 4090 runs on 2026-12-11.  Pin it and echo the commit so every result
+# file can be traced to the code that produced it.
+export REPO="${REPO:-/ghome/zhaojy/tasks/InfinityEval}"
+echo "[eval] repo=${REPO} commit=$(git -C "${REPO}" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 E="${EXP:-/gdata1/zhaojy/exp/ProjectInfinity}"
 TOK_CKPT="${TOK_CKPT:-$E/tokenizer/t3_v1/r07/ckpt_step20000.pth}"
 TOK_SHA="${TOK_SHA:-9d82e6f343911a3dc7d820e3f54317eb5ed9fecf351a359a5b7e64a26ec62c52}"
