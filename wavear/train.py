@@ -1117,8 +1117,12 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
     sched = scale_schedule(grid)
 
     def encode_images(images):
-        # 2D: per-frame (same math as r01/r02); 3D: the tokenizer sees the clip
-        return tokenizer.encode(images, sched)
+        # 2D: per-frame (same math as r01/r02); 3D: the tokenizer sees the clip.
+        # The VAE is parked on CPU while the AR is on the card (see offload()).
+        tokenizer.ensure()
+        codes = tokenizer.encode(images, sched)
+        tokenizer.offload()
+        return codes
 
     if args.split_file:
         from .data import ClipSampler, decode_clip, frames_to_float, freeze_split, list_clips, load_split
@@ -1291,7 +1295,9 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
                     )
                     recon = torch.stack([sums[t][0] for t in layout_v.frames], dim=2)
                     recon = recon.to(next(vae.parameters()).dtype)
+                    tokenizer.ensure()
                     decoded = tokenizer.decode(recon)
+                    tokenizer.offload()
                     # frames_to_float is (B,T,3,H,W); metrics want (B,3,T,H,W)
                     gt = pixels.permute(0, 2, 1, 3, 4)[:, :, list(layout_v.frames)]
                     decode_psnr.append(float(psnr_per_frame(decoded, gt).mean()))

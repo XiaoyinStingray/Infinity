@@ -251,7 +251,7 @@ class TemporalAdapter(nn.Module):
         max_dt: int,
         dropout: float = 0.0,
         roles: RefRoles | None = None,
-        q_chunk: int = 1024,
+        q_chunk: int = 256,
     ) -> None:
         super().__init__()
         if dim % num_heads:
@@ -265,10 +265,11 @@ class TemporalAdapter(nn.Module):
         self.cos_attn = cos_attn
         self.max_dk = max_dk
         self.max_dt = max_dt
-        # Score memory is (B, H, N_q, N_kv); at the finest cell N_q is 3600 and a
-        # past fine cell makes N_kv ~3600, so one softmax buffer was 1.7 GiB and
-        # OOM'd an 80 GiB card on Gate-1.  Chunking over q is mathematically
-        # identical (each query row only sees v) and bounds that buffer.
+        # Score memory is (B, H, N_q, N_kv).  At the finest cell N_q = 3600 and
+        # the KV budget reaches ~12.6k tokens, so the softmax buffer alone was
+        # 824 MiB on an already full card (Gate-1 OOM at 709 MiB free).  Chunking
+        # over q is mathematically identical -- each query row only sees the same
+        # k/v -- and 256 keeps that buffer at ~200 MiB.
         self.q_chunk = int(q_chunk)
 
         self.w_q = nn.Linear(dim, dim, bias=False)

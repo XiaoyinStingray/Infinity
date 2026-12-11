@@ -69,6 +69,23 @@ class Tokenizer:
             )
         return codes
 
+    def ensure(self, device: str = "cuda") -> None:
+        """Bring the VAE back to the GPU (it is parked on CPU between steps)."""
+        if next(self.vae.parameters()).device.type != torch.device(device).type:
+            self.vae.to(device)
+
+    def offload(self) -> None:
+        """Park the VAE on CPU: ~4 GiB of the 80 GiB card during AR training.
+
+        The tokenizer is used once per step (encode) and once per val (decode);
+        the AR itself never touches it, and Gate-1 showed the card is within
+        ~1 GiB of the ceiling.
+        """
+        if next(self.vae.parameters()).device.type != "cpu":
+            self.vae.to("cpu")
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
     def decode(self, codes_summed: torch.Tensor) -> torch.Tensor:
         """``(B,d,T,h,w)`` code-sum -> ``(B,3,T,H,W)`` in [-1,1]."""
         return tok_vae.decode(
