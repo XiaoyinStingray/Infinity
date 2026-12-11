@@ -44,6 +44,7 @@ from .ip import IPPlan
 from .layout import VideoLayout, tile_rope_cache
 from .lora import build_lora, lora_enabled
 from .model import AdapterStep, CellInput, assemble_input, run_blocks
+from .slots import ref_slots
 from .temporal import DenseTemporal, RefRoles, TemporalAdapter
 from .token import ClipCodes, codesum_at, ref_frame_cells, same_frame_cells
 

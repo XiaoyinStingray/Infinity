@@ -714,3 +714,191 @@ def build_temporal(
     temporal.eval()
     temporal.ar_report = report  # type: ignore[attr-defined]
     return temporal
+
+
+# ----------------------------------------------------------------------
+# main
+# ----------------------------------------------------------------------
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="T4 MRTC tokenizer fine-tune (PLAN_MRTC)"
+    )
+    parser.add_argument("--vae", required=True, help="infinity_vae_d32reg.pth")
+    parser.add_argument("--tokenizer-ckpt", required=True,
+                        help="T3-20k package: the T4 init pin")
+    parser.add_argument("--model-args", required=True, help="wavear/pbs/model_args_2b.json")
+    parser.add_argument("--ar-ckpt", required=True, help="AR v0 (r03) milestone checkpoint")
+    parser.add_argument("--split", required=True, help="frozen progvc720_split.json")
+    parser.add_argument("--out", required=True, help="exp/<group>/<campaign>/<run>")
+    parser.add_argument("--device", default="cuda")
+    parser.add_argument("--steps", type=int, default=10000)
+    parser.add_argument("--ctx", type=int, default=3)
+    parser.add_argument("--lr", type=float, default=1e-5)
+    parser.add_argument("--lr-min", type=float, default=1e-6)
+    parser.add_argument("--warmup", type=int, default=200)
+    parser.add_argument("--weight-decay", type=float, default=0.0)
+    parser.add_argument("--grad-clip", type=float, default=1.0)
+    parser.add_argument("--amp", choices=("bf16", "fp32"), default="bf16")
+    parser.add_argument("--temporal-chunk", type=int, default=2)
+    parser.add_argument("--l1", type=float, default=1.0)
+    parser.add_argument("--perc", type=float, default=0.1)
+    parser.add_argument("--temporal-l1", type=float, default=0.25)
+    parser.add_argument("--temporal-perc", type=float, default=0.05)
+    parser.add_argument("--temporal-latent", type=float, default=0.0)
+    parser.add_argument("--temporal-pairs", choices=("all", "target"), default="target")
+    parser.add_argument("--c", type=float, default=1.0, help="Eq 7 constant")
+    parser.add_argument("--lambda-star", type=float, default=0.0,
+                        help="Eq 7 λ*; 0 = rate term off (step-0 / G0 runs)")
+    parser.add_argument("--lambda-probe", action="store_true",
+                        help="500-step λ probe: no checkpoints, val at the end")
+    parser.add_argument("--grad-ratio", action="store_true",
+                        help="one step, print ||g_rate||/||g_dist|| at λ*=1, then exit")
+    parser.add_argument("--i-period", type=int, default=33,
+                        help="GOP declared by the AR ckpt (33); eval clips may be shorter")
+    parser.add_argument("--eval-frames", type=int, default=8)
+    parser.add_argument("--val-every", type=int, default=500, help="0 = final only")
+    parser.add_argument("--val-clips", type=int, default=8)
+    parser.add_argument("--val-k-tx", type=int, default=8)
+    parser.add_argument("--test-list", default=None, help="UVG / HEVC-B list or dir")
+    parser.add_argument("--formal", action="store_true")
+    parser.add_argument("--resume", default=None)
+    parser.add_argument("--resume-model-only", action="store_true")
+    parser.add_argument("--max-minutes", type=float, default=0.0)
+    parser.add_argument("--dry-run", action="store_true", help="1 step, no checkpoint")
+    parser.add_argument("--no-checkpoints", action="store_true")
+    parser.add_argument("--seed", type=int, default=0)
+    return parser
+
+
+def main(argv: Iterable[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    cfg = T4Config(
+        steps=args.steps,
+        ctx=args.ctx,
+        lr=args.lr,
+        lr_min=args.lr_min,
+        warmup=args.warmup,
+        weight_decay=args.weight_decay,
+        grad_clip=args.grad_clip,
+        amp=args.amp,
+        l1=args.l1,
+        perc=args.perc,
+        temporal_l1=args.temporal_l1,
+        temporal_perc=args.temporal_perc,
+        temporal_latent=args.temporal_latent,
+        c=args.c,
+        lambda_star=args.lambda_star,
+        i_period=args.i_period,
+        temporal_pairs=args.temporal_pairs,
+        val_every=max(0, args.val_every),
+        val_clips=args.val_clips,
+        val_k_tx=args.val_k_tx,
+        seed=args.seed,
+    )
+    cfg.weights().check()
+    if args.formal and cfg.perc <= 0:
+        raise SystemExit(
+            "a formal T4 run needs LPIPS (--perc > 0); install `lpips` first"
+        )
+    split = load_split(args.split)
+    from .tok_train import _split_guard
+
+    overlap = _split_guard(split, test_list=args.test_list, formal=args.formal)
+    total_frames = int(split.get("clip_frames", 81))
+    if total_frames <= cfg.steps and total_frames <= args.i_period:
+        pass  # clips are 81 frames; the 33-frame GOP is what matters
+    gop = args.i_period
+    n_gops = max(1, total_frames // gop)
+
+    perceptual = Perceptual(device=args.device) if cfg.perc or cfg.temporal_perc else None
+    dists = try_dists(args.device, chunk=2) if cfg.perc else None
+
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    log_path = out / "train.log"
+    metrics_path = out / "metrics.jsonl"
+    if log_path.exists() and not args.dry_run and not args.resume:
+        raise FileExistsError(f"{log_path} exists; a new run needs a new --out")
+    log = log_path.open("a", encoding="utf-8")
+
+    def say(message: str) -> None:
+        print(message, flush=True)
+        log.write(message + "\n")
+
+    from .tok_inflate import set_temporal_chunk
+
+    tok, vae = load_t4_tokenizer(
+        args.vae, args.tokenizer_ckpt, device=args.device, chunk=args.temporal_chunk
+    )
+    n_chunk = set_temporal_chunk(vae, args.temporal_chunk)
+    schedule = schedule_169()
+    assert_schedule_169(schedule)
+    grid = grid_169(gop)
+    temporal = build_temporal(
+        vae,
+        args.model_args,
+        args.ar_ckpt,
+        grid=grid,
+        i_period=gop,
+        checkpoint_blocks=True,
+        per_frame=True,
+    )
+    # the AR ckpt must cover every new parameter (r03 recipe); a silent partial
+    # load would make the rate term score with a half-random model
+    ar_report = getattr(temporal, "ar_report", None)
+    if isinstance(ar_report, dict) and (ar_report.get("missing") or ar_report.get("unexpected")):
+        raise SystemExit(f"AR ckpt mismatch: {json.dumps(ar_report)}")
+    text = prepare_text(temporal.model, null_label(temporal.model, 1))
+
+    say(
+        json.dumps(
+            {
+                "config": asdict(cfg),
+                "split": args.split,
+                "tokenizer": tok.describe(),
+                "ar": args.ar_ckpt,
+                "ar_load": ar_report,
+                "overlap": overlap,
+                "temporal_chunk": args.temporal_chunk,
+                "temporal_chunk_patched": int(n_chunk),
+            }
+        )
+    )
+
+    optimizer = torch.optim.AdamW(
+        [p for p in vae.parameters() if p.requires_grad],
+        lr=cfg.lr,
+        weight_decay=cfg.weight_decay,
+    )
+    from .tok_train import load_checkpoint, save_checkpoint
+
+    start_step = 0
+    if args.resume:
+        state = load_checkpoint(
+            Path(args.resume), vae, optimizer, load_optimizer=not args.resume_model_only
+        )
+        start_step = state["step"]
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        say(f"resumed from {args.resume} at step {start_step}")
+
+    rng = np.random.default_rng(cfg.seed)
+    sampler = ClipSampler(split, root_key="train", frames=1, seed=cfg.seed)
+    milestones = set(cfg.milestones())
+    started = time.time()
+    if torch.cuda.is_available():
+        torch.cuda.reset_peak_memory_stats()
+
+    def sample_target() -> tuple[str, int, int]:
+        clip_path, _ = sampler.sample()
+        gop_index = int(rng.integers(0, n_gops))
+        clip_start = gop_index * gop
+        target = int(rng.integers(1, gop))
+        if clip_start + target >= total_frames:
+            clip_start, target = 0, int(rng.integers(1, gop))
+        return clip_path, clip_start, target
+
+    for step in range(start_step, cfg.steps):
+        if args.max_minutes and (time.time() - started) / 60 > args.max_minutes:
+            say(f"wall guard: stopping at step {step}")
+          

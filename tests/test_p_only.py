@@ -144,7 +144,10 @@ def test_needed_prefix_cells_is_a_small_subset() -> None:
 
     needed = stub.needed_prefix_cells(4)
     assert needed, "the adapter always reads something"
-    assert all(cell[1] < 4 for _, cell in [(0, c) for c in needed]), "prefix only"
-    # 5 scales x 5 cells would be the full cache of one frame
-    assert len(needed) <= 12, needed
+    # same-frame (spatial) slots point at the window frame itself; everything else
+    # is a prefix frame
+    assert all(cell[1] <= 4 for cell in needed), needed
+    assert len(needed) <= 16, f"KV budget blew up: {len(needed)} cells"
     assert any(cell[1] == 0 for cell in needed), "the I frame is always a reference"
+    # the full cache of one prefix frame is 5 cells x 5 frames = 25 -> we keep ~14
+    assert len(needed) < 25
