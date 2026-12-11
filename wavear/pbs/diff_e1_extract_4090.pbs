@@ -5,7 +5,7 @@
 #PBS -N diffe1g
 #PBS -o /gdata1/zhaojy/exp/ProjectInfinity/logs/diffe1g.${PBS_JOBID}.out
 #PBS -e /gdata1/zhaojy/exp/ProjectInfinity/logs/diffe1g.${PBS_JOBID}.err
-#PBS -l nodes=1:gpus=4:e
+#PBS -l nodes=1:gpus=4:q
 #PBS -l walltime=02:00:00
 #PBS -r y
 
