@@ -17,6 +17,6 @@ ulimit -c 0 2>/dev/null || true
 
 # The container does not inherit this shell, so the recipe lives in run_r03.sh.
 startdocker -P /ghome/zhaojy -D /gdata1/zhaojy/ \
-  -u "--shm-size 64G -e HOME=/gdata1/zhaojy -e USER=zhaojy -e LOGNAME=zhaojy" \
+  -u "--shm-size 64G -e HOME=/gdata1/zhaojy -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True -e USER=zhaojy -e LOGNAME=zhaojy" \
   -c "env NPROC=4 STEPS=1000 MAX_MINUTES=5400 TOKENIZER_SHA=9d82e6f343911a3dc7d820e3f54317eb5ed9fecf351a359a5b7e64a26ec62c52 bash /ghome/zhaojy/tasks/Infinity/wavear/pbs/run_r03.sh" \
   bit:5000/xiongzw_py310_torch26

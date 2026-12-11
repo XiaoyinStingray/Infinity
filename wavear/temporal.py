@@ -251,7 +251,7 @@ class TemporalAdapter(nn.Module):
         max_dt: int,
         dropout: float = 0.0,
         roles: RefRoles | None = None,
-        q_chunk: int = 256,
+        q_chunk: int = 128,
     ) -> None:
         super().__init__()
         if dim % num_heads:

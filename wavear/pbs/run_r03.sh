@@ -40,6 +40,7 @@ MILESTONES="${MILESTONES:-}"
 
 # ---- capacity (PLAN §2.1-§2.4) -------------------------------------------
 ADAPTER_EVERY="${ADAPTER_EVERY:-1}"
+ADAPTER_LAYERS="${ADAPTER_LAYERS:-}"
 LORA_RANK="${LORA_RANK:-16}"
 LORA_ALPHA="${LORA_ALPHA:-32}"
 INPUT_ADAPTER="${INPUT_ADAPTER:-1}"
@@ -88,7 +89,7 @@ VERIFY_I_FRAME="${VERIFY_I_FRAME:-0}"
 {
   echo "campaign=${CAMPAIGN} run=${RUN}"
   echo "pn=${PN} frames=${FRAMES} window=${WINDOW} steps=${STEPS} start=${START_STEP:-0}"
-  echo "adapters_every=${ADAPTER_EVERY} lora=${LORA_RANK}/${LORA_ALPHA} input=${INPUT_ADAPTER} p_head=${P_HEAD}"
+  echo "adapters_every=${ADAPTER_EVERY} layers=${ADAPTER_LAYERS:-auto} lora=${LORA_RANK}/${LORA_ALPHA} input=${INPUT_ADAPTER} p_head=${P_HEAD}"
   echo "lr=${LR} lr_input=${LR_INPUT} lr_lora=${LR_LORA} warmup=${WARMUP}"
   echo "tx=${TX_WEIGHT} suffix=${SUFFIX_WEIGHT} lam_rec=${LAMBDA_REC} lam_t=${LAMBDA_TEMPORAL} ramp=${LAMBDA_RAMP} calib=${LAMBDA_CALIBRATE}"
   echo "k_tx=${K_TX} stages=${K_TX_STAGES}"
@@ -149,6 +150,7 @@ COMMON=(
 [ "${VERIFY_I_FRAME}" != "0" ] && COMMON+=(--verify-i-frame)
 [ "${LAMBDA_CALIBRATE}" != "0" ] && COMMON+=(--lambda-calibrate)
 [ "${SMALL_MODEL}" != "0" ] && COMMON+=(--random --model-type "${MODEL_TYPE}")
+[ -n "${ADAPTER_LAYERS}" ] && COMMON+=(--adapter-layers "${ADAPTER_LAYERS}")
 [ -n "${K_TX_STAGES}" ] && COMMON+=(--k-tx-stages "${K_TX_STAGES}")
 [ -n "${TOKENIZER_CKPT}" ] && COMMON+=(--tokenizer-ckpt "${TOKENIZER_CKPT}")
 [ -n "${TOKENIZER_SHA}" ] && COMMON+=(--tokenizer-sha256 "${TOKENIZER_SHA}")

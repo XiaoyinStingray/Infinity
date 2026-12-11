@@ -488,6 +488,23 @@ def sample_window(plan: IPPlan, cfg: TrainConfig, generator) -> tuple[int, ...]:
     return plan.window_at(start, width)
 
 
+def parse_layers(text: str | None) -> tuple[int, ...] | None:
+    """``"0-23"`` / ``"0,2,4"`` -> layer indices (None = use --adapter-every)."""
+    if not text:
+        return None
+    out: list[int] = []
+    for part in text.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            lo, hi = part.split("-", 1)
+            out.extend(range(int(lo), int(hi) + 1))
+        else:
+            out.append(int(part))
+    return tuple(sorted(set(out)))
+
+
 def parse_k_tx_stages(text: str | None) -> tuple[tuple[float, tuple[int, ...]], ...]:
     """``"0.3:12,10,8;0.7:8,6"`` -> ``((0.3, (12, 10, 8)), (0.7, (8, 6)))``."""
     if not text:
@@ -953,6 +970,8 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
                         help="trainable copy of the head, used on P frames only")
     parser.add_argument("--adapter-every", type=int, default=4,
                         help="one temporal adapter every N blocks (1 = all 32)")
+    parser.add_argument("--adapter-layers", default=None,
+                        help="explicit layer list, e.g. '0-23' (PLAN sec 6 OOM fallback)")
     parser.add_argument("--start-step", type=int, default=None,
                         help="resume the schedule at this step (default: ckpt step)")
     parser.add_argument("--tokenizer-ckpt", default=None,
@@ -1080,6 +1099,7 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
         checkpoint_blocks=args.checkpoint_blocks,
         per_frame=args.per_frame,
         adapter_every=args.adapter_every,
+        adapter_layers=parse_layers(args.adapter_layers),
         lora_rank=args.lora_rank,
         lora_alpha=args.lora_alpha,
         input_adapter=args.input_adapter,
