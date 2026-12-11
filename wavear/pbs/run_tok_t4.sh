@@ -49,7 +49,7 @@ ARGS=(
   --max-minutes "${MAX_MINUTES:-7000}"
   --seed "${SEED:-0}"
 )
-[ "${AR_RANDOM:-0}" = "1" ] && ARGS+=(--ar-random)
+[ "${AR_RANDOM_INIT:-0}" = "1" ] && ARGS+=(--ar-random)
 [ "${AR_BASE_ONLY:-0}" = "1" ] && ARGS+=(--ar-base-only)
 [ -n "${MODEL_TYPE:-}" ] && ARGS+=(--model-type "${MODEL_TYPE}")
 [ -n "${PN:-}" ] && ARGS+=(--pn "${PN}")

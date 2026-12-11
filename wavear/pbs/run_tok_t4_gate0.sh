@@ -14,7 +14,7 @@ source "$(dirname "$0")/tok_env.sh"
 export FORMAL=0 PERC=0 TEMPORAL_PERC=0 VAL_EVERY=0 LAMBDA_STAR=0.1
 
 echo "=== [gate0] 1) code check: ctx=1, 3 steps, random small AR"
-( export CTX=1 STEPS=3 AR_RANDOM=1 MODEL_TYPE=infinity_layer12_po2
+( export CTX=1 STEPS=3 AR_RANDOM_INIT=1 MODEL_TYPE=infinity_layer12_po2
   export OUT=${EXP}/tokenizer/_debug/t4_gate0_ctx1
   bash "$(dirname "$0")/run_tok_t4.sh" ) || echo "[gate0] ctx=1 run FAILED"
 
