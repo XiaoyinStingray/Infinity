@@ -695,7 +695,7 @@ def build_temporal(
         model = build_random_infinity(
             vae,
             model_type=model_type or "infinity_layer12_po2",
-            pn=pn or "0.06M",
+            pn=pn or model_args.get("pn", "1M"),
             bf16=True,
         )
     else:
