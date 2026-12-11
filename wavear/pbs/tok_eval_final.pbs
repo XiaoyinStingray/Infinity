@@ -1,6 +1,8 @@
 #!/bin/bash
-# Final tokenizer eval (internal 200-val + HEVC-B/UVG) on one A800 80G.
-# The 3D T=8 eval does not fit 24 GB; run this only on an A800.
+# Final tokenizer eval (internal 200-val + HEVC-B/UVG) on one 4090D 24G.
+# Measured peak at T=8 / chunk=2: 24,180 MiB on a 24 GB 3090 (barely fits);
+# A800 (1:S) nodes are saturated (G101 4/4, G103 4/4, G104 down), so this
+# runs on the 4090D pool (1:e). If it OOMs, resubmit with 1:S.
 # Submit from the repo root:
 #   ssh ghead
 #   cd /ghome/zhaojy/tasks/Infinity
@@ -12,8 +14,8 @@
 #PBS -N tokeval
 #PBS -o /gdata1/zhaojy/exp/ProjectInfinity/logs/tokeval.${PBS_JOBID}.out
 #PBS -e /gdata1/zhaojy/exp/ProjectInfinity/logs/tokeval.${PBS_JOBID}.err
-#PBS -l nodes=1:gpus=1:S
-#PBS -l walltime=04:00:00
+#PBS -l nodes=1:gpus=1:e
+#PBS -l walltime=08:00:00
 #PBS -r y
 
 cd $PBS_O_WORKDIR
