@@ -35,13 +35,15 @@ for c in ${CLIPS}; do
     d="${OUT}/${c}_k${k}"
     [ -f "${d}/meta.json" ] && { echo "skip ${c} k${k}"; continue; }
     echo "=== ${c} k_tx=${k} ==="
+    # full log per run: `tail -4` used to hide the traceback of every failure
+    mkdir -p "${OUT}/_logs"
     "${PY}" -u -m wavear.eval \
       --model-args "${REPO}/wavear/pbs/model_args_2b.json" \
       --ckpt "${CKPT}" \
       --clip "${UVG}/${c}_1920x1080_120fps_420_8bit_YUV.yuv" \
       --source-fps 120 --fps 16 --source-height 1080 --source-width 1920 \
       --height 720 --width 1280 --frames "${FRAMES}" --k-tx "${k}" --i-period 33 \
-      --pn 1M --out "${d}" "${TOK_ARGS[@]}" 2>&1 | tail -4
+      --pn 1M --out "${d}" "${TOK_ARGS[@]}" 2>&1 | tee "${OUT}/_logs/${c}_k${k}.log" | tail -4
   done
 done
 

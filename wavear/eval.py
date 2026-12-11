@@ -370,12 +370,10 @@ def decode_stream(
         # 720p peaks at ~25 GiB.  Casting the module (and the codes) makes the
         # whole decode bf16 -- half the activations, and bf16 is the precision
         # tok_train itself used.  Opt-in so fp32 stays the default/reference.
-        dec = os.environ.get("WAVEAR_TOKENIZER_DECODE_DTYPE", "").lower()
+        dec = os.environ.get("WAVEAR_TOKENIZER_DTYPE", "").lower()
         if dec in ("bf16", "bf"):
-            vae.to(torch.bfloat16)
             code_sums = [cs.to(torch.bfloat16) for cs in code_sums]
         elif dec in ("fp16", "float16", "half"):
-            vae.to(torch.float16)
             code_sums = [cs.to(torch.float16) for cs in code_sums]
         recon = tok_vae.decode(
             vae, torch.cat(code_sums, dim=2), temporal=True
@@ -489,6 +487,16 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
         amp=args.tokenizer_amp,
     )
     vae = tokenizer.vae
+    # bf16 tokenizer: the inflated 3D VAE's group_norm is not autocast-eligible,
+    # so `--tokenizer-amp bf16` still runs its activations in fp32 and a T=17
+    # 720p clip peaks at ~25 GiB (measured on a 4090D, 2026-12-11).  Casting the
+    # module itself halves encode and decode; bf16 is what tok_train used.
+    _tdt = os.environ.get("WAVEAR_TOKENIZER_DTYPE", "").lower()
+    if _tdt in ("bf16", "bf"):
+        vae.to(torch.bfloat16)
+    elif _tdt in ("fp16", "float16", "half"):
+        vae.to(torch.float16)
+    print(f"[eval] tokenizer dtype={_tdt or 'fp32'}")
     print("[eval] tokenizer: " + json.dumps(tokenizer.describe(), sort_keys=True))
     # two pieces: the frozen 2B from --model-args, then the milestone
     # (new parameters only) from --ckpt, exactly like training saves it
