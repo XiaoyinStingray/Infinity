@@ -518,18 +518,23 @@ class TemporalInfinity(nn.Module):
         forward would see (pre-adapter hidden, see walkthrough in model.py).
         """
         cache: dict = {}
-        for t in tuple(frames):
-            layout = VideoLayout.build(self.grid, self.plan, (t,))
-            dtype = codes.q_by_cell[(0, t)].dtype
-            batch = codes.q_by_cell[(0, t)].shape[0]
-            x = assemble_input(
-                layout,
-                self.dense,
-                self.cell_inputs(codes, layout, batch, dtype, "cuda"),
-                embed=self.embed,
-                sos=text.sos,
-            )
-            self.forward_from_x(x, layout, text, cache=cache)
+        # The prefix KV is detached by construction (D2: "只来自 cache，detach"), so
+        # building a graph for it is pure waste: at W=8 with a 25-frame prefix it is
+        # a second full window per step, and it also made the I frame run under grad
+        # (which the P-only guard rejects).  No grad, no graph, same numbers.
+        with torch.no_grad():
+            for t in tuple(frames):
+                layout = VideoLayout.build(self.grid, self.plan, (t,))
+                dtype = codes.q_by_cell[(0, t)].dtype
+                batch = codes.q_by_cell[(0, t)].shape[0]
+                x = assemble_input(
+                    layout,
+                    self.dense,
+                    self.cell_inputs(codes, layout, batch, dtype, "cuda"),
+                    embed=self.embed,
+                    sos=text.sos,
+                )
+                self.forward_from_x(x, layout, text, cache=cache)
         return cache
 
     def forward_window(
