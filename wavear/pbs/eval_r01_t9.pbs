@@ -1,0 +1,20 @@
+#!/bin/bash
+# r01 (2D VAE) reference at T=9 -- the like-for-like pair for a T=9 r03 gate.
+# Same clips / same k_tx / same eval code as the T3 runs; NOT comparable to the
+# published T=17 table (T is both the bpp denominator and the LPIPS frame count).
+#
+#   ssh ghead; cd /ghome/zhaojy/tasks/Infinity; qsub -q batch wavear/pbs/eval_r01_t9.pbs
+#PBS -N wavear720r01t9
+#PBS -o /gdata1/zhaojy/exp/ProjectInfinity/logs/wavear720r01t9.${PBS_JOBID}.out
+#PBS -e /gdata1/zhaojy/exp/ProjectInfinity/logs/wavear720r01t9.${PBS_JOBID}.err
+#PBS -l nodes=1:gpus=1:e
+#PBS -l walltime=2:00:00
+#PBS -r y
+
+cd $PBS_O_WORKDIR
+ulimit -c 0 2>/dev/null || true
+
+startdocker -P /ghome/zhaojy -D /gdata1/zhaojy/ \
+  -u "--shm-size 32G -e HOME=/gdata1/zhaojy -e USER=zhaojy -e LOGNAME=zhaojy -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True" \
+  -c "bash /ghome/zhaojy/tasks/Infinity/wavear/pbs/eval_r01_t9.sh" \
+  bit:5000/xiongzw_py310_torch26
