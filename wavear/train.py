@@ -30,6 +30,7 @@ import math
 import os
 import time
 from dataclasses import asdict, dataclass
+from contextlib import nullcontext
 from typing import Callable, Iterable
 
 import torch
@@ -71,6 +72,7 @@ class TrainConfig:
     cosine: bool = True
     lr_input: float = 0.0  # input adapter / P head copy; 0 -> use lr
     lr_lora: float = 0.0  # LoRA packs; 0 -> use lr
+    offload_saved: bool = False  # keep autograd saved tensors in host RAM
     k_tx_stages: tuple[tuple[float, tuple[int, ...]], ...] = ()  # (until_fraction, choices)
 
     def __post_init__(self) -> None:
@@ -683,12 +685,23 @@ def run(
 
         prefix = tuple(range(0, window[0])) if window[0] > 0 else ()
         fwd_started = time.time()
-        if forward_call is not None:
-            logits, layout = forward_call(step_codes, step_text, window=window, prefix=prefix)
-        else:
-            logits, _hidden, layout = module.forward_window(
-                step_codes, step_text, frames=window, prefix=prefix
-            )
+        # The window's checkpointed block boundaries are ~23 GiB on the card at
+        # W=8 x 32 blocks; save_on_cpu keeps those tensors in host RAM and copies
+        # them back during backward.  Same math, ~1-2 s of PCIe per step.
+        offload = (
+            torch.autograd.graph.save_on_cpu(pin_memory=True)
+            if cfg.offload_saved and torch.cuda.is_available()
+            else nullcontext()
+        )
+        with offload:
+            if forward_call is not None:
+                logits, layout = forward_call(
+                    step_codes, step_text, window=window, prefix=prefix
+                )
+            else:
+                logits, _hidden, layout = module.forward_window(
+                    step_codes, step_text, frames=window, prefix=prefix
+                )
         fwd_s = time.time() - fwd_started
         bits = gather_targets(step_codes.bits_by_cell, cells_of(layout))
         if checks and step == 0:
@@ -962,6 +975,8 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
                         help="lr of the input adapter / P head copy (0 -> --lr)")
     parser.add_argument("--lr-lora", type=float, default=0.0,
                         help="lr of the LoRA packs (0 -> --lr)")
+    parser.add_argument("--offload-saved", action="store_true",
+                        help="keep autograd saved tensors in host RAM (32 adapters on 80G)")
     parser.add_argument("--lora-rank", type=int, default=0, help="0 = no LoRA")
     parser.add_argument("--lora-alpha", type=int, default=32)
     parser.add_argument("--input-adapter", action="store_true",
@@ -1239,6 +1254,7 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
         lambda_calibrate=args.lambda_calibrate,
         lr_input=args.lr_input,
         lr_lora=args.lr_lora,
+        offload_saved=args.offload_saved,
         warmup=args.warmup,
         cosine=not args.no_cosine,
         k_tx_stages=k_tx_stages,
