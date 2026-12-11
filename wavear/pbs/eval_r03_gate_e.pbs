@@ -1,0 +1,28 @@
+#!/bin/bash
+# r03 R-D gate on a 4090D (1:e, 24 GiB).
+# Owner 2026-12-11: evals go on 4090s -- training is the slow part and a gate is
+# not latency-critical.  The A800 (1:S) copy is dropped, so two jobs can never
+# write the same eval_ckpt<step>/ directory.
+#
+# Submit only AFTER exp/ar/v1_720p_r03/r01/ckpt_step<STEP>.pth exists:
+#   ssh ghead; cd /ghome/zhaojy/tasks/Infinity
+#   qsub -q batch -v STEP=250 wavear/pbs/eval_r03_gate_e.pbs
+#PBS -N wavear720r03gate
+#PBS -o /gdata1/zhaojy/exp/ProjectInfinity/logs/wavear720r03gate.${PBS_JOBID}.out
+#PBS -e /gdata1/zhaojy/exp/ProjectInfinity/logs/wavear720r03gate.${PBS_JOBID}.err
+#PBS -l nodes=1:gpus=1:e
+#PBS -l walltime=3:00:00
+#PBS -r y
+
+cd $PBS_O_WORKDIR
+ulimit -c 0 2>/dev/null || true
+
+# PBS exports -v variables into this shell; startdocker does not, so they are
+# baked into the -c string (values here are space-free by construction).
+STEP="${STEP:-250}"
+TAG="ckpt${STEP}"
+
+startdocker -P /ghome/zhaojy -D /gdata1/zhaojy/ \
+  -u "--shm-size 32G -e HOME=/gdata1/zhaojy -e USER=zhaojy -e LOGNAME=zhaojy" \
+  -c "env STEP=${STEP} TAG=${TAG} bash /ghome/zhaojy/tasks/Infinity/wavear/pbs/eval_r03_gate.sh" \
+  bit:5000/xiongzw_py310_torch26
