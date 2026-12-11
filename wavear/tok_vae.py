@@ -443,9 +443,18 @@ def encode_clip(
     *,
     temporal: bool,
     chunk: int = 2,
+    autocast_dtype: torch.dtype | None = None,
 ) -> tuple[ClipCodes, torch.Tensor]:
-    """Encode + quantize a whole clip in one call (single GOP, no reset)."""
-    latents = encode_latents(vae, frames, temporal=temporal, chunk=chunk)
+    """Encode + quantize a whole clip in one call (single GOP, no reset).
+
+    ``autocast_dtype`` matters for memory: a 33-frame 720p clip in fp32 needs a
+    14.5 GiB ``torch.cat`` inside the 3D conv and OOMs on 80 GiB.  ``tok_train``
+    runs with ``amp=bf16``, so bf16 is the tokenizer's own precision, not a
+    downgrade.
+    """
+    latents = encode_latents(
+        vae, frames, temporal=temporal, chunk=chunk, autocast_dtype=autocast_dtype
+    )
     codes, _ = quantize_latents(vae, latents, schedule)
     return codes, latents
 

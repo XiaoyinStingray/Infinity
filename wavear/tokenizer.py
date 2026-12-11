@@ -44,7 +44,16 @@ class Tokenizer:
     ckpt: str | None = None
     sha256: str | None = None
     chunk: int = 2
+    amp: str = "bf16"  # matches tok_train's amp; fp32 costs ~2x encoder memory
     extra: dict = field(default_factory=dict)
+
+    @property
+    def amp_dtype(self):
+        if self.amp == "bf16":
+            return torch.bfloat16
+        if self.amp == "fp32":
+            return None
+        raise ValueError(f"amp must be bf16/fp32, got {self.amp!r}")
 
     def encode(self, pixels_btchw: torch.Tensor, schedule) -> ClipCodes:
         """``(B,T,3,H,W)`` in [-1,1] -> :class:`ClipCodes` (per-frame quantizer)."""
@@ -55,14 +64,16 @@ class Tokenizer:
         frames = tok_vae.to_bcthw(pixels_btchw)
         with torch.no_grad():
             codes, _ = tok_vae.encode_clip(
-                self.vae, frames, schedule, temporal=self.temporal, chunk=self.chunk
+                self.vae, frames, schedule, temporal=self.temporal,
+                chunk=self.chunk, autocast_dtype=self.amp_dtype,
             )
         return codes
 
     def decode(self, codes_summed: torch.Tensor) -> torch.Tensor:
         """``(B,d,T,h,w)`` code-sum -> ``(B,3,T,H,W)`` in [-1,1]."""
         return tok_vae.decode(
-            self.vae, codes_summed, temporal=self.temporal, chunk=self.chunk
+            self.vae, codes_summed, temporal=self.temporal,
+            autocast_dtype=self.amp_dtype,
         )
 
     def describe(self) -> dict:
@@ -72,6 +83,7 @@ class Tokenizer:
             "tokenizer_sha256": self.sha256,
             "tokenizer_temporal": bool(self.temporal),
             "tokenizer_chunk": int(self.chunk),
+            "tokenizer_amp": self.amp,
             **self.extra,
         }
 
@@ -104,6 +116,7 @@ def load_tokenizer(
     chunk: int = 2,
     device: str = "cuda",
     require_sha256: str | None = None,
+    amp: str = "bf16",
 ) -> Tokenizer:
     """Load the frozen tokenizer (``ckpt=None`` -> the stock 2D VAE)."""
     if not ckpt:
@@ -112,7 +125,7 @@ def load_tokenizer(
         vae = load_vae(vae_path, vae_type)
         vae.eval()
         vae.requires_grad_(False)
-        return Tokenizer(vae=vae, temporal=False, kind="2d", chunk=chunk)
+        return Tokenizer(vae=vae, temporal=False, kind="2d", chunk=chunk, amp=amp)
 
     if not os.path.exists(ckpt):
         raise FileNotFoundError(f"tokenizer checkpoint not found: {ckpt}")
@@ -146,6 +159,7 @@ def load_tokenizer(
         ckpt=ckpt,
         sha256=digest,
         chunk=chunk,
+        amp=amp,
         extra={
             "inflate": inflate.as_dict(),
             "temporal_chunk_patched": int(n_chunk),

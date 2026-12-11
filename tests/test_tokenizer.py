@@ -30,3 +30,12 @@ def test_describe_records_the_pin() -> None:
     assert info["tokenizer_ckpt"] == "/x/ckpt.pth"
     assert info["tokenizer_sha256"] == "abc"
     assert info["tokenizer_temporal"] is True
+
+
+def test_amp_maps_to_the_tokenizer_training_precision() -> None:
+    tok = Tokenizer(vae=torch.nn.Identity(), temporal=True, kind="t3", amp="bf16")
+    assert tok.amp_dtype is torch.bfloat16
+    assert tok.describe()["tokenizer_amp"] == "bf16"
+    assert Tokenizer(vae=torch.nn.Identity(), temporal=False, amp="fp32").amp_dtype is None
+    with pytest.raises(ValueError):
+        Tokenizer(vae=torch.nn.Identity(), amp="fp16").amp_dtype

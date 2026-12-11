@@ -444,6 +444,9 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
                         help="pinned digest; a mismatch refuses to run")
     parser.add_argument("--temporal-chunk", type=int, default=2,
                         help="temporal chunk of the inflated 3D Conv (cuDNN workspace)")
+    parser.add_argument("--tokenizer-amp", choices=("bf16", "fp32"), default="bf16",
+                        help="tokenizer autocast; bf16 is tok_train's own precision "
+                             "and ~2x cheaper on the 33-frame encoder")
     parser.add_argument("--decode-only", action="store_true",
                         help="skip the encoder; decode the existing --out/stream.war2")
     args = parser.parse_args(argv)
@@ -464,6 +467,7 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
         chunk=args.temporal_chunk,
         device="cuda",
         require_sha256=args.tokenizer_sha256,
+        amp=args.tokenizer_amp,
     )
     vae = tokenizer.vae
     print("[eval] tokenizer: " + json.dumps(tokenizer.describe(), sort_keys=True))

@@ -961,6 +961,9 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
                         help="pinned digest; a mismatch refuses to run")
     parser.add_argument("--temporal-chunk", type=int, default=2,
                         help="temporal chunk of the inflated 3D Conv (cuDNN workspace)")
+    parser.add_argument("--tokenizer-amp", choices=("bf16", "fp32"), default="bf16",
+                        help="tokenizer autocast; bf16 is tok_train's own precision "
+                             "and ~2x cheaper on the 33-frame encoder")
     parser.add_argument("--verify-i-frame", action="store_true",
                         help="perturb the P-only modules and require a bit-identical I frame")
     parser.add_argument("--no-replace", action="store_true",
@@ -1033,6 +1036,7 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
         chunk=args.temporal_chunk,
         device="cuda",
         require_sha256=args.tokenizer_sha256,
+        amp=args.tokenizer_amp,
     )
     vae = tokenizer.vae
     if is_main:
@@ -1084,9 +1088,10 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
     # one decisive line: the trunk size tells a 2B from a random 152M at a glance
     # (the first Gate-1 silently ran the small model because of a $RANDOM clash)
     trunk_params = sum(p.numel() for p in model.parameters())
+    _actual_type = args.model_type if args.random else model_args.get("model_type", "")
     print(
         f"[train] trunk: {trunk_params:,} params "
-        f"random={bool(args.random)} model_type={args.model_type}"
+        f"random={bool(args.random)} model_type={_actual_type}"
     )
     print(f"[train] new params: {sum(p.numel() for p in module.parameters() if p.requires_grad):,}")
     _report = {}
