@@ -498,28 +498,17 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
         vae.to(torch.float16)
     print(f"[eval] tokenizer dtype={_tdt or 'fp32'}")
     print("[eval] tokenizer: " + json.dumps(tokenizer.describe(), sort_keys=True))
-    # two pieces: the frozen 2B from --model-args, then the milestone
-    # (new parameters only) from --ckpt, exactly like training saves it
-    model = load_infinity_checkpoint(
-        vae, model_args["model_path"], model_type=model_args.get("model_type", "infinity_2b"),
-        pn=pn, bf16=bool(model_args.get("bf16", 1)),
-    )
-    # the tokenizer is per-frame: every scale entry must carry t=1
+    # The tokenizer is per-frame: every scale entry must carry t=1.
     schedule = tok_vae.schedule_for(ratio, num_scales, pn) if args.h_div_w is not None         else tok_vae.schedule_169(num_scales)
     grid = tok_vae.grid_for(args.frames, ratio, num_scales, pn) if args.h_div_w is not None         else tok_vae.grid_169(args.frames, num_scales=num_scales)
-    temporal = TemporalInfinity(
-        model, grid=grid,
-        plan=IPPlan(frames=grid.frames, num_scales=grid.num_scales,
-                    k_tx=args.k_tx, i_period=args.i_period),
-    ).to("cuda")
-    if args.ckpt:
-        from .infinity_trunk import load_new_parameters
-
-        report = load_new_parameters(temporal, args.ckpt)
-        print(f"[eval] milestone {args.ckpt}: {report}")
-
     plan = gop_plan(grid, args.k_tx, i_period=args.i_period)
     header = header_for(grid, plan, args.height, args.width, i_period=args.i_period)
+
+    # Encode BEFORE the AR model is loaded.  The 3D VAE's group_norm allocates a
+    # full-resolution fp32 feature map (17x128x720x1280 = 7.47 GiB at T=17 720p),
+    # so the encoder peak is what decides whether a 24 GiB card can evaluate at
+    # all.  The 2B (~4.5 GiB) is not needed until decode, and holding it here is
+    # the difference between 20.4 GiB (fits) and 25 GiB (OOM).
     if args.decode_only:
         with open(os.path.join(args.out, "stream.war2"), "rb") as handle:
             stream = Bitstream.from_bytes(handle.read())
@@ -534,6 +523,25 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
         )
         codes = tokenizer.encode(frames.cuda(), schedule)
         stream = encode_stream(codes, plan, header)
+        del codes, frames
+        torch.cuda.empty_cache()
+
+    # Two pieces: the frozen 2B from --model-args, then the milestone (new
+    # parameters only) from --ckpt, exactly like training saves it.
+    model = load_infinity_checkpoint(
+        vae, model_args["model_path"], model_type=model_args.get("model_type", "infinity_2b"),
+        pn=pn, bf16=bool(model_args.get("bf16", 1)),
+    )
+    temporal = TemporalInfinity(
+        model, grid=grid,
+        plan=IPPlan(frames=grid.frames, num_scales=grid.num_scales,
+                    k_tx=args.k_tx, i_period=args.i_period),
+    ).to("cuda")
+    if args.ckpt:
+        from .infinity_trunk import load_new_parameters
+
+        report = load_new_parameters(temporal, args.ckpt)
+        print(f"[eval] milestone {args.ckpt}: {report}")
 
     text = prepare_text(model, null_label(model, 1))
     result = decode_stream(
