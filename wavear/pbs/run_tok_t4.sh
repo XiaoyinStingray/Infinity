@@ -50,6 +50,7 @@ ARGS=(
   --seed "${SEED:-0}"
 )
 [ "${AR_RANDOM:-0}" = "1" ] && ARGS+=(--ar-random)
+[ "${AR_BASE_ONLY:-0}" = "1" ] && ARGS+=(--ar-base-only)
 [ -n "${MODEL_TYPE:-}" ] && ARGS+=(--model-type "${MODEL_TYPE}")
 [ -n "${PN:-}" ] && ARGS+=(--pn "${PN}")
 if [ "${FORMAL}" = "1" ]; then

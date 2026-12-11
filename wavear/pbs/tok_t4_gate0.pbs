@@ -1,0 +1,19 @@
+#!/bin/bash
+# T4 Gate-0 + memory probe: 1x A800, one hour ceiling (AGENTS 7.1).
+# Submit from the repo root (owner approved 2026-12-11):
+#   qsub -q batch wavear/pbs/tok_t4_gate0.pbs
+#PBS -N tokt4gate0
+#PBS -o /gdata1/zhaojy/exp/ProjectInfinity/logs/tokt4gate0.${PBS_JOBID}.out
+#PBS -e /gdata1/zhaojy/exp/ProjectInfinity/logs/tokt4gate0.${PBS_JOBID}.err
+#PBS -l nodes=1:gpus=1:S
+#PBS -l walltime=01:00:00
+#PBS -r y
+
+cd $PBS_O_WORKDIR
+ulimit -c 0 2>/dev/null || true
+mkdir -p /gdata1/zhaojy/exp/ProjectInfinity/logs
+
+startdocker -P /ghome/zhaojy -D /gdata1/zhaojy/ \
+  -u "--shm-size 32G -e HOME=/gdata1/zhaojy -e USER=zhaojy -e LOGNAME=zhaojy -e TORCH_EXTENSIONS_DIR=/gdata1/zhaojy/.cache/torch_extensions" \
+  -c "bash $PBS_O_WORKDIR/wavear/pbs/run_tok_t4_gate0.sh" \
+  bit:5000/xiongzw_py310_torch26

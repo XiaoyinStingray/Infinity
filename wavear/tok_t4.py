@@ -674,6 +674,7 @@ def build_temporal(
     ar_ckpt: str | None,
     *,
     random_init: bool = False,
+    base_only: bool = False,
     model_type: str | None = None,
     pn: str | None = None,
     grid: Grid,
@@ -699,7 +700,7 @@ def build_temporal(
             bf16=True,
         )
     else:
-        if not ar_ckpt:
+        if not ar_ckpt and not base_only:
             raise ValueError("build_temporal needs an AR checkpoint (or random_init)")
         model = load_infinity_checkpoint(
             vae,
@@ -723,11 +724,13 @@ def build_temporal(
         per_frame=per_frame,
         checkpoint_blocks=checkpoint_blocks,
     )
-    report = (
-        {"random_init": True}
-        if not ar_ckpt
-        else load_new_parameters(temporal, ar_ckpt)
-    )
+    if base_only:
+        # memory probe only: real 2B trunk, r03 adapters stay at their init
+        report = {"base_only": True}
+    elif not ar_ckpt:
+        report = {"random_init": True}
+    else:
+        report = load_new_parameters(temporal, ar_ckpt)
     # ``Infinity(vae_local=vae)`` keeps the tokenizer as a submodule, so freezing
     # the AR also freezes the shared VAE: re-open exactly the encoder (T4 trains
     # E + Q; the decoder stays frozen).
@@ -755,6 +758,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--ar-ckpt", default=None, help="AR v0 (r03) milestone checkpoint")
     parser.add_argument("--ar-random", action="store_true",
                         help="Gate-0: random trunk of the same module tree, no AR ckpt")
+    parser.add_argument("--ar-base-only", action="store_true",
+                        help="memory probe: real 2B trunk, r03 adapters uninitialised")
     parser.add_argument("--model-type", default=None, help="override model_args model_type")
     parser.add_argument("--pn", default=None, help="override pn (Gate-0 small model)")
     parser.add_argument("--split", required=True, help="frozen progvc720_split.json")
@@ -825,7 +830,7 @@ def main(argv: Iterable[str] | None = None) -> int:
         seed=args.seed,
     )
     cfg.weights().check()
-    if not args.ar_ckpt and not args.ar_random:
+    if not args.ar_ckpt and not (args.ar_random or args.ar_base_only):
         raise SystemExit("give --ar-ckpt (AR v0) or --ar-random (Gate 0 only)")
     if args.formal and cfg.perc <= 0:
         raise SystemExit(
@@ -873,6 +878,7 @@ def main(argv: Iterable[str] | None = None) -> int:
         per_frame=True,
         encoder_trainable=True,
         random_init=args.ar_random,
+        base_only=args.ar_base_only,
         model_type=args.model_type,
         pn=args.pn,
     )
