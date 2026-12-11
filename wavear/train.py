@@ -642,6 +642,17 @@ def run(
             return warm * (0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * progress)))
 
         scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, _lr_lambda)
+    def _mem(tag: str, step: int) -> None:
+        if not os.environ.get("WAVEAR_MEM_DEBUG"):
+            return
+        if torch.cuda.is_available():
+            print(
+                f"[memdbg] s{step} {tag}: alloc={torch.cuda.memory_allocated()/2**30:.1f} "
+                f"reserved={torch.cuda.memory_reserved()/2**30:.1f} "
+                f"peak={torch.cuda.max_memory_allocated()/2**30:.1f} GiB",
+                flush=True,
+            )
+
     kv_tokens = count_kv_tokens(grid, plan, cfg.geometry)
     history: list[dict] = []
     wall_started = time.time()
@@ -652,9 +663,11 @@ def run(
         # per-step.  Reusing one TextCtx would fail on the second backward as
         # soon as the text projections are trainable (Gate-0 unfreeze).
         step_text = text() if callable(text) else text
+        _mem("loop-start", step)
         data_started = time.time()
         step_codes = codes() if callable(codes) else codes
         data_s = time.time() - data_started
+        _mem("encoded", step)
 
         # I-frame contribution: it lives outside the P-only window, and the
         # codec bpp must include it (PLAN/INTERFACES §5).  One extra I-frame
@@ -703,6 +716,7 @@ def run(
                     step_codes, step_text, frames=window, prefix=prefix
                 )
         fwd_s = time.time() - fwd_started
+        _mem("forward", step)
         bits = gather_targets(step_codes.bits_by_cell, cells_of(layout))
         if checks and step == 0:
             assert_first_batch(logits, bits, layout)
@@ -799,8 +813,10 @@ def run(
 
         optimizer.zero_grad(set_to_none=True)
         loss.backward()
+        _mem("backward", step)
         grad_norm = torch.nn.utils.clip_grad_norm_(params, cfg.grad_clip)
         optimizer.step()
+        _mem("opt-step", step)
         if scheduler is not None:
             scheduler.step()
 
