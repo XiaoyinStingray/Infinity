@@ -1,0 +1,27 @@
+#!/bin/bash
+# r03 Gate-1, single-GPU edition (AGENTS §7.1 step 3).
+#
+# Why 1 GPU: 4xA800 (4:Q) never has four free cards, and the two numbers this
+# gate exists for are identical on one card -- DDP replicates, it does not shard.
+#   * 2B load with missing=0 / unexpected=0
+#   * peak GiB with 32 adapters + P-only LoRA + input adapter + head   <-- the OOM risk
+#   * s/step, and whether the T3 (3D) encoder can encode the 33-frame 720p clip
+#     at once (it has no temporal cache API; this is the real encode cost)
+# DDP behaviour was already covered by Gate 0 (2 ranks, random 152M); the 4-rank
+# path is checked in the first two steps of the formal run, which we watch.
+#
+#   ssh ghead; cd /ghome/zhaojy/tasks/Infinity; qsub -q batch wavear/pbs/train_gate1_r03_1gpu.pbs
+#PBS -N wavear720r03g1s
+#PBS -o /gdata1/zhaojy/exp/ProjectInfinity/logs/wavear720r03g1s.${PBS_JOBID}.out
+#PBS -e /gdata1/zhaojy/exp/ProjectInfinity/logs/wavear720r03g1s.${PBS_JOBID}.err
+#PBS -l nodes=1:gpus=1:S
+#PBS -l walltime=1:00:00
+#PBS -r y
+
+cd $PBS_O_WORKDIR
+ulimit -c 0 2>/dev/null || true
+
+startdocker -P /ghome/zhaojy -D /gdata1/zhaojy/ \
+  -u "--shm-size 64G -e HOME=/gdata1/zhaojy -e USER=zhaojy -e LOGNAME=zhaojy" \
+  -c "env NPROC=1 CAMPAIGN=_debug RUN=r03_gate1s STEPS=2 MAX_MINUTES=40 VAL_CLIPS=0 VAL_EVERY=0 VERIFY_I_FRAME=1 TOKENIZER_SHA=9d82e6f343911a3dc7d820e3f54317eb5ed9fecf351a359a5b7e64a26ec62c52 bash /ghome/zhaojy/tasks/Infinity/wavear/pbs/run_r03.sh" \
+  bit:5000/xiongzw_py310_torch26
