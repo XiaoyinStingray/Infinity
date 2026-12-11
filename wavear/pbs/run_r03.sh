@@ -44,6 +44,7 @@ MILESTONES="${MILESTONES:-}"
 ADAPTER_EVERY="${ADAPTER_EVERY:-1}"
 ADAPTER_LAYERS="${ADAPTER_LAYERS:-}"
 OFFLOAD_SAVED="${OFFLOAD_SAVED:-1}"
+CKPT_MODE="${CKPT_MODE:-frames}"   # frames | blocks
 LORA_RANK="${LORA_RANK:-16}"
 LORA_ALPHA="${LORA_ALPHA:-32}"
 INPUT_ADAPTER="${INPUT_ADAPTER:-1}"
@@ -92,7 +93,7 @@ VERIFY_I_FRAME="${VERIFY_I_FRAME:-0}"
 {
   echo "campaign=${CAMPAIGN} run=${RUN}"
   echo "pn=${PN} frames=${FRAMES} window=${WINDOW} steps=${STEPS} start=${START_STEP:-0}"
-  echo "adapters_every=${ADAPTER_EVERY} layers=${ADAPTER_LAYERS:-auto} offload=${OFFLOAD_SAVED} lora=${LORA_RANK}/${LORA_ALPHA} input=${INPUT_ADAPTER} p_head=${P_HEAD}"
+  echo "adapters_every=${ADAPTER_EVERY} layers=${ADAPTER_LAYERS:-auto} offload=${OFFLOAD_SAVED} ckpt=${CKPT_MODE} lora=${LORA_RANK}/${LORA_ALPHA} input=${INPUT_ADAPTER} p_head=${P_HEAD}"
   echo "lr=${LR} lr_input=${LR_INPUT} lr_lora=${LR_LORA} warmup=${WARMUP}"
   echo "tx=${TX_WEIGHT} suffix=${SUFFIX_WEIGHT} lam_rec=${LAMBDA_REC} lam_t=${LAMBDA_TEMPORAL} ramp=${LAMBDA_RAMP} calib=${LAMBDA_CALIBRATE}"
   echo "k_tx=${K_TX} stages=${K_TX_STAGES}"
@@ -141,8 +142,6 @@ COMMON=(
   --val-k-tx "${VAL_K_TX}"
   --val-decode-clips "${VAL_DECODE_CLIPS}"
   --max-minutes "${MAX_MINUTES}"
-  --checkpoint-blocks
-  --per-frame
   --out "${RUN_DIR}"
   --model-args-file "${MODEL_ARGS_FILE}"
 )
@@ -158,6 +157,12 @@ COMMON=(
 [ -n "${K_TX_STAGES}" ] && COMMON+=(--k-tx-stages "${K_TX_STAGES}")
 [ -n "${TOKENIZER_CKPT}" ] && COMMON+=(--tokenizer-ckpt "${TOKENIZER_CKPT}")
 [ -n "${TOKENIZER_SHA}" ] && COMMON+=(--tokenizer-sha256 "${TOKENIZER_SHA}")
+if [ "${CKPT_MODE}" = "blocks" ]; then
+  COMMON+=(--checkpoint-blocks)
+else
+  COMMON+=(--checkpoint-frames)
+fi
+COMMON+=(--per-frame)
 [ -n "${MILESTONES}" ] && COMMON+=(--milestones "${MILESTONES}")
 [ -n "${START_STEP}" ] && COMMON+=(--start-step "${START_STEP}")
 [ -n "${RESUME}" ] && COMMON+=(--resume "${RESUME}")

@@ -246,6 +246,7 @@ class TemporalInfinity(nn.Module):
         adapter_layers: tuple[int, ...] | None = None,
         adapter_every: int = 4,
         checkpoint_blocks: bool = False,
+        checkpoint_frames: bool = False,
         per_frame: bool = False,
         lora_rank: int = 0,
         lora_alpha: int = 32,
@@ -275,6 +276,10 @@ class TemporalInfinity(nn.Module):
             raise ValueError("at least one adapter layer is required")
         self.bf16 = bool(getattr(model, "_wavear_bf16", False))
         self.checkpoint_blocks = checkpoint_blocks
+        # Frame-level checkpointing keeps only each frame's input (~90 MB) instead
+        # of all 32 block inputs (~2.9 GB/frame).  With W=8 that is 23 GB -> 0.7 GB;
+        # the backward recomputes one frame at a time.
+        self.checkpoint_frames = checkpoint_frames
         self._block_index = {id(b): i for i, b in enumerate(model.unregistered_blocks)}
         #: run a window frame by frame (720p needs it: a fused 87k-token
         #: sequence makes uncompiled flex_attention materialise its scores)
@@ -584,6 +589,7 @@ class TemporalInfinity(nn.Module):
         capture_detach: bool = True,
         capture: bool = True,
         p_frame: bool | None = None,
+        checkpoint_blocks: bool | None = None,
     ):
         """Block loop for an already assembled sequence (shared by both paths)."""
         if p_frame is None:
@@ -622,6 +628,7 @@ class TemporalInfinity(nn.Module):
         ca_kv = text.ca_kv
 
         _stats: dict = {}
+        _ckpt_blocks = self.checkpoint_blocks if checkpoint_blocks is None else checkpoint_blocks
         with lora_enabled(self.lora.values(), p_frame):
             with self.autocast():
                 h = run_blocks(
@@ -641,7 +648,7 @@ class TemporalInfinity(nn.Module):
                         layer=self._layer_of(block),
                         checkpoint_blocks=self.checkpoint_blocks,
                     ),
-                    checkpoint_blocks=self.checkpoint_blocks,
+                    checkpoint_blocks=_ckpt_blocks,
                     stats=_stats,
                 )
         if os.environ.get("WAVEAR_MEM_DEBUG"):
@@ -699,9 +706,20 @@ class TemporalInfinity(nn.Module):
                 embed=self.embed,
                 sos=text.sos,
             )
-            logits_t, hidden, _ = self.forward_from_x(
-                x, frame_layout, text, cache=frame_cache, capture_detach=False
-            )
+            if self.checkpoint_frames and torch.is_grad_enabled() and x.requires_grad:
+                def _one_frame(x_, layout_, cache_):
+                    return self.forward_from_x(
+                        x_, layout_, text, cache=cache_, capture_detach=False,
+                        checkpoint_blocks=False,
+                    )
+
+                logits_t, hidden, _ = torch.utils.checkpoint.checkpoint(
+                    _one_frame, x, frame_layout, frame_cache, use_reentrant=False
+                )
+            else:
+                logits_t, hidden, _ = self.forward_from_x(
+                    x, frame_layout, text, cache=frame_cache, capture_detach=False
+                )
             # publish this frame's hidden (with graph) for the later frames
             if cache is not None:
                 for layer, bucket in frame_cache.items():
