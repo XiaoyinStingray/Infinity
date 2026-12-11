@@ -495,6 +495,19 @@ class TemporalInfinity(nn.Module):
         return index
 
     @torch.no_grad()
+    def needed_prefix_cells(self, first_t: int) -> set[Cell]:
+        """Cells of a *prefix* frame that the window's first frame actually reads.
+
+        The adapter's KV budget is 6-10 cells per query cell, so only a handful of
+        prefix cells are ever referenced (plus the I frame).  Caching every cell of
+        every prefix frame cost ~17 GiB at 16 adapter layers and OOM'd Gate-1.
+        """
+        out: set[Cell] = set()
+        for k in range(self.grid.num_scales):
+            for slot in ref_slots(self.grid, self.plan, (k, first_t), geometry=self.geometry):
+                out.add(slot.cell)
+        return out
+
     def build_prefix_cache(self, codes: ClipCodes, text: TextCtx, frames) -> dict:
         """Run the frames before the window and cache their layer-l hidden.
 
@@ -536,6 +549,12 @@ class TemporalInfinity(nn.Module):
         layout = VideoLayout.build(self.grid, self.plan, frames)
         if cache is None and prefix:
             cache = self.build_prefix_cache(codes, text, prefix)
+            # keep only the cells this window can read (the I frame + the handful
+            # of KV cells); everything else is ~15 GiB of dead tensors
+            keep = self.needed_prefix_cells(layout.frames[0])
+            for bucket in cache.values():
+                for cell in [c for c in bucket if c not in keep]:
+                    del bucket[cell]
         if per_frame is None:
             per_frame = self.per_frame
         if per_frame:

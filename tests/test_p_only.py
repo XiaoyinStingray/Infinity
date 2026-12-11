@@ -130,3 +130,21 @@ def test_p_head_gradients_flow_only_through_the_copy() -> None:
     stub._logits(torch.randn(1, 3, 8), torch.zeros(1, 4), p_frame=True).sum().backward()
     assert stub.p_head.weight.grad is not None
     assert stub.p_head.weight.grad.abs().sum() > 0
+
+
+def test_needed_prefix_cells_is_a_small_subset() -> None:
+    """The window reads the I frame + a few KV cells, not every prefix cell."""
+    from wavear.grid import Grid, Scale
+
+    grid = Grid(scales=tuple(Scale(i, i + 2, i + 2) for i in range(5)), frames=8)
+    plan = IPPlan(frames=8, num_scales=grid.num_scales, k_tx=2)
+    stub = TemporalInfinity.__new__(TemporalInfinity)
+    nn.Module.__init__(stub)
+    stub.grid, stub.plan, stub.geometry = grid, plan, "ben"
+
+    needed = stub.needed_prefix_cells(4)
+    assert needed, "the adapter always reads something"
+    assert all(cell[1] < 4 for _, cell in [(0, c) for c in needed]), "prefix only"
+    # 5 scales x 5 cells would be the full cache of one frame
+    assert len(needed) <= 12, needed
+    assert any(cell[1] == 0 for cell in needed), "the I frame is always a reference"

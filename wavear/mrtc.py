@@ -6,8 +6,9 @@ MRTC (Eq 4–8 of the reference paper):
 * teacher-force the frozen AR, take the omitted suffix as **hard top-1**
   (Eq 5, no gradient);
 * ``R_tok`` is the cumulative ideal code length of the transmitted prefix;
-* ``λ_k = C λ* / prefix_tokens(k_tx)`` (Eq 7), with the video extension
-  ``prefix_tokens = I full + P k < k_tx`` (DESIGN_REPLY §4);
+* ``λ_k = C λ* / N_t(k_tx)`` (Eq 7), with ``N_t`` the **target frame's** prefix
+  token count (PLAN_MRTC §4: the same-prefix denominator of Eq 6/7; the old
+  clip-level count mixed in the constant I-frame bits);
 * ``L = L_dist + λ_k R_tok`` (Eq 8).
 
 Training shape (DESIGN_REPLY §3): one target frame per step.  Past frames are
@@ -44,14 +45,13 @@ class PrefixPlan:
 
     Two token counts matter and are different on purpose:
 
-    * :meth:`tx_tokens` is the **clip-level** count used by ``λ_k`` (I full +
-      P ``k < k_tx``, DESIGN_REPLY §4);
-    * :meth:`target_tx_tokens` is the sampled target frame's count (the
-      denominator of that step's mean NLL).
+    * :meth:`tx_tokens` is the **clip-level** count (I full + P ``k < k_tx``),
+      used for reporting / bpp accounting;
+    * :meth:`target_tx_tokens` is one frame's count and is the **only**
+      denominator ``λ_k`` uses (PLAN_MRTC §4).
 
-    ``λ*`` is calibrated against the same per-target ``R_tok`` definition, so
-    the absolute scale difference is absorbed there; the k-schedule is fixed
-    by :meth:`tx_tokens`.
+    Every P frame has the same ``target_tx_tokens``, so the λ table is still a
+    function of ``k_tx`` alone; the clip-level count is reported, not used.
     """
 
     grid: Grid
@@ -371,17 +371,34 @@ class MrtcObjective:
         weights: MrtcWeights,
         latent_target: torch.Tensor | None = None,
         lambda_override: float | None = None,
+        frame_offset: int | None = None,
+        temporal_pairs: str = "all",
     ) -> MrtcTerms:
+        """One MRTC step on ``target_frame``.
+
+        ``gt_frames`` is ``(B,3,n,H,W)`` and ``latent_target`` (if used) is the
+        encoder feature for the **same** window; ``frame_offset`` is the global
+        index of its first frame (``0`` = the full clip, T4 training = the
+        window start).  ``temporal_pairs="target"`` keeps only the
+        ``target-1 -> target`` delta in ``L_temporal`` (PLAN_MRTC §2.3 Step 8:
+        the past frames are detached, so their deltas carry no gradient and
+        would only renormalise the loss).
+        """
         weights.check()
         if plan.is_i(target_frame):
             raise ValueError(
                 f"frame {target_frame} is an I anchor (full transmission); MRTC "
                 "targets a P frame, whose prefix/suffix split is defined"
             )
-        if gt_frames.ndim != 5 or gt_frames.shape[2] != plan.frames:
+        if gt_frames.ndim != 5:
             raise ValueError(
-                f"gt_frames must be (B,3,{plan.frames},H,W), got {tuple(gt_frames.shape)}"
+                f"gt_frames must be (B,3,n,H,W), got {tuple(gt_frames.shape)}"
             )
+        if temporal_pairs not in ("all", "target"):
+            raise ValueError(
+                f"temporal_pairs must be 'all' or 'target', got {temporal_pairs!r}"
+            )
+        offset = 0 if frame_offset is None else int(frame_offset)
         suffix_bits = {
             cell: ar.logits_by_cell[cell].argmax(dim=-1).detach()
             for cell in plan.suffix_cells(target_frame)
@@ -390,6 +407,12 @@ class MrtcObjective:
         q_mix.update(self.suffix_q(ar, plan, target_frame))
 
         window = self.decode_frames(plan, target_frame)
+        local = [t - offset for t in window]
+        if min(local) < 0 or max(local) >= gt_frames.shape[2]:
+            raise ValueError(
+                f"window {window} (offset {offset}) is outside gt_frames "
+                f"with {gt_frames.shape[2]} frames"
+            )
         mixed = ClipCodes(
             q_by_cell=q_mix,
             bits_by_cell=dict(codes.bits_by_cell),
@@ -397,10 +420,10 @@ class MrtcObjective:
         )
         summed = sum_codes_from_cells(mixed, frames=window)
         recon = decode(self.vae, summed, temporal=self.temporal)
-        gt = gt_frames[:, :, list(window)]
-        local = window.index(target_frame)
-        target_gt = gt[:, :, local : local + 1]
-        target_rec = recon[:, :, local : local + 1]
+        gt = gt_frames[:, :, local]
+        target_local = window.index(target_frame)
+        target_gt = gt[:, :, target_local : target_local + 1]
+        target_rec = recon[:, :, target_local : target_local + 1]
 
         parts: dict[str, float] = {}
         dist = target_rec.new_zeros(())
@@ -420,16 +443,31 @@ class MrtcObjective:
             # ``latent_target`` is the encoder feature and ``summed`` is the
             # quantized code-sum: same d-dim space, consistency term only.
             value = (
-                summed[:, :, local] - latent_target[:, :, target_frame]
+                summed[:, :, target_local] - latent_target[:, :, target_local]
             ).pow(2).mean()
             dist = dist + weights.latent * value
             parts["latent"] = float(value.detach().item())
         if weights.temporal_l1 or weights.temporal_perc or weights.temporal_latent:
+            gop_mask = None
+            if temporal_pairs == "target":
+                if len(local) < 2:
+                    raise ValueError(
+                        "temporal_pairs='target' needs at least one context frame"
+                    )
+                gop_mask = torch.zeros(
+                    1, len(local) - 1, dtype=torch.bool, device=gt.device
+                )
+                gop_mask[:, len(local) - 2] = True
             terms = temporal_loss(
                 gt,
                 recon,
                 perceptual=self.perceptual,
-                latent_gt=None if latent_target is None else latent_target[:, :, list(window)],
+                gop_mask=gop_mask,
+                latent_gt=(
+                    None
+                    if latent_target is None
+                    else latent_target[:, :, local]
+                ),
                 latent_rec=summed,
                 w_l1=weights.temporal_l1,
                 w_perc=weights.temporal_perc,
@@ -441,14 +479,14 @@ class MrtcObjective:
 
         rate = rate_bits_from(ar.logits_by_cell, codes.bits_by_cell, plan, target_frame)
         lam = (
-            lambda_k(self.c, lambda_star, plan)
+            lambda_k(self.c, lambda_star, plan, target_frame)
             if lambda_override is None
             else float(lambda_override)
         )
         total = dist + lam * rate
         parts["dist"] = float(dist.detach().item())
         parts["rate_bits"] = float(rate.detach().item())
-        parts["lambda_denominator_tokens"] = float(plan.tx_tokens())
+        parts["lambda_denominator_tokens"] = float(plan.target_tx_tokens(target_frame))
         parts["lambda_k"] = lam
         parts["total"] = float(total.detach().item())
         return MrtcTerms(

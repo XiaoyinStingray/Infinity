@@ -1,0 +1,716 @@
+"""T4 MRTC tokenizer fine-tune (PLAN_MRTC §2, Eq 4–8 on video).
+
+What is trainable: the 3D-inflated **encoder** (and the per-frame quantizer,
+which is parameter-free).  The 3D causal **decoder** and the temporal **AR v0**
+keep their parameters frozen, but their *activations* stay in the graph — the
+rate gradient has to travel through the frozen AR back to the prefix codes, and
+the distortion gradient through the frozen decoder.
+
+One step = one P frame (PLAN_MRTC §2.3, nine steps):
+
+```text
+target t, k_tx ~ U{1..K}
+win = t-ctx .. t                       # ctx=3, so 4 frames
+E(win) -> q/bits ; past + extra refs detached
+AR cache(win[:-1]) ; AR TF forward(target) with grad
+suffix = argmax(logits) detached ; decode(win) -> L_dist(target) + λ_k R_tok(prefix)
+backward -> E only
+```
+
+Deviations from a literal reading of the plan, all recorded here on purpose:
+
+* the AR's reference geometry needs the cache frames' own ``short`` refs, so a
+  step also encodes ``t-ctx-1`` and the GOP's I frame as **single frames**
+  (``T=1``, ``no_grad``).  Those cells are conditioning only and never decoded;
+  without them ``cell_inputs`` raises ``KeyError`` once ``t > ctx+1``.
+* the training window is a window: past frames are decoded from their GT codes
+  (plan §2.3 Step 7), so G3 measures how optimistic that is against the
+  bits-only rollout used at eval.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import time
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Iterable
+
+import numpy as np
+import torch
+
+from .data import ClipSampler, decode_clip, frames_to_float, load_split
+from .grid import Grid
+from .infinity_trunk import (
+    TemporalInfinity,
+    load_infinity_checkpoint,
+    load_new_parameters,
+    null_label,
+    prepare_text,
+)
+from .ip import IPPlan
+from .mrtc import (
+    MrtcObjective,
+    MrtcWeights,
+    PrefixPlan,
+    gop_plan,
+    temporal_infinity_frame,
+)
+from .tok_metrics import Perceptual, mean_metrics, recon_metrics, try_dists
+from .tok_vae import (
+    assert_identity_quantizer,
+    assert_quantizer_contract,
+    assert_schedule_169,
+    decode,
+    encode_clip,
+    encode_clip_gop,
+    grid_169,
+    schedule_169,
+    sum_codes_from_cells,
+    to_bcthw,
+)
+from .token import ClipCodes
+
+
+# ----------------------------------------------------------------------
+# config
+# ----------------------------------------------------------------------
+@dataclass
+class T4Config:
+    steps: int = 10000
+    ctx: int = 3
+    lr: float = 1e-5
+    lr_min: float = 1e-6
+    warmup: int = 200
+    weight_decay: float = 0.0
+    grad_clip: float = 1.0
+    amp: str = "bf16"
+    l1: float = 1.0
+    perc: float = 0.1
+    temporal_l1: float = 0.25
+    temporal_perc: float = 0.05
+    temporal_latent: float = 0.0
+    c: float = 1.0
+    lambda_star: float = 0.0
+    i_period: int | None = None
+    temporal_pairs: str = "target"
+    log_every: int = 10
+    val_every: int = 500
+    val_clips: int = 8
+    val_k_tx: int | None = 8
+    seed: int = 0
+
+    def __post_init__(self) -> None:
+        if self.steps < 1:
+            raise ValueError("steps must be >= 1")
+        if self.ctx < 1:
+            raise ValueError(
+                "ctx must be >= 1: L_temporal needs a previous frame and the AR "
+                "needs t-1 as its short reference"
+            )
+        if self.amp not in ("bf16", "fp32"):
+            raise ValueError(f"amp must be bf16/fp32, got {self.amp!r}")
+        if self.lambda_star < 0:
+            raise ValueError("lambda_star must be >= 0")
+        if self.temporal_pairs not in ("all", "target"):
+            raise ValueError(
+                f"temporal_pairs must be 'all' or 'target', got {self.temporal_pairs!r}"
+            )
+
+    @property
+    def amp_dtype(self) -> torch.dtype | None:
+        return torch.bfloat16 if self.amp == "bf16" else None
+
+    @property
+    def window(self) -> int:
+        """Frames in the coded window: ``ctx`` past frames + the target."""
+        return self.ctx + 1
+
+    def weights(self) -> MrtcWeights:
+        return MrtcWeights(
+            l1=self.l1,
+            perc=self.perc,
+            latent=0.0,
+            temporal_l1=self.temporal_l1,
+            temporal_perc=self.temporal_perc,
+            temporal_latent=self.temporal_latent,
+        )
+
+    def lr_at(self, step: int) -> float:
+        if step < self.warmup:
+            return self.lr * (step + 1) / max(self.warmup, 1)
+        span = max(self.steps - self.warmup, 1)
+        progress = min(max((step - self.warmup) / span, 0.0), 1.0)
+        return self.lr_min + 0.5 * (self.lr - self.lr_min) * (1 + math.cos(math.pi * progress))
+
+    def milestones(self) -> tuple[int, ...]:
+        """AGENTS §7.8: 1/4, 2/4, 4/4 only."""
+        return tuple(
+            sorted({max(1, self.steps // 4), max(1, self.steps // 2), self.steps})
+        )
+
+
+# ----------------------------------------------------------------------
+# cell bookkeeping
+# ----------------------------------------------------------------------
+def shift_codes(codes: ClipCodes, offset: int) -> ClipCodes:
+    """Re-key local frames ``0..n-1`` to global frames ``offset..offset+n-1``."""
+    if offset == 0:
+        return codes
+    return ClipCodes(
+        q_by_cell={(k, t + offset): q for (k, t), q in codes.q_by_cell.items()},
+        bits_by_cell={(k, t + offset): b for (k, t), b in codes.bits_by_cell.items()},
+        scale_schedule=codes.scale_schedule,
+    )
+
+
+def merge_codes(*codes: ClipCodes) -> ClipCodes:
+    """Union of disjoint frame sets (later entries win on a collision)."""
+    if not codes:
+        raise ValueError("merge_codes needs at least one ClipCodes")
+    q: dict = {}
+    bits: dict = {}
+    schedule = codes[0].scale_schedule
+    for item in codes:
+        if item.scale_schedule != schedule:
+            raise ValueError("cannot merge codes with different schedules")
+        q.update(item.q_by_cell)
+        bits.update(item.bits_by_cell)
+    return ClipCodes(q_by_cell=q, bits_by_cell=bits, scale_schedule=schedule)
+
+
+def detach_frames(codes: ClipCodes, keep: Iterable[int]) -> ClipCodes:
+    """Detach every cell except the frames in ``keep`` (the target)."""
+    keep = set(keep)
+    return ClipCodes(
+        q_by_cell={
+            cell: (q if cell[1] in keep else q.detach())
+            for cell, q in codes.q_by_cell.items()
+        },
+        bits_by_cell={
+            cell: (b if cell[1] in keep else b.detach())
+            for cell, b in codes.bits_by_cell.items()
+        },
+        scale_schedule=codes.scale_schedule,
+    )
+
+
+def single_frame_codes(
+    vae, pixels: torch.Tensor, schedule, *, amp_dtype: torch.dtype | None
+) -> ClipCodes:
+    """``(1,3,1,H,W)`` -> ClipCodes at frame 0, ``no_grad`` (conditioning only)."""
+    if pixels.ndim != 5 or pixels.shape[2] != 1:
+        raise ValueError(f"need (1,3,1,H,W), got {tuple(pixels.shape)}")
+    with torch.no_grad():
+        codes, _ = encode_clip(
+            vae, pixels, schedule, temporal=True, autocast_dtype=amp_dtype
+        )
+    return detach_frames(codes, keep=())
+
+
+def assemble_ar_codes(
+    vae,
+    frames_win: torch.Tensor,
+    schedule,
+    *,
+    offset: int,
+    target: int,
+    ctx_pixels: dict[int, torch.Tensor] | None,
+    amp_dtype: torch.dtype | None,
+) -> tuple[ClipCodes, ClipCodes, ClipCodes | None]:
+    """Returns ``(window_codes, ar_codes, extra_codes)``.
+
+    ``window_codes`` keeps the gradient on **all** window frames (the decoder is
+    causal, so the target's pixels do depend on the past ones);
+    ``ar_codes`` detaches everything but the target frame, which is what the
+    frozen rate model is allowed to see as a "past".
+    """
+    window_codes, _ = encode_clip(
+        vae, frames_win, schedule, temporal=True, autocast_dtype=amp_dtype
+    )
+    window_codes = shift_codes(window_codes, offset)
+    extra = None
+    if ctx_pixels:
+        parts = [
+            shift_codes(
+                single_frame_codes(vae, pixels, schedule, amp_dtype=amp_dtype), t
+            )
+            for t, pixels in sorted(ctx_pixels.items())
+        ]
+        extra = merge_codes(*parts)
+        window_codes = merge_codes(extra, window_codes)
+    return window_codes, detach_frames(window_codes, keep=(target,)), extra
+
+
+# ----------------------------------------------------------------------
+# one training step
+# ----------------------------------------------------------------------
+def t4_step(
+    vae,
+    ar,
+    text,
+    frames_win: torch.Tensor,
+    schedule,
+    plan: PrefixPlan,
+    target: int,
+    cfg: T4Config,
+    optimizer: torch.optim.Optimizer,
+    *,
+    perceptual: Perceptual | None = None,
+    ctx_pixels: dict[int, torch.Tensor] | None = None,
+    frame_offset: int | None = None,
+    lambda_star: float | None = None,
+) -> dict[str, float]:
+    """Encode a window, score the frozen AR, decode, and update ``E`` once."""
+    weights = cfg.weights()
+    weights.check()
+    if plan.is_i(target):
+        raise ValueError(f"target {target} is an I frame; MRTC trains P frames")
+    if frames_win.ndim != 5 or frames_win.shape[0] != 1:
+        raise ValueError(f"frames_win must be (1,3,T,H,W), got {tuple(frames_win.shape)}")
+    offset = (
+        int(frame_offset)
+        if frame_offset is not None
+        else max(0, target - (frames_win.shape[2] - 1))
+    )
+    if offset + frames_win.shape[2] - 1 != target:
+        raise ValueError(
+            f"window {tuple(frames_win.shape)} at offset {offset} does not end on "
+            f"target {target}"
+        )
+
+    vae.train()
+    optimizer.zero_grad(set_to_none=True)
+
+    codes, ar_codes, _extra = assemble_ar_codes(
+        vae,
+        frames_win,
+        schedule,
+        offset=offset,
+        target=target,
+        ctx_pixels=ctx_pixels,
+        amp_dtype=cfg.amp_dtype,
+    )
+
+    cache_frames = tuple(range(offset, target))
+    cache = ar.build_prefix_cache(ar_codes, text, cache_frames)
+    teacher = temporal_infinity_frame(ar, text, ar_codes, target, cache=cache)
+
+    objective = MrtcObjective(
+        vae,
+        schedule,
+        temporal=True,
+        perceptual=perceptual,
+        i_period=cfg.i_period,
+        ctx=cfg.ctx,
+        c=cfg.c,
+    )
+    terms = objective.step(
+        codes=codes,
+        target_frame=target,
+        ar=teacher,
+        gt_frames=frames_win,
+        plan=plan,
+        lambda_star=cfg.lambda_star if lambda_star is None else float(lambda_star),
+        weights=weights,
+        frame_offset=offset,
+        temporal_pairs=cfg.temporal_pairs,
+    )
+    terms.total.backward()
+
+    params = [p for p in vae.parameters() if p.requires_grad]
+    grad_norm = torch.nn.utils.clip_grad_norm_(params, cfg.grad_clip)
+    optimizer.step()
+
+    out = {key: float(value) for key, value in terms.parts.items()}
+    out["grad_norm"] = float(
+        grad_norm if isinstance(grad_norm, (int, float)) else grad_norm.item()
+    )
+    out["k_tx"] = float(plan.k_tx)
+    out["target"] = float(target)
+    out["window"] = float(frames_win.shape[2])
+    out["suffix_tokens"] = float(
+        sum(int(teacher.logits_by_cell[cell].shape[1]) for cell in plan.suffix_cells(target))
+    )
+    out["nominal_bits_per_frame"] = float(
+        sum(int(codes.bits_by_cell[(k, target)].numel()) for k in range(len(schedule)))
+    )
+    return out
+
+
+def gradient_ratio(
+    vae,
+    ar,
+    text,
+    frames_win: torch.Tensor,
+    schedule,
+    plan: PrefixPlan,
+    target: int,
+    cfg: T4Config,
+    *,
+    perceptual: Perceptual | None = None,
+    ctx_pixels: dict[int, torch.Tensor] | None = None,
+    frame_offset: int | None = None,
+) -> dict[str, float]:
+    """Step-0 calibration: ``||∂(λ_k R_tok)/∂θ|| / ||∂L_dist/∂θ||`` at λ*=1.
+
+    PLAN_MRTC §4 asks for three order-of-magnitude candidates around this ratio;
+    the probe runs then decide.  Two backwards with ``retain_graph`` (one step).
+    """
+    import copy
+
+    cfg_zero = copy.copy(cfg)
+    cfg_zero.lambda_star = 0.0
+    offset = (
+        int(frame_offset)
+        if frame_offset is not None
+        else max(0, target - (frames_win.shape[2] - 1))
+    )
+    codes, ar_codes, _ = assemble_ar_codes(
+        vae,
+        frames_win,
+        schedule,
+        offset=offset,
+        target=target,
+        ctx_pixels=ctx_pixels,
+        amp_dtype=cfg.amp_dtype,
+    )
+    cache = ar.build_prefix_cache(ar_codes, text, tuple(range(offset, target)))
+    teacher = temporal_infinity_frame(ar, text, ar_codes, target, cache=cache)
+    objective = MrtcObjective(
+        vae,
+        schedule,
+        temporal=True,
+        perceptual=perceptual,
+        i_period=cfg.i_period,
+        ctx=cfg.ctx,
+        c=cfg.c,
+    )
+    common = dict(
+        codes=codes,
+        target_frame=target,
+        ar=teacher,
+        gt_frames=frames_win,
+        plan=plan,
+        weights=cfg.weights(),
+        frame_offset=offset,
+        temporal_pairs=cfg.temporal_pairs,
+    )
+    terms = objective.step(lambda_star=0.0, **common)
+    params = [p for p in vae.parameters() if p.requires_grad]
+    g_dist = torch.autograd.grad(
+        terms.dist, params, retain_graph=True, allow_unused=True
+    )
+    g_rate = torch.autograd.grad(terms.rate_bits, params, retain_graph=False, allow_unused=True)
+    norm = lambda grads: math.sqrt(  # noqa: E731
+        sum(float(g.pow(2).sum()) for g in grads if g is not None)
+    )
+    d, r = norm(g_dist), norm(g_rate)
+    return {
+        "grad_dist": d,
+        "grad_rate": r,
+        "ratio": r / d if d > 0 else float("inf"),
+        "k_tx": float(plan.k_tx),
+        "target": float(target),
+    }
+
+
+# ----------------------------------------------------------------------
+# data
+# ----------------------------------------------------------------------
+def load_t4_window(
+    clip_path: str,
+    target: int,
+    ctx: int,
+    *,
+    clip_start: int = 0,
+    total_frames: int = 81,
+    device: str | torch.device = "cuda",
+) -> tuple[torch.Tensor, int, dict[int, torch.Tensor]]:
+    """Pixels around ``target`` (local to the GOP that starts at ``clip_start``).
+
+    Returns ``(window, offset, extra)`` where ``window`` is
+    ``(1,3,n,H,W)`` covering ``target-ctx .. target`` (global pixels from
+    ``clip_start + target - ctx``), ``offset`` is the window's local frame index,
+    and ``extra`` holds single frames the AR needs as conditioning: the frame
+    just before the window and the GOP's I anchor (when it is not in the window).
+    """
+    if not 1 <= target < total_frames:
+        raise ValueError(f"target {target} outside [1, {total_frames})")
+    t_abs = clip_start + target
+    start = max(clip_start, t_abs - ctx)
+    n = t_abs - start + 1
+    raw = decode_clip(clip_path, n, start, seek=start > 0)
+    frames = to_bcthw(frames_to_float(raw, device=device))
+    offset = start - clip_start
+    extra: dict[int, torch.Tensor] = {}
+    before = start - 1
+    if before >= clip_start and before > 0:
+        raw_before = decode_clip(clip_path, 1, before, seek=before > 0)
+        extra[before - clip_start] = to_bcthw(frames_to_float(raw_before, device=device))
+    if clip_start < start:
+        raw_i = decode_clip(clip_path, 1, clip_start, seek=clip_start > 0)
+        extra[0] = to_bcthw(frames_to_float(raw_i, device=device))
+    return frames, offset, extra
+
+
+# ----------------------------------------------------------------------
+# eval (bits only)
+# ----------------------------------------------------------------------
+def _header_and_stream(codes: ClipCodes, plan: PrefixPlan, grid: Grid, height: int, width: int):
+    from .eval import encode_stream, header_for
+
+    header = header_for(grid, plan, height, width, i_period=plan_i_period(plan))
+    return header, encode_stream(codes, plan, header)
+
+
+def plan_i_period(plan: PrefixPlan) -> int:
+    from .eval import i_period_of
+
+    return i_period_of(plan)
+
+
+@torch.no_grad()
+def rollout_clip(
+    vae,
+    temporal,
+    text,
+    codes: ClipCodes,
+    grid: Grid,
+    k_tx: int,
+    *,
+    i_period: int,
+    height: int,
+    width: int,
+) -> dict:
+    """Bits-only decode: prefix from the stream, suffix from AR argmax."""
+    from .eval import decode_stream
+
+    plan = gop_plan(grid, k_tx, i_period=i_period)
+    temporal.plan = IPPlan(
+        frames=grid.frames, num_scales=grid.num_scales, k_tx=k_tx, i_period=i_period
+    )
+    header, stream = _header_and_stream(codes, plan, grid, height, width)
+    result = decode_stream(
+        stream.to_bytes(),
+        model=temporal.model,
+        vae=vae,
+        text=text,
+        grid=grid,
+        temporal=temporal,
+        temporal_vae=True,
+    )
+    return {"recon": result.recon, "stats": result.stats, "codes": result}
+
+
+@torch.no_grad()
+def tf_clip(
+    vae,
+    temporal,
+    text,
+    codes: ClipCodes,
+    grid: Grid,
+    k_tx: int,
+    *,
+    i_period: int,
+) -> dict:
+    """Training surrogate: one teacher-forced pass per frame, suffix = argmax.
+
+    Past frames still feed the cache, but every frame is scored from its **GT**
+    prefix (and its GT coarser suffix cells), which is exactly what
+    :func:`t4_step` sees.  G3 reports the LPIPS gap to :func:`rollout_clip`.
+    """
+    schedule = codes.scale_schedule
+    plan = gop_plan(grid, k_tx, i_period=i_period)
+    temporal.plan = IPPlan(
+        frames=grid.frames, num_scales=grid.num_scales, k_tx=k_tx, i_period=i_period
+    )
+    q_by_cell: dict = {}
+    cache: dict = {}
+    for t in range(grid.frames):
+        frame_codes = ClipCodes(
+            q_by_cell={cell: q for cell, q in codes.q_by_cell.items() if cell[1] == t},
+            bits_by_cell={
+                cell: b for cell, b in codes.bits_by_cell.items() if cell[1] == t
+            },
+            scale_schedule=schedule,
+        )
+        merged = merge_codes(
+            ClipCodes(
+                q_by_cell=q_by_cell,
+                bits_by_cell={},
+                scale_schedule=schedule,
+            ),
+            frame_codes,
+        )
+        teacher = temporal_infinity_frame(
+            temporal, text, detach_frames(merged, keep=()), t, cache=cache
+        )
+        for k in range(grid.num_scales):
+            cell = (k, t)
+            if plan.is_i(t) or k < k_tx:
+                q_by_cell[cell] = codes.q_by_cell[cell]
+            else:
+                bits = teacher.logits_by_cell[cell].argmax(dim=-1)
+                from .token import bits_to_codes as _b2c
+
+                q_by_cell[cell] = _b2c(
+                    vae.quantizer,
+                    bits,
+                    grid.scale(k).height,
+                    grid.scale(k).width,
+                )
+    summed = sum_codes_from_cells(
+        ClipCodes(q_by_cell=q_by_cell, bits_by_cell={}, scale_schedule=schedule)
+    )
+    return {"recon": decode(vae, summed, temporal=True)}
+
+
+@torch.no_grad()
+def eval_clip_rollout(
+    vae,
+    temporal,
+    text,
+    frames_bcthw: torch.Tensor,
+    grid: Grid,
+    *,
+    k_tx: int,
+    i_period: int,
+    perceptual: Perceptual | None = None,
+    dists=None,
+) -> dict[str, object]:
+    """One clip: encode (frozen encoder context) -> stream -> decode -> metrics."""
+    schedule = tuple(
+        (1, grid.scale(k).height, grid.scale(k).width) for k in range(grid.num_scales)
+    )
+    codes, _ = encode_clip_gop(
+        vae, frames_bcthw, schedule, temporal=True, i_period=i_period
+    )
+    height, width = frames_bcthw.shape[-2:]
+    out = rollout_clip(
+        vae,
+        temporal,
+        text,
+        codes,
+        grid,
+        k_tx,
+        i_period=i_period,
+        height=height,
+        width=width,
+    )
+    metrics = recon_metrics(
+        frames_bcthw, out["recon"], perceptual=perceptual, dists=dists
+    ).as_dict()
+    # prefix rate comes from the stream itself: I + P prefix + header + side
+    # (AGENTS §7.5); `rate_bpp_ideal` is still not the coded bpp.
+    return {**metrics, **out["stats"]}
+
+
+# ----------------------------------------------------------------------
+# validation
+# ----------------------------------------------------------------------
+@torch.no_grad()
+def validate_rollout(
+    vae,
+    temporal,
+    text,
+    split: dict,
+    grid: Grid,
+    *,
+    device,
+    eval_frames: int,
+    val_clips: int,
+    k_tx: int,
+    i_period: int,
+    perceptual: Perceptual | None = None,
+    dists=None,
+) -> tuple[dict, list[dict]]:
+    rows = []
+    for clip_path in split["val"][:val_clips]:
+        raw = decode_clip(clip_path, eval_frames)
+        frames = to_bcthw(frames_to_float(raw, device=device))
+        rows.append(
+            eval_clip_rollout(
+                vae,
+                temporal,
+                text,
+                frames,
+                grid,
+                k_tx=k_tx,
+                i_period=i_period,
+                perceptual=perceptual,
+                dists=dists,
+            )
+        )
+    summary = mean_metrics(rows)
+    summary["clips"] = len(rows)
+    summary["frames"] = eval_frames
+    summary["k_tx"] = k_tx
+    return summary, rows
+
+
+# ----------------------------------------------------------------------
+# model loading
+# ----------------------------------------------------------------------
+def load_t4_tokenizer(vae_path: str, ckpt: str, *, device: str, chunk: int):
+    """T3-20k package -> 3D VAE with a trainable encoder, frozen decoder."""
+    from .tokenizer import load_tokenizer
+
+    tok = load_tokenizer(
+        vae_path, ckpt=ckpt, chunk=chunk, device=device, amp="bf16"
+    )
+    vae = tok.vae
+    vae.requires_grad_(False)
+    vae.encoder.requires_grad_(True)
+    vae.train()
+    vae.decoder.eval()
+    return tok, vae
+
+
+def build_temporal(
+    vae,
+    model_args_path: str,
+    ar_ckpt: str,
+    *,
+    grid: Grid,
+    i_period: int,
+    geometry: str = "ben",
+    lora_rank: int = 16,
+    lora_alpha: int = 32,
+    per_frame: bool = True,
+    checkpoint_blocks: bool = True,
+    adapter_every: int = 1,
+    input_adapter: bool = True,
+    p_head: bool = True,
+) -> TemporalInfinity:
+    """Frozen AR v0 on the T3 tokenizer (r03 recipe, PLAN_r03 §2)."""
+    model_args = json.loads(Path(model_args_path).read_text(encoding="utf-8"))
+    model = load_infinity_checkpoint(
+        vae,
+        model_args["model_path"],
+        model_type=model_args.get("model_type", "infinity_2b"),
+        pn=model_args.get("pn", "1M"),
+        bf16=bool(model_args.get("bf16", 1)),
+    )
+    temporal = TemporalInfinity(
+        model,
+        grid=grid,
+        plan=IPPlan(
+            frames=grid.frames, num_scales=grid.num_scales, k_tx=1, i_period=i_period
+        ),
+        geometry=geometry,
+        adapter_every=adapter_every,
+        lora_rank=lora_rank,
+        lora_alpha=lora_alpha,
+        input_adapter=input_adapter,
+        p_head=p_head,
+        per_frame=per_frame,
+        checkpoint_blocks=checkpoint_blocks,
+    )
+    report = load_new_parameters(temporal, ar_ckpt)
+    temporal.requires_grad_(False)
+    temporal.eval()
+    temporal.ar_report = report  # type: ignore[attr-defined]
+    return temporal

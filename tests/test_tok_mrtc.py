@@ -56,9 +56,22 @@ def test_prefix_plan_validation() -> None:
 
 
 def test_lambda_k_matches_eq7() -> None:
-    plan = gop_plan(tiny_grid(3), k_tx=1, i_period=3)
-    assert lambda_k(c=1.0, lambda_star=0.1, plan=plan) == pytest.approx(0.1 / 23)
-    assert lambda_k(c=2.0, lambda_star=0.1, plan=plan) == pytest.approx(0.2 / 23)
+    plan = gop_plan(tiny_grid(3), k_tx=2, i_period=3)
+    # N_t(k) = tokens of the target frame with s < k_tx: 1*1 + 2*2 = 5
+    assert plan.target_tx_tokens(1) == 5
+    assert plan.tx_tokens() == 21 + 5 + 5  # clip-level count is NOT the denominator
+    assert lambda_k(c=1.0, lambda_star=0.1, plan=plan) == pytest.approx(0.1 / 5)
+    assert lambda_k(c=2.0, lambda_star=0.1, plan=plan, target=2) == pytest.approx(0.2 / 5)
+    with pytest.raises(ValueError):
+        lambda_k(c=1.0, lambda_star=0.1, plan=plan, target=0)
+
+
+def test_lambda_k_rejects_negative_and_i_target() -> None:
+    plan = gop_plan(tiny_grid(2), k_tx=1, i_period=2)
+    with pytest.raises(ValueError):
+        lambda_k(c=1.0, lambda_star=-0.1, plan=plan)
+    with pytest.raises(ValueError):
+        lambda_k(c=1.0, lambda_star=0.1, plan=plan, target=0)
 
 
 def test_sample_k_tx_range() -> None:
@@ -110,7 +123,8 @@ def test_mrtc_step_gradient_only_through_prefix() -> None:
     )
     assert torch.isfinite(out.total)
     assert out.rate_bits.item() > 0.0
-    assert out.lambda_k == pytest.approx(0.1 / 23)
+    assert out.lambda_k == pytest.approx(0.1 / plan.target_tx_tokens(1))
+    assert out.parts["lambda_denominator_tokens"] == float(plan.target_tx_tokens(1))
     assert all(not b.requires_grad for b in out.suffix_bits.values())
     assert set(out.suffix_bits) == {(1, 1), (2, 1)}
 
@@ -186,3 +200,81 @@ def test_decode_window_respects_gop_and_ctx() -> None:
     assert obj.decode_frames(plan, 1) == (0, 1)
     assert obj.decode_frames(plan, 3) == (1, 2, 3)
     assert obj.decode_frames(plan, 5) == (4, 5)
+
+
+def test_frame_offset_matches_full_clip_window() -> None:
+    """A windowed step with ``frame_offset`` equals the full-clip call."""
+    vae = tiny_2d()
+    frames = rand_frames(batch=1, frames=4)
+    latents = encode_latents(vae, frames, temporal=False)
+    codes, _ = quantize_latents(vae, latents, TINY_SCHEDULE)
+    plan = gop_plan(tiny_grid(4), k_tx=1, i_period=4)
+    ar = TeacherForcedFrame(logits_by_cell=_toy_logits(codes))
+    obj = MrtcObjective(vae, TINY_SCHEDULE, temporal=False, i_period=4, ctx=2)
+    weights = MrtcWeights(l1=1.0, temporal_l1=0.5)
+
+    full = obj.step(
+        codes=codes,
+        target_frame=3,
+        ar=ar,
+        gt_frames=frames,
+        plan=plan,
+        lambda_star=0.1,
+        weights=weights,
+        temporal_pairs="target",
+    )
+    # same frames from the decoder window (1, 2, 3) as a local (0, 1, 2) tensor
+    windowed = obj.step(
+        codes=codes,
+        target_frame=3,
+        ar=ar,
+        gt_frames=frames[:, :, 1:],
+        plan=plan,
+        lambda_star=0.1,
+        weights=weights,
+        temporal_pairs="target",
+        frame_offset=1,
+    )
+    assert windowed.parts["l1"] == pytest.approx(full.parts["l1"], rel=1e-6)
+    assert windowed.parts["temporal_l1"] == pytest.approx(
+        full.parts["temporal_l1"], rel=1e-5
+    )
+    with pytest.raises(ValueError):
+        obj.step(
+            codes=codes,
+            target_frame=3,
+            ar=ar,
+            gt_frames=frames[:, :, 2:],
+            plan=plan,
+            lambda_star=0.1,
+            weights=weights,
+            frame_offset=2,
+        )
+
+
+def test_temporal_pairs_target_uses_only_last_pair() -> None:
+    vae = tiny_2d()
+    frames = rand_frames(batch=1, frames=4)
+    latents = encode_latents(vae, frames, temporal=False)
+    codes, _ = quantize_latents(vae, latents, TINY_SCHEDULE)
+    plan = gop_plan(tiny_grid(4), k_tx=1, i_period=4)
+    ar = TeacherForcedFrame(logits_by_cell=_toy_logits(codes))
+    obj = MrtcObjective(vae, TINY_SCHEDULE, temporal=False, i_period=4, ctx=2)
+    weights = MrtcWeights(l1=1.0, temporal_l1=1.0)
+    kwargs = dict(
+        codes=codes,
+        target_frame=3,
+        ar=ar,
+        gt_frames=frames,
+        plan=plan,
+        lambda_star=0.0,
+        weights=weights,
+    )
+    all_pairs = obj.step(**kwargs, temporal_pairs="all")
+    target_pair = obj.step(**kwargs, temporal_pairs="target")
+    assert all_pairs.parts["temporal_l1"] != pytest.approx(
+        target_pair.parts["temporal_l1"], rel=1e-9
+    )
+    assert target_pair.parts["temporal_l1"] > 0.0
+    with pytest.raises(ValueError):
+        obj.step(**kwargs, temporal_pairs="bogus")
