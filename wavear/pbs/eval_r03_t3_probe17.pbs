@@ -1,0 +1,17 @@
+#!/bin/bash
+# T=17 on a 4090D: the decoder peak is the inflated 3D VAE decoding the whole
+# window; with WAVEAR_FREE_MODEL_BEFORE_DECODE=1 the AR model is parked on the
+# CPU first (~4.5 GiB back), which is what makes 24 GiB enough.
+#PBS -N wavear720r03p17
+#PBS -o /gdata1/zhaojy/exp/ProjectInfinity/logs/wavear720r03p17.${PBS_JOBID}.out
+#PBS -e /gdata1/zhaojy/exp/ProjectInfinity/logs/wavear720r03p17.${PBS_JOBID}.err
+#PBS -l nodes=1:gpus=1:e
+#PBS -l walltime=1:00:00
+#PBS -r y
+
+cd $PBS_O_WORKDIR
+ulimit -c 0 2>/dev/null || true
+startdocker -P /ghome/zhaojy -D /gdata1/zhaojy/ \
+  -u "--shm-size 32G -e HOME=/gdata1/zhaojy -e USER=zhaojy -e LOGNAME=zhaojy -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True -e WAVEAR_FREE_MODEL_BEFORE_DECODE=1" \
+  -c "env FRAMES=17 KTX=10 CLIPS=Beauty OUT=/gdata1/zhaojy/exp/ProjectInfinity/ar/v1_720p_r03/eval_t3_probe17 bash /ghome/zhaojy/tasks/Infinity/wavear/pbs/eval_r03_t3_base.sh" \
+  bit:5000/xiongzw_py310_torch26

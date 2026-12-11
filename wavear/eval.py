@@ -358,6 +358,13 @@ def decode_stream(
     if temporal_vae:
         # The inflated 3D decoder is causal *across frames* (no cache API), so a
         # P frame cannot be decoded alone: decode the whole clip in one call.
+        # That single call is the memory peak (T=17 at 720p wants ~25 GiB), and
+        # by now the AR model has done all its work -- park it on the CPU so a
+        # 24 GiB card can still evaluate T=17 (this flag is what makes the
+        # 4090D path possible; it changes nothing numerically).
+        if os.environ.get("WAVEAR_FREE_MODEL_BEFORE_DECODE", "0") == "1":
+            model.to("cpu")
+            torch.cuda.empty_cache()
         recon = tok_vae.decode(
             vae, torch.cat(code_sums, dim=2), temporal=True
         )
