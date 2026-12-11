@@ -251,6 +251,7 @@ class TemporalAdapter(nn.Module):
         max_dt: int,
         dropout: float = 0.0,
         roles: RefRoles | None = None,
+        q_chunk: int = 1024,
     ) -> None:
         super().__init__()
         if dim % num_heads:
@@ -264,6 +265,11 @@ class TemporalAdapter(nn.Module):
         self.cos_attn = cos_attn
         self.max_dk = max_dk
         self.max_dt = max_dt
+        # Score memory is (B, H, N_q, N_kv); at the finest cell N_q is 3600 and a
+        # past fine cell makes N_kv ~3600, so one softmax buffer was 1.7 GiB and
+        # OOM'd an 80 GiB card on Gate-1.  Chunking over q is mathematically
+        # identical (each query row only sees v) and bounds that buffer.
+        self.q_chunk = int(q_chunk)
 
         self.w_q = nn.Linear(dim, dim, bias=False)
         self.w_k = nn.Linear(dim, dim, bias=False)
@@ -366,8 +372,6 @@ class TemporalAdapter(nn.Module):
                 raise ValueError("rope_fn requires q_cell")
             q, k = rope_fn(q, k, q_cell, tuple(ref.slot.cell for ref in refs))
 
-        logits = torch.einsum("bhqd,bhkd->bhqk", q, k) * self.scale
-
         b_dk = torch.cat(
             [
                 self.b_dk.weight[self._dk_index(ref.slot.dk)].expand(ref.count, -1)
@@ -383,12 +387,17 @@ class TemporalAdapter(nn.Module):
             dim=0,
         )
         bias = (b_dk + b_dt).float().t().view(1, self.num_heads, 1, n_kv)
-        logits = logits + bias
 
-        attn = torch.softmax(logits, dim=-1)
-        if self.dropout:
-            attn = F.dropout(attn, p=self.dropout, training=self.training)
-        out = torch.einsum("bhqk,bhkd->bqhd", attn, v)
+        chunk = max(1, int(self.q_chunk))
+        outs = []
+        for start in range(0, n_q, chunk):
+            q_c = q[:, :, start : start + chunk]
+            logits = torch.einsum("bhqd,bhkd->bhqk", q_c, k) * self.scale + bias
+            attn = torch.softmax(logits, dim=-1)
+            if self.dropout:
+                attn = F.dropout(attn, p=self.dropout, training=self.training)
+            outs.append(torch.einsum("bhqk,bhkd->bqhd", attn, v))
+        out = outs[0] if len(outs) == 1 else torch.cat(outs, dim=1)
         out = out.reshape(batch, n_q, channels).to(dtype)
         delta = self.proj(out.float()).to(dtype)
         return hidden + self.gamma.to(dtype) * delta

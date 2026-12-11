@@ -255,3 +255,29 @@ def test_dense_and_adapter_share_one_role_table() -> None:
     assert torch.equal(dense.roles("short"), adapter.roles("short"))
     assert not torch.equal(roles("short"), roles("long"))
     assert roles.embedding.weight.shape == (4, 8)
+
+
+def test_adapter_q_chunking_is_exactly_equal() -> None:
+    """Chunking bounds the (H, N_q, N_kv) score buffer; the math must not change."""
+    from types import SimpleNamespace
+
+    import torch
+
+    from wavear.temporal import RefKV, TemporalAdapter
+    from wavear.slots import Slot
+
+    torch.manual_seed(0)
+    dim, heads, n_q, n_kv = 16, 4, 7, 5
+    roles = None
+    a = TemporalAdapter(dim, heads, max_dt=4, q_chunk=64)
+    b = TemporalAdapter(dim, heads, max_dt=4, q_chunk=2)
+    b.load_state_dict(a.state_dict())
+
+    hidden = torch.randn(1, n_q, dim)
+    ref_hidden = torch.randn(1, n_kv, dim)
+    slot = Slot(cell=(0, 0), role="short", dk=0, dt=1)
+    refs = [RefKV(hidden=ref_hidden, slot=slot)]
+
+    out_a = a(hidden, refs, q_cell=(0, 1))
+    out_b = b(hidden, refs, q_cell=(0, 1))
+    assert torch.equal(out_a, out_b)
