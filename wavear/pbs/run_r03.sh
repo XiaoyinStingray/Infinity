@@ -21,6 +21,8 @@ export PYTHONPATH="${REPO}:${VENV_SITE:-}:${PYTHONPATH:-}"
 # the 33-frame 720p encode allocates big chunks; fragmentation was part of
 # the Gate-1 OOM (torch suggested this flag in the traceback)
 export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
+MEM_DEBUG="${MEM_DEBUG:-1}"
+[ "${MEM_DEBUG}" != "0" ] && export WAVEAR_MEM_DEBUG=1
 cd "${REPO}"
 
 CAMPAIGN="${CAMPAIGN:-v1_720p_r03}"

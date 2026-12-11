@@ -34,6 +34,7 @@ script decides to unfreeze; this module only owns the new parameters
 from __future__ import annotations
 
 import copy
+import os
 from dataclasses import dataclass
 
 import torch
@@ -620,6 +621,7 @@ class TemporalInfinity(nn.Module):
         cond = text.cond_BD_or_gss
         ca_kv = text.ca_kv
 
+        _stats: dict = {}
         with lora_enabled(self.lora.values(), p_frame):
             with self.autocast():
                 h = run_blocks(
@@ -640,7 +642,18 @@ class TemporalInfinity(nn.Module):
                         checkpoint_blocks=self.checkpoint_blocks,
                     ),
                     checkpoint_blocks=self.checkpoint_blocks,
+                    stats=_stats,
                 )
+        if os.environ.get("WAVEAR_MEM_DEBUG"):
+            import torch as _t
+
+            print(
+                f"[memdbg] frames={layout.frames} p_frame={p_frame} "
+                f"x_req_grad={x.requires_grad} ckpt={_stats.get('ckpt', 0)} "
+                f"plain={_stats.get('plain', 0)} "
+                f"peak={_t.cuda.max_memory_allocated() / 2**30:.1f}GiB",
+                flush=True,
+            )
         logits = self._logits(h, text.cond_BD, p_frame)
         return logits, h, layout
 

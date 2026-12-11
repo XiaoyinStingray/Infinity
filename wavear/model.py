@@ -294,6 +294,7 @@ def run_blocks(
     *,
     step_fn: Callable | None = None,
     checkpoint_blocks: bool = False,
+    stats: dict | None = None,
 ):
     """Run the block stack, optionally checkpointing each block.
 
@@ -305,8 +306,12 @@ def run_blocks(
     for block in blocks:
         if checkpoint_blocks and torch.is_grad_enabled() and h.requires_grad:
             h = torch.utils.checkpoint.checkpoint(step, block, h, use_reentrant=False)
+            if stats is not None:
+                stats["ckpt"] = stats.get("ckpt", 0) + 1
         else:
             h = step(block, h)
+            if stats is not None:
+                stats["plain"] = stats.get("plain", 0) + 1
     return h
 
 
