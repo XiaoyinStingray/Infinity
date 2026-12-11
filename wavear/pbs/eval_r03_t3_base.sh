@@ -20,6 +20,9 @@ export CKPT=""                      # base 2B only: no milestone, no adapters
 export OUT="${OUT:-$E/ar/v1_720p_r03/eval_t3_base}"
 export KTX="${KTX:-8 10 13}"
 export FRAMES="${FRAMES:-17}"
+# T3 (inflated 3D VAE) decodes the whole window in one call; park the AR model
+# on the CPU first so T=17 fits a 24 GiB card.  No numerical effect.
+export WAVEAR_FREE_MODEL_BEFORE_DECODE="${WAVEAR_FREE_MODEL_BEFORE_DECODE:-1}"
 export CLIPS="${CLIPS:-Beauty Bosphorus}"
 export TOKENIZER_CKPT="${TOKENIZER_CKPT:-$TOK_CKPT}"
 export TOKENIZER_SHA="${TOKENIZER_SHA:-$TOK_SHA}"

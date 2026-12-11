@@ -15,6 +15,9 @@ export CKPT="${CKPT:-$E/r01/ckpt_step$STEP.pth}"
 export OUT="${OUT:-$E/eval_$TAG}"
 export KTX="${KTX:-8 10}"
 export FRAMES="${FRAMES:-17}"
+# T3 (inflated 3D VAE) decodes the whole window in one call; park the AR model
+# on the CPU first so T=17 fits a 24 GiB card.  No numerical effect.
+export WAVEAR_FREE_MODEL_BEFORE_DECODE="${WAVEAR_FREE_MODEL_BEFORE_DECODE:-1}"
 export CLIPS="${CLIPS:-Beauty}"
 # r03 checkpoints are trained on T3-20k tokens.  Evaluating them with the stock
 # 2D VAE is not a slower/worse number -- it is a *different experiment* (the
