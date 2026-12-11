@@ -107,6 +107,13 @@ class PrefixPlan:
             return ()
         return tuple((k, t) for k in range(self.k_tx, self.num_scales))
 
+    def first_p_frame(self) -> int:
+        """First P frame: the λ denominator is defined on P frames only."""
+        for t in range(self.frames):
+            if not self.is_i(t):
+                return t
+        raise ValueError("plan has no P frame; λ_k has no target denominator")
+
 
 def gop_plan(grid: Grid, k_tx: int, *, i_period: int | None = None) -> PrefixPlan:
     """One I frame every ``i_period`` frames (default: one GOP per clip)."""
@@ -160,11 +167,23 @@ def mean_rate_bits(
     return total_bits / max(plan.target_tx_tokens(t), 1)
 
 
-def lambda_k(c: float, lambda_star: float, plan: PrefixPlan) -> float:
-    """Eq 7 with the video prefix count; ``C`` defaults to 1 (bits, log2)."""
+def lambda_k(
+    c: float, lambda_star: float, plan: PrefixPlan, target: int | None = None
+) -> float:
+    """Eq 7 with the **target frame's** prefix count (PLAN_MRTC §4).
+
+    ``target`` defaults to the first P frame: every P frame has the same
+    ``N_t(k) = Σ_{s<k} h_s w_s``, so the table stays a function of ``k_tx``.
+    Using the clip-level ``tx_tokens`` (I full + all P) instead would make the
+    denominator k-dependent through the constant I bits.
+    """
     if lambda_star < 0:
         raise ValueError("lambda_star must be >= 0")
-    tokens = plan.tx_tokens()
+    if target is None:
+        target = plan.first_p_frame()
+    if plan.is_i(target):
+        raise ValueError(f"frame {target} is an I anchor; λ_k needs a P target")
+    tokens = plan.target_tx_tokens(target)
     if tokens <= 0:
         raise ValueError("prefix has no tokens")
     return c * lambda_star / tokens
