@@ -44,6 +44,7 @@ MILESTONES="${MILESTONES:-}"
 ADAPTER_EVERY="${ADAPTER_EVERY:-1}"
 ADAPTER_LAYERS="${ADAPTER_LAYERS:-}"
 OFFLOAD_SAVED="${OFFLOAD_SAVED:-1}"
+EMPTY_CACHE="${EMPTY_CACHE:-1}"
 CKPT_MODE="${CKPT_MODE:-frames}"   # frames | blocks
 LORA_RANK="${LORA_RANK:-16}"
 LORA_ALPHA="${LORA_ALPHA:-32}"
@@ -154,6 +155,7 @@ COMMON=(
 [ "${SMALL_MODEL}" != "0" ] && COMMON+=(--random --model-type "${MODEL_TYPE}")
 [ -n "${ADAPTER_LAYERS}" ] && COMMON+=(--adapter-layers "${ADAPTER_LAYERS}")
 [ "${OFFLOAD_SAVED}" != "0" ] && COMMON+=(--offload-saved)
+[ "${EMPTY_CACHE}" != "0" ] && COMMON+=(--empty-cache)
 [ -n "${K_TX_STAGES}" ] && COMMON+=(--k-tx-stages "${K_TX_STAGES}")
 [ -n "${TOKENIZER_CKPT}" ] && COMMON+=(--tokenizer-ckpt "${TOKENIZER_CKPT}")
 [ -n "${TOKENIZER_SHA}" ] && COMMON+=(--tokenizer-sha256 "${TOKENIZER_SHA}")

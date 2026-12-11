@@ -73,6 +73,7 @@ class TrainConfig:
     lr_input: float = 0.0  # input adapter / P head copy; 0 -> use lr
     lr_lora: float = 0.0  # LoRA packs; 0 -> use lr
     offload_saved: bool = False  # keep autograd saved tensors in host RAM
+    empty_cache: bool = False  # return cached blocks to the driver each step
     k_tx_stages: tuple[tuple[float, tuple[int, ...]], ...] = ()  # (until_fraction, choices)
 
     def __post_init__(self) -> None:
@@ -664,6 +665,11 @@ def run(
         # soon as the text projections are trainable (Gate-0 unfreeze).
         step_text = text() if callable(text) else text
         _mem("loop-start", step)
+        if cfg.empty_cache and torch.cuda.is_available():
+            # The allocator reserved 62 GiB of which only 15 was live: the encode
+            # of the next step then could not get 14.5 GiB even though 47 GiB was
+            # free-but-cached.  Return it to the driver once per step (~0.3 s).
+            torch.cuda.empty_cache()
         data_started = time.time()
         step_codes = codes() if callable(codes) else codes
         data_s = time.time() - data_started
@@ -991,6 +997,8 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
                         help="lr of the input adapter / P head copy (0 -> --lr)")
     parser.add_argument("--lr-lora", type=float, default=0.0,
                         help="lr of the LoRA packs (0 -> --lr)")
+    parser.add_argument("--empty-cache", action="store_true",
+                        help="empty the CUDA cache once per step (torch keeps 47 GiB cached)")
     parser.add_argument("--offload-saved", action="store_true",
                         help="keep autograd saved tensors in host RAM (32 adapters on 80G)")
     parser.add_argument("--lora-rank", type=int, default=0, help="0 = no LoRA")
@@ -1274,6 +1282,7 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
         lr_input=args.lr_input,
         lr_lora=args.lr_lora,
         offload_saved=args.offload_saved,
+        empty_cache=args.empty_cache,
         warmup=args.warmup,
         cosine=not args.no_cosine,
         k_tx_stages=k_tx_stages,
