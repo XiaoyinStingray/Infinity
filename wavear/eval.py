@@ -365,6 +365,18 @@ def decode_stream(
         if os.environ.get("WAVEAR_FREE_MODEL_BEFORE_DECODE", "0") == "1":
             model.to("cpu")
             torch.cuda.empty_cache()
+        # bf16 decode: the 3D decoder's group_norm is not autocast-eligible, so
+        # `--tokenizer-amp bf16` still leaves its activations in fp32 and T=17 at
+        # 720p peaks at ~25 GiB.  Casting the module (and the codes) makes the
+        # whole decode bf16 -- half the activations, and bf16 is the precision
+        # tok_train itself used.  Opt-in so fp32 stays the default/reference.
+        dec = os.environ.get("WAVEAR_TOKENIZER_DECODE_DTYPE", "").lower()
+        if dec in ("bf16", "bf"):
+            vae.to(torch.bfloat16)
+            code_sums = [cs.to(torch.bfloat16) for cs in code_sums]
+        elif dec in ("fp16", "float16", "half"):
+            vae.to(torch.float16)
+            code_sums = [cs.to(torch.float16) for cs in code_sums]
         recon = tok_vae.decode(
             vae, torch.cat(code_sums, dim=2), temporal=True
         )

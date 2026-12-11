@@ -29,6 +29,9 @@ export FRAMES="${FRAMES:-17}"
 # T3 (inflated 3D VAE) decodes the whole window in one call; park the AR model
 # on the CPU first so T=17 fits a 24 GiB card.  No numerical effect.
 export WAVEAR_FREE_MODEL_BEFORE_DECODE="${WAVEAR_FREE_MODEL_BEFORE_DECODE:-1}"
+# fp32 decode peaks at ~25 GiB for T=17 (3D group_norm is not autocast-eligible).
+# bf16 is the precision tok_train used; keep it identical across every r03 eval.
+export WAVEAR_TOKENIZER_DECODE_DTYPE="${WAVEAR_TOKENIZER_DECODE_DTYPE:-bf16}"
 export CLIPS="${CLIPS:-Beauty Bosphorus}"
 export TOKENIZER_CKPT="${TOKENIZER_CKPT:-$TOK_CKPT}"
 export TOKENIZER_SHA="${TOKENIZER_SHA:-$TOK_SHA}"
