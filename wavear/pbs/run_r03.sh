@@ -18,6 +18,9 @@ EXP="${EXP:-/gdata1/zhaojy/exp/ProjectInfinity}"
 # prepending cannot shadow the container's torch
 VENV_SITE="$(ls -d /gdata1/zhaojy/envs/infinity/venv/lib/*/site-packages 2>/dev/null | head -1)"
 export PYTHONPATH="${REPO}:${VENV_SITE:-}:${PYTHONPATH:-}"
+# the 33-frame 720p encode allocates big chunks; fragmentation was part of
+# the Gate-1 OOM (torch suggested this flag in the traceback)
+export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
 cd "${REPO}"
 
 CAMPAIGN="${CAMPAIGN:-v1_720p_r03}"

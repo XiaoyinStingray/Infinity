@@ -38,4 +38,4 @@ def test_amp_maps_to_the_tokenizer_training_precision() -> None:
     assert tok.describe()["tokenizer_amp"] == "bf16"
     assert Tokenizer(vae=torch.nn.Identity(), temporal=False, amp="fp32").amp_dtype is None
     with pytest.raises(ValueError):
-        Tokenizer(vae=torch.nn.Identity(), amp="fp16").amp_dtype
+        Tokenizer(vae=torch.nn.Identity(), temporal=False, amp="fp16").amp_dtype
