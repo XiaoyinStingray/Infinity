@@ -1,0 +1,99 @@
+"""Memory-lean ``GroupNorm`` for the inflated 3D VAE (evaluation only).
+
+Why this exists
+---------------
+``flux_vqgan`` normalises 5-D features ``(B, C, T, H, W)``.  PyTorch's
+``group_norm`` upcasts the whole tensor to fp32 and allocates one buffer of that
+size, so at 720p / T=17 the finest stage wants
+
+    17 * 128 * 720 * 1280 * 4 B = 7.47 GiB
+
+in a single allocation -- measured three times on a 24 GiB card, and it is the
+reason a T=17 clip cannot be encoded there (total ~27 GiB).  ``T`` is not a
+batch axis for this op, so chunking it is exact: this module streams over T in
+two passes (stats, then normalise) and keeps only one chunk of fp32 alive.
+
+Opt-in via ``WAVEAR_GROUPNORM_CHUNK=<frames>``; only ``F.group_norm`` changes.
+"""
+
+from __future__ import annotations
+
+import os
+
+import torch
+import torch.nn.functional as F
+
+# captured at import, before any patch, so the fallback can never recurse
+_TORCH_GROUP_NORM = F.group_norm
+_PATCHED = False
+
+
+def _chunked_group_norm(
+    input: torch.Tensor,
+    num_groups: int,
+    weight: torch.Tensor | None = None,
+    bias: torch.Tensor | None = None,
+    eps: float = 1e-5,
+    *,
+    chunk: int = 2,
+) -> torch.Tensor:
+    if input.dim() != 5 or input.shape[2] <= chunk:
+        return _TORCH_GROUP_NORM(input, num_groups, weight, bias, eps)
+
+    b, c, t, h, w = input.shape
+    per_group = c // num_groups
+    n = per_group * t * h * w
+
+    # pass 1: per (batch, group) mean / var over (C/G, T, H, W).  The reduction
+    # runs in fp32 (torch's pairwise summation); only the per-group accumulators
+    # are fp64, so precision does not drift over the whole clip.
+    total = torch.zeros(b, num_groups, dtype=torch.float64, device=input.device)
+    total_sq = torch.zeros_like(total)
+    for i in range(0, t, chunk):
+        x = input[:, :, i : i + chunk].to(torch.float32)
+        x = x.reshape(b, num_groups, -1)
+        total += x.sum(-1).double()
+        total_sq += x.square().sum(-1).double()
+    mean = (total / n).float()
+    var = (total_sq / n - (total / n).square()).clamp_min_(0.0).float()
+    inv = torch.rsqrt(var + eps)
+    mean = mean.reshape(b, num_groups, 1, 1, 1, 1)
+    inv = inv.reshape(b, num_groups, 1, 1, 1, 1)
+
+    w5 = weight.reshape(1, c, 1, 1, 1) if weight is not None else None
+    b5 = bias.reshape(1, c, 1, 1, 1) if bias is not None else None
+
+    # pass 2: normalise one chunk at a time into the (half-size) output buffer.
+    out = torch.empty_like(input)
+    for i in range(0, t, chunk):
+        y = input[:, :, i : i + chunk].to(torch.float32)
+        y = y.reshape(b, num_groups, per_group, -1, h, w)
+        y = (y - mean) * inv
+        y = y.reshape(b, c, -1, h, w)
+        if w5 is not None:
+            y = y * w5
+        if b5 is not None:
+            y = y + b5
+        out[:, :, i : i + chunk] = y.to(input.dtype)
+    return out
+
+
+def patch(chunk: int | None = None) -> int:
+    """Install the chunked op.  ``chunk`` <= 0 disables.  Returns the chunk used."""
+    global _PATCHED
+    if chunk is None:
+        chunk = int(os.environ.get("WAVEAR_GROUPNORM_CHUNK", "0") or 0)
+    if chunk <= 0 or _PATCHED:
+        return chunk
+    F.group_norm = lambda input, num_groups, weight=None, bias=None, eps=1e-5: _chunked_group_norm(
+        input, num_groups, weight, bias, eps, chunk=chunk
+    )
+    _PATCHED = True
+    return chunk
+
+
+def unpatch() -> None:
+    global _PATCHED
+    if _PATCHED:
+        F.group_norm = _TORCH_GROUP_NORM
+        _PATCHED = False

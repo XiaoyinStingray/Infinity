@@ -473,6 +473,13 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
     from .resolution import H_DIV_W_169, register_169, scales_for
 
     register_169()
+    # T=17 at 720p makes group_norm allocate one 7.47 GiB fp32 buffer (see
+    # wavear/vae_mem.py); chunking the temporal axis is exact and keeps a
+    # 24 GiB card viable.  Off unless WAVEAR_GROUPNORM_CHUNK>0.
+    from . import vae_mem
+    _gn_chunk = vae_mem.patch()
+    if _gn_chunk:
+        print(f"[eval] chunked group_norm: {_gn_chunk} frames")
     model_args = json.loads(open(args.model_args).read())
     pn = args.pn or model_args.get("pn", "1M")
     ratio = args.h_div_w if args.h_div_w is not None else H_DIV_W_169

@@ -10,7 +10,7 @@
 #PBS -N wavear720r03gateq
 #PBS -o /gdata1/zhaojy/exp/ProjectInfinity/logs/wavear720r03gateq.${PBS_JOBID}.out
 #PBS -e /gdata1/zhaojy/exp/ProjectInfinity/logs/wavear720r03gateq.${PBS_JOBID}.err
-#PBS -l nodes=1:gpus=1:s
+#PBS -l nodes=1:gpus=1:q
 #PBS -l walltime=3:00:00
 #PBS -r y
 

@@ -25,6 +25,9 @@ export FRAMES="${FRAMES:-17}"
 # on the CPU first so T=17 fits a 24 GiB card.  No numerical effect.
 export WAVEAR_FREE_MODEL_BEFORE_DECODE="${WAVEAR_FREE_MODEL_BEFORE_DECODE:-1}"
 export WAVEAR_TOKENIZER_DTYPE="${WAVEAR_TOKENIZER_DTYPE:-bf16}"
+# group_norm on (B,C,T,H,W) allocates the whole clip in fp32 (7.47 GiB at
+# T=17/720p).  Chunking T is exact and is what makes 24 GiB cards work.
+export WAVEAR_GROUPNORM_CHUNK="${WAVEAR_GROUPNORM_CHUNK:-2}"
 export CLIPS="${CLIPS:-Beauty}"
 # r03 checkpoints are trained on T3-20k tokens.  Evaluating them with the stock
 # 2D VAE is not a slower/worse number -- it is a *different experiment* (the

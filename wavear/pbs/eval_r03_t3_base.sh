@@ -32,6 +32,9 @@ export WAVEAR_FREE_MODEL_BEFORE_DECODE="${WAVEAR_FREE_MODEL_BEFORE_DECODE:-1}"
 # fp32 decode peaks at ~25 GiB for T=17 (3D group_norm is not autocast-eligible).
 # bf16 is the precision tok_train used; keep it identical across every r03 eval.
 export WAVEAR_TOKENIZER_DTYPE="${WAVEAR_TOKENIZER_DTYPE:-bf16}"
+# group_norm on (B,C,T,H,W) allocates the whole clip in fp32 (7.47 GiB at
+# T=17/720p).  Chunking T is exact and is what makes 24 GiB cards work.
+export WAVEAR_GROUPNORM_CHUNK="${WAVEAR_GROUPNORM_CHUNK:-2}"
 export CLIPS="${CLIPS:-Beauty Bosphorus}"
 export TOKENIZER_CKPT="${TOKENIZER_CKPT:-$TOK_CKPT}"
 export TOKENIZER_SHA="${TOKENIZER_SHA:-$TOK_SHA}"
