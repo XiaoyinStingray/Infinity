@@ -1,0 +1,15 @@
+#!/bin/bash
+# Isolation run: k_tx=13 = no AR forwards at all (every cell transmitted), so this
+# measures ONLY "can the T3 decoder produce 17 frames at 720p on 24 GiB?".
+# If this fails, the blocker is the tokenizer's decode, not the AR.
+#PBS -N r03k13
+#PBS -o /gdata1/zhaojy/exp/ProjectInfinity/logs/r03k13.${PBS_JOBID}.out
+#PBS -e /gdata1/zhaojy/exp/ProjectInfinity/logs/r03k13.${PBS_JOBID}.err
+#PBS -l nodes=1:gpus=1:q
+#PBS -l walltime=00:40:00
+cd $PBS_O_WORKDIR
+ulimit -c 0 2>/dev/null || true
+startdocker -P /ghome/zhaojy -D /gdata1/zhaojy/ \
+  -u "--shm-size 32G -e HOME=/gdata1/zhaojy -e USER=zhaojy -e LOGNAME=zhaojy" \
+  -c "env KTX=13 CLIPS=Beauty OUT=/gdata1/zhaojy/exp/ProjectInfinity/ar/v1_720p_r03/eval_t3_k13 bash /ghome/zhaojy/tasks/Infinity/wavear/pbs/eval_r03_t3_base.sh" \
+  bit:5000/xiongzw_py310_torch26
