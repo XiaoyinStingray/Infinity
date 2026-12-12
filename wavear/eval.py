@@ -203,6 +203,34 @@ def _forward_frame(
 
 
 @torch.no_grad()
+def arch_from_state(state: dict, *, fallback: dict | None = None) -> dict:
+    """Recover ``TemporalInfinity``'s architecture from a milestone's state keys.
+
+    The architecture knobs (adapter_every / lora_rank / input_adapter / p_head)
+    are CLI arguments in ``train.py``; they are not ``TrainConfig`` fields, so
+    they never reach the checkpoint's ``extra`` dict.  The *state keys* always
+    do, and they cannot lie.  Returns a kwargs dict for ``TemporalInfinity``.
+    """
+    fallback = fallback or {}
+    keys = list(state.keys())
+    layers = tuple(sorted({int(k.split(".")[1]) for k in keys if k.startswith("adapters.")}))
+    lora_rank = 0
+    for k in keys:
+        if k.startswith("lora.") and k.endswith(".A"):
+            lora_rank = int(state[k].shape[0])
+            break
+    return {
+        "adapter_every": int(fallback.get("adapter_every", 4)),
+        "adapter_layers": layers or None,
+        "lora_rank": lora_rank or int(fallback.get("lora_rank", 0)),
+        "lora_alpha": int(fallback.get("lora_alpha", 32)),
+        "input_adapter": any(k.startswith("input_adapter.") for k in keys)
+        or bool(fallback.get("input_adapter", False)),
+        "p_head": any(k.startswith("p_head.") for k in keys)
+        or bool(fallback.get("p_head", False)),
+    }
+
+
 def decode_stream(
     stream_bytes: bytes,
     *,
@@ -472,6 +500,9 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
     parser.add_argument("--lora-alpha", type=int, default=32)
     parser.add_argument("--input-adapter", action="store_true")
     parser.add_argument("--p-head", action="store_true")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="build the model, load the milestone, print the arch, exit "
+                             "(catches a train/eval contract break without a full encode)")
     parser.add_argument("--decode-only", action="store_true",
                         help="skip the encoder; decode the existing --out/stream.war2")
     args = parser.parse_args(argv)
@@ -566,30 +597,29 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
     # r03 architecture knobs (adapter_every / lora / input adapter / p_head) are
     # CLI args, not config fields -- so they are read off the *state keys*, which
     # cannot lie.  (Trusting flags is how the first gate died on adapters.0.)
+    _fb = dict(
+        adapter_every=hint.get("adapter_every", args.adapter_every),
+        lora_rank=hint.get("lora_rank", args.lora_rank),
+        lora_alpha=hint.get("lora_alpha", args.lora_alpha),
+        input_adapter=hint.get("input_adapter", args.input_adapter),
+        p_head=hint.get("p_head", args.p_head),
+    )
     if state_keys:
-        seen = {int(k.split(".")[1]) for k in state_keys if k.startswith("adapters.")}
-        if seen:
-            hint_layers = tuple(sorted(seen))
-        for k in state_keys:
-            if k.startswith("lora.") and k.endswith(".A"):
-                rank = int((blob["state"][k]).shape[0])
-                hint.setdefault("lora_rank", rank)
-                break
-        if any(k.startswith("input_adapter.") for k in state_keys):
-            hint.setdefault("input_adapter", True)
-        if any(k.startswith("p_head.") for k in state_keys):
-            hint.setdefault("p_head", True)
-    adapter_every = int(hint.get("adapter_every", args.adapter_every))
-    if hint_layers:
-        adapter_layers = hint_layers
-    elif args.adapter_layers:
-        adapter_layers = tuple(int(x) for x in args.adapter_layers.split(",") if x.strip())
-    else:
-        adapter_layers = None
-    lora_rank = int(hint.get("lora_rank", args.lora_rank))
-    lora_alpha = int(hint.get("lora_alpha", args.lora_alpha))
-    input_adapter = bool(hint.get("input_adapter", args.input_adapter))
-    p_head = bool(hint.get("p_head", args.p_head))
+        arch = arch_from_state(blob["state"], fallback=_fb)
+    else:  # no milestone (gamma=0) -> CLI/default architecture
+        arch = arch_from_state({}, fallback=_fb)
+    if hint_layers and not arch["adapter_layers"]:
+        arch["adapter_layers"] = hint_layers
+    if arch["adapter_layers"] is None and args.adapter_layers:
+        arch["adapter_layers"] = tuple(
+            int(x) for x in args.adapter_layers.split(",") if x.strip()
+        )
+    adapter_every = arch["adapter_every"]
+    adapter_layers = arch["adapter_layers"]
+    lora_rank = arch["lora_rank"]
+    lora_alpha = arch["lora_alpha"]
+    input_adapter = arch["input_adapter"]
+    p_head = arch["p_head"]
     print(
         f"[eval] arch: adapters={len(adapter_layers) if adapter_layers else adapter_every} "
         f"(every={adapter_every}) lora={lora_rank}/{lora_alpha} "
@@ -611,6 +641,11 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
 
         report = load_new_parameters(temporal, args.ckpt)
         print(f"[eval] milestone {args.ckpt}: {report}")
+
+    if args.dry_run:
+        n_new = sum(p.numel() for p in temporal.parameters() if p.requires_grad)
+        print(f"[eval] dry-run ok: trainable={n_new:,} ckpt={args.ckpt or '<none>'}")
+        return 0
 
     text = prepare_text(model, null_label(model, 1))
     result = decode_stream(

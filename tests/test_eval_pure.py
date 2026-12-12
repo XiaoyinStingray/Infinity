@@ -74,3 +74,39 @@ def test_psnr_per_frame_extremes() -> None:
     # constant error of 1.0 -> mse 1 -> 10*log10(4/1) = 6.02 dB
     off = psnr_per_frame(torch.ones(1, 3, 2, 4, 4), torch.zeros(1, 3, 2, 4, 4))
     assert torch.allclose(off, torch.full((2,), float(10 * torch.log10(torch.tensor(4.0)))), atol=1e-4)
+
+
+def test_arch_from_state_recovers_r03_modules() -> None:
+    """The gate's two contract breaks (adapters.0, then lora/input_adapter) must
+    be caught by inference from the state keys, not by burning a 15-min job."""
+    import torch
+
+    from wavear.eval import arch_from_state
+
+    t = torch.zeros(1)
+    state = {
+        "adapters.0.gamma": t,
+        "adapters.1.gamma": t,
+        "adapters.31.gamma": t,
+        "lora.b0_mat_qkv.A": torch.zeros(16, 8),
+        "lora.b0_mat_qkv.B": torch.zeros(24, 16),
+        "input_adapter.0.weight": t,
+        "p_head.weight": t,
+        "roles.weight": t,
+    }
+    arch = arch_from_state(state)
+    assert arch["adapter_layers"] == (0, 1, 31)
+    assert arch["lora_rank"] == 16
+    assert arch["input_adapter"] is True
+    assert arch["p_head"] is True
+
+    # an r02-style milestone: 8 adapters (every 4th), no P-only modules
+    r02 = {f"adapters.{i}.gamma": t for i in (3, 7, 11, 15, 19, 23, 27, 31)}
+    a2 = arch_from_state(r02)
+    assert a2["adapter_layers"] == (3, 7, 11, 15, 19, 23, 27, 31)
+    assert a2["lora_rank"] == 0
+    assert a2["input_adapter"] is False and a2["p_head"] is False
+
+    # no checkpoint at all (gamma=0) -> falls back to the CLI/default arch
+    a3 = arch_from_state({}, fallback={"adapter_every": 4, "lora_rank": 0})
+    assert a3["adapter_layers"] is None and a3["adapter_every"] == 4
