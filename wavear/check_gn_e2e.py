@@ -58,6 +58,7 @@ def main() -> int:
           f"{torch.cuda.max_memory_allocated() / 2**30:.2f} GiB")
 
     # reference: stock torch group_norm
+    code_sums = code_sums.to(torch.bfloat16)
     recon_ref = tok_vae.decode(vae, code_sums, temporal=True).float()
     torch.cuda.empty_cache()
 
