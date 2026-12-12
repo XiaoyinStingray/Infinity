@@ -464,6 +464,14 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
     parser.add_argument("--tokenizer-amp", choices=("bf16", "fp32"), default="bf16",
                         help="tokenizer autocast; bf16 is tok_train's own precision "
                              "and ~2x cheaper on the 33-frame encoder")
+    parser.add_argument("--adapter-every", type=int, default=4,
+                        help="ignored when the checkpoint records its own layout")
+    parser.add_argument("--adapter-layers", default=None,
+                        help="comma list; ignored when the checkpoint records its own")
+    parser.add_argument("--lora-rank", type=int, default=0)
+    parser.add_argument("--lora-alpha", type=int, default=32)
+    parser.add_argument("--input-adapter", action="store_true")
+    parser.add_argument("--p-head", action="store_true")
     parser.add_argument("--decode-only", action="store_true",
                         help="skip the encoder; decode the existing --out/stream.war2")
     args = parser.parse_args(argv)
@@ -539,10 +547,45 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
         vae, model_args["model_path"], model_type=model_args.get("model_type", "infinity_2b"),
         pn=pn, bf16=bool(model_args.get("bf16", 1)),
     )
+    # The milestone records the architecture it was trained with (``extra`` is
+    # asdict(TrainConfig), plus ``adapter_layers``).  Trusting CLI defaults here
+    # is how the first r03 gate died: adapters exist on all 32 blocks, the eval
+    # built the r02 default (every 4th), and load_new_parameters rejected it.
+    hint: dict = {}
+    hint_layers: tuple[int, ...] = ()
+    if args.ckpt:
+        try:
+            blob = torch.load(args.ckpt, map_location="cpu", mmap=True, weights_only=False)
+        except Exception:
+            blob = torch.load(args.ckpt, map_location="cpu", weights_only=False)
+        hint = dict(blob.get("extra") or {})
+        hint_layers = tuple(int(x) for x in (blob.get("adapter_layers") or ()))
+    adapter_every = int(hint.get("adapter_every", args.adapter_every))
+    if hint_layers:
+        adapter_layers = hint_layers
+    elif args.adapter_layers:
+        adapter_layers = tuple(int(x) for x in args.adapter_layers.split(",") if x.strip())
+    else:
+        adapter_layers = None
+    lora_rank = int(hint.get("lora_rank", args.lora_rank))
+    lora_alpha = int(hint.get("lora_alpha", args.lora_alpha))
+    input_adapter = bool(hint.get("input_adapter", args.input_adapter))
+    p_head = bool(hint.get("p_head", args.p_head))
+    print(
+        f"[eval] arch: adapters={len(adapter_layers) if adapter_layers else adapter_every} "
+        f"(every={adapter_every}) lora={lora_rank}/{lora_alpha} "
+        f"input_adapter={input_adapter} p_head={p_head}"
+    )
     temporal = TemporalInfinity(
         model, grid=grid,
         plan=IPPlan(frames=grid.frames, num_scales=grid.num_scales,
                     k_tx=args.k_tx, i_period=args.i_period),
+        adapter_every=adapter_every,
+        adapter_layers=adapter_layers,
+        lora_rank=lora_rank,
+        lora_alpha=lora_alpha,
+        input_adapter=input_adapter,
+        p_head=p_head,
     ).to("cuda")
     if args.ckpt:
         from .infinity_trunk import load_new_parameters
