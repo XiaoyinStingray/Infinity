@@ -15,9 +15,23 @@ python -m wavear.eval_metrics --root <base dir with <run>/meta.json>
 from __future__ import annotations
 
 import argparse
+import glob
 import json
 import math
 import os
+import sys
+
+# The image ships an old `lpips` that looks for /opt/conda/weights.pt; the
+# torch-free venv has the package *and* the pre-downloaded weights.  Do this at
+# import time: by the time Lpips() runs, something may already have imported the
+# image's copy, in which case a later sys.path insert cannot help.
+for _site in glob.glob("/gdata1/zhaojy/envs/infinity/venv/lib/*/site-packages"):
+    if os.path.isdir(os.path.join(_site, "lpips", "weights")):
+        sys.path.insert(0, _site)
+        _bad = sys.modules.get("lpips")
+        if _bad is not None and "/opt/conda" in str(getattr(_bad, "__file__", "")):
+            del sys.modules["lpips"]
+        break
 
 import torch
 
