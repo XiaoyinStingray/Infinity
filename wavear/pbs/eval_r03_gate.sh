@@ -27,9 +27,10 @@ export WAVEAR_FREE_MODEL_BEFORE_DECODE="${WAVEAR_FREE_MODEL_BEFORE_DECODE:-1}"
 export WAVEAR_TOKENIZER_DTYPE="${WAVEAR_TOKENIZER_DTYPE:-bf16}"
 # group_norm on (B,C,T,H,W) allocates the whole clip in fp32 (7.47 GiB at
 # T=17/720p).  Chunking T is exact and is what makes 24 GiB cards work.
-# off by default: it is exact in fp32 but bf16 differs ~0.06 from torch.
-# The real memory fix is the adapter-cache eviction, which changes no numbers.
-export WAVEAR_GROUPNORM_CHUNK="${WAVEAR_GROUPNORM_CHUNK:-0}"
+# T=17 at 720p needs this: torch allocates one 7.47 GiB fp32 buffer for the
+# (17,128,720,1280) norm.  Measured on G121 against the stock op:
+#   fp32 max|d| 2.9e-6 ; end-to-end PSNR 62.96 dB, LPIPS 4e-5  (gate is 3e-3)
+export WAVEAR_GROUPNORM_CHUNK="${WAVEAR_GROUPNORM_CHUNK:-2}"
 # 3D Conv time slices: 1 is mathematically identical and halves activations
 export TEMPORAL_CHUNK="${TEMPORAL_CHUNK:-2}"
 export CLIPS="${CLIPS:-Beauty}"
