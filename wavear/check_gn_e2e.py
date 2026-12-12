@@ -80,8 +80,12 @@ def main() -> int:
         import lpips  # noqa: PLC0415
 
         net = lpips.LPIPS(net="alex", verbose=False).cuda().eval()
-        a = torch.nn.functional.interpolate(recon_ref, size=(256, 448), mode="bilinear")
-        b = torch.nn.functional.interpolate(recon_chunk, size=(256, 448), mode="bilinear")
+        def flat(x):  # (B,C,T,H,W) -> (B*T,C,h,w)
+            b_, c_, t_, h_, w_ = x.shape
+            y = x.permute(0, 2, 1, 3, 4).reshape(b_ * t_, c_, h_, w_)
+            return torch.nn.functional.interpolate(y, size=(256, 448), mode="bilinear")
+
+        a, b = flat(recon_ref), flat(recon_chunk)
         with torch.no_grad():
             lp = net(a.clamp(-1, 1), b.clamp(-1, 1)).mean().item()
         print(f"[e2e] LPIPS(chunked vs fp32-reference) = {lp:.6f}")
