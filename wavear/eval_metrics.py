@@ -31,6 +31,13 @@ for _site in glob.glob("/gdata1/zhaojy/envs/infinity/venv/lib/*/site-packages"):
         _bad = sys.modules.get("lpips")
         if _bad is not None and "/opt/conda" in str(getattr(_bad, "__file__", "")):
             del sys.modules["lpips"]
+        # Import it NOW so that wavear.tok_metrics (imported later, inside
+        # _PerceptualBundle) finds the venv copy in sys.modules instead of the
+        # image's one, whose weights path does not exist.
+        try:
+            import lpips as _lpips_venv  # noqa: F401
+        except Exception:  # pragma: no cover - reported when metrics run
+            pass
         break
 
 import torch
