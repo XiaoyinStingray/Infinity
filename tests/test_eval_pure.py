@@ -110,3 +110,15 @@ def test_arch_from_state_recovers_r03_modules() -> None:
     # no checkpoint at all (gamma=0) -> falls back to the CLI/default arch
     a3 = arch_from_state({}, fallback={"adapter_every": 4, "lora_rank": 0})
     assert a3["adapter_layers"] is None and a3["adapter_every"] == 4
+
+
+def test_decode_stream_forces_no_grad() -> None:
+    """Regression: a decorator got displaced and the 17-frame decode built a graph
+    (22.5 GiB).  The guarantee must live inside decode_stream, not in a decorator."""
+    import inspect
+
+    from wavear import eval as ev
+
+    src = inspect.getsource(ev.decode_stream)
+    assert "torch.no_grad()" in src, "decode_stream must enter no_grad itself"
+    assert "with torch.no_grad()" in src

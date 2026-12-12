@@ -136,6 +136,18 @@ def header_for(
     )
 
 
+def decode_stream(*args, **kwargs):
+    """Public entry: decode, always without autograd.
+
+    A ``@torch.no_grad()`` decorator was silently displaced by a function
+    inserted above it (2026-12-12), which left the 17-frame decode building a
+    graph and OOMing at 22.5 GiB.  A context manager cannot be displaced, so the
+    guarantee lives inside the call now.
+    """
+    with torch.no_grad():
+        return _decode_stream_impl(*args, **kwargs)
+
+
 # ----------------------------------------------------------------------
 # decode: stream + model -> pixels
 # ----------------------------------------------------------------------
@@ -202,7 +214,6 @@ def _forward_frame(
     return logits, layout
 
 
-@torch.no_grad()
 def arch_from_state(state: dict, *, fallback: dict | None = None) -> dict:
     """Recover ``TemporalInfinity``'s architecture from a milestone's state keys.
 
@@ -237,7 +248,7 @@ def arch_from_state(state: dict, *, fallback: dict | None = None) -> dict:
     }
 
 
-def decode_stream(
+def _decode_stream_impl(
     stream_bytes: bytes,
     *,
     model,
