@@ -61,6 +61,17 @@ class Lpips:
     """``lpips`` package if importable; weights are pre-downloaded on the cluster."""
 
     def __init__(self, net: str = "alex", device: str = "cuda") -> None:
+        # The image ships an old `lpips` (it looks for /opt/conda/weights.pt) and
+        # the torch-free venv has the package plus the pre-downloaded weights.
+        # PYTHONPATH alone did not win here, so put the venv in front explicitly.
+        import glob
+        import os
+        import sys
+
+        for site in glob.glob("/gdata1/zhaojy/envs/infinity/venv/lib/*/site-packages"):
+            if os.path.isdir(os.path.join(site, "lpips", "weights")):
+                sys.path.insert(0, site)
+                break
         import lpips as lpips_pkg
 
         self.fn = lpips_pkg.LPIPS(net=net).to(device).eval()
