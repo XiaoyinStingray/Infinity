@@ -37,39 +37,68 @@ def _chunked_group_norm(
     *,
     chunk: int = 2,
 ) -> torch.Tensor:
-    if input.dim() != 5 or input.shape[2] <= chunk:
+    """GroupNorm with the sample axis streamed: exact, but no full-size fp32 buffer.
+
+    4-D ``(N, C, H, W)``: chunk ``N``.  ``flux_vqgan`` folds the temporal axis
+    into N for "spatial" norms, which is how a T=17 clip becomes one
+    ``(17, 128, 720, 1280)`` op and asks for 7.47 GiB at once.
+    5-D ``(B, C, T, H, W)``: chunk ``T``.
+    """
+    dim = input.dim()
+    if dim == 4:
+        n, c, h, w = input.shape
+        if n <= chunk:
+            return _TORCH_GROUP_NORM(input, num_groups, weight, bias, eps)
+        per = c // num_groups
+        mean = torch.empty(n, num_groups, dtype=torch.float32, device=input.device)
+        inv = torch.empty_like(mean)
+        for i in range(0, n, chunk):
+            flat = input[i : i + chunk].to(torch.float32).reshape(-1, num_groups, per * h * w)
+            count = flat.shape[-1]
+            tot = flat.sum(-1).double()
+            tot_sq = flat.square().sum(-1).double()
+            mean[i : i + chunk] = (tot / count).float()
+            var = (tot_sq / count - (tot / count).square()).clamp_min_(0.0).float()
+            inv[i : i + chunk] = torch.rsqrt(var + eps)
+        w4 = weight.reshape(1, c, 1, 1) if weight is not None else None
+        b4 = bias.reshape(1, c, 1, 1) if bias is not None else None
+        out = torch.empty_like(input)
+        for i in range(0, n, chunk):
+            y = input[i : i + chunk].to(torch.float32)
+            y = y.reshape(-1, num_groups, per * h * w)
+            y = (y - mean[i : i + chunk].reshape(-1, num_groups, 1)) * inv[
+                i : i + chunk
+            ].reshape(-1, num_groups, 1)
+            y = y.reshape(-1, c, h, w)
+            if w4 is not None:
+                y = y * w4
+            if b4 is not None:
+                y = y + b4
+            out[i : i + chunk] = y.to(input.dtype)
+        return out
+
+    if dim != 5 or input.shape[2] <= chunk:
         return _TORCH_GROUP_NORM(input, num_groups, weight, bias, eps)
 
     b, c, t, h, w = input.shape
-    per_group = c // num_groups
-    n = per_group * t * h * w
-
-    # pass 1: per (batch, group) mean / var over (C/G, T, H, W).  The reduction
-    # runs in fp32 (torch's pairwise summation); only the per-group accumulators
-    # are fp64, so precision does not drift over the whole clip.
+    per = c // num_groups
     total = torch.zeros(b, num_groups, dtype=torch.float64, device=input.device)
     total_sq = torch.zeros_like(total)
     for i in range(0, t, chunk):
-        x = input[:, :, i : i + chunk].to(torch.float32)
-        x = x.reshape(b, num_groups, -1)
+        x = input[:, :, i : i + chunk].to(torch.float32).reshape(b, num_groups, -1)
         total += x.sum(-1).double()
         total_sq += x.square().sum(-1).double()
-    mean = (total / n).float()
-    var = (total_sq / n - (total / n).square()).clamp_min_(0.0).float()
-    inv = torch.rsqrt(var + eps)
-    mean = mean.reshape(b, num_groups, 1, 1, 1, 1)
-    inv = inv.reshape(b, num_groups, 1, 1, 1, 1)
-
+    count = per * t * h * w
+    mean = (total / count).float().reshape(b, num_groups, 1, 1, 1, 1)
+    var = (total_sq / count - (total / count).square()).clamp_min_(0.0).float()
+    inv = torch.rsqrt(var + eps).reshape(b, num_groups, 1, 1, 1, 1)
     w5 = weight.reshape(1, c, 1, 1, 1) if weight is not None else None
     b5 = bias.reshape(1, c, 1, 1, 1) if bias is not None else None
-
-    # pass 2: normalise one chunk at a time into the (half-size) output buffer.
     out = torch.empty_like(input)
     for i in range(0, t, chunk):
         y = input[:, :, i : i + chunk].to(torch.float32)
-        y = y.reshape(b, num_groups, per_group, -1, h, w)
-        y = (y - mean) * inv
-        y = y.reshape(b, c, -1, h, w)
+        y = y.reshape(b, num_groups, per, -1, h, w)
+        y = ((y - mean) * inv).reshape(b, c, -1, h, w)
         if w5 is not None:
             y = y * w5
         if b5 is not None:
