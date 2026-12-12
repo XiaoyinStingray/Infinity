@@ -55,8 +55,10 @@ class _PerceptualBundle:
         self.dists = None
         try:
             self.dists = Dists(device=device)
-        except ImportError as exc:
-            print(f"[eval] DISTS unavailable: {exc}")
+        except Exception as exc:  # ImportError, or a missing weight file
+            # Any DISTS failure must not take LPIPS down with it: the outer
+            # handler would report "LPIPS unavailable" for a DISTS problem.
+            print(f"[eval] DISTS unavailable: {type(exc).__name__}: {exc}")
 
     def lpips(self, recon, gt):
         return self.perceptual(recon, gt)
