@@ -263,6 +263,20 @@ def decode_stream(
     every cell's prefix is known (``limit >= K - 1``, or the last suffix pass):
     earlier passes hold garbage hiddens for the not-yet-decoded cells.
     """
+    # The 3D VAE is only needed for the *pixel* step, which happens after the
+    # whole AR loop -- but its encoder+decoder (~1-2 GiB) sit on the card the
+    # entire time.  On a 24 GiB card the AR decode was 38 MiB short, so park both
+    # halves; the quantizer stays (bits_to_codes needs it every cell).
+    _parked = False
+    if temporal_vae and os.environ.get("WAVEAR_SPLIT_VAE", "1") == "1":
+        for _mod in ("encoder", "decoder"):
+            _m = getattr(vae, _mod, None)
+            if _m is not None:
+                _m.to("cpu")
+                _parked = True
+        if _parked:
+            torch.cuda.empty_cache()
+
     stream = Bitstream.from_bytes(stream_bytes)
     header = stream.header
     if header.frames != grid.frames or header.scales != grid.num_scales:
@@ -399,8 +413,8 @@ def decode_stream(
         if os.environ.get("WAVEAR_FREE_MODEL_BEFORE_DECODE", "0") == "1":
             model.to("cpu")
             torch.cuda.empty_cache()
-        if os.environ.get("WAVEAR_SPLIT_VAE", "1") == "1" and hasattr(vae, "encoder"):
-            vae.encoder.to("cpu")
+        if _parked:
+            vae.decoder.to("cuda")
             torch.cuda.empty_cache()
         # bf16 decode: the 3D decoder's group_norm is not autocast-eligible, so
         # `--tokenizer-amp bf16` still leaves its activations in fp32 and T=17 at
@@ -629,15 +643,7 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
         )
         # The encoder and decoder never run at the same time, and their weights
         # are ~hundreds of MB on a 24 GiB card that is short by tens of MB.
-        _dec_off = False
-        if os.environ.get("WAVEAR_SPLIT_VAE", "1") == "1" and hasattr(vae, "decoder"):
-            vae.decoder.to("cpu")
-            _dec_off = True
-            torch.cuda.empty_cache()
         codes = tokenizer.encode(frames.cuda(), schedule)
-        if _dec_off:
-            vae.decoder.to(frames.device if frames.is_cuda else "cuda")
-            torch.cuda.empty_cache()
         stream = encode_stream(codes, plan, header)
         del codes, frames
         torch.cuda.empty_cache()
