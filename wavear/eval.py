@@ -444,7 +444,11 @@ def _decode_stream_impl(
         # whole decode bf16 -- half the activations, and bf16 is the precision
         # tok_train itself used.  Opt-in so fp32 stays the default/reference.
         dec = os.environ.get("WAVEAR_TOKENIZER_DTYPE", "").lower()
-        if dec in ("bf16", "bf"):
+        # the CPU path already pinned the decoder to fp32; casting the codes to
+        # bf16 here is what raised "Input type BFloat16 and bias type float".
+        if dec_dev == "cpu":
+            pass
+        elif dec in ("bf16", "bf"):
             code_sums = [cs.to(torch.bfloat16) for cs in code_sums]
         elif dec in ("fp16", "float16", "half"):
             code_sums = [cs.to(torch.float16) for cs in code_sums]
