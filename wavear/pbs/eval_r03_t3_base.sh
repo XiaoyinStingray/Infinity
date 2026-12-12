@@ -41,8 +41,12 @@ export WAVEAR_GROUPNORM_CHUNK="${WAVEAR_GROUPNORM_CHUNK:-2}"
 # T=17 decode needs >24 GiB on the GPU; CPU decode keeps T exact.
 # nearest upsample is per-frame: chunking T is exact and saves ~4 GiB.
 export WAVEAR_UPSAMPLE_CHUNK="${WAVEAR_UPSAMPLE_CHUNK:-2}"
-# CPU decode is the fallback only (it is exact but slow)
-export WAVEAR_DECODE_DEVICE="${WAVEAR_DECODE_DEVICE:-cuda}"
+# T=17 decode does not fit 24 GiB on the GPU (measured), and it is cheap: the
+# decoder takes 1.5 s at T=3 / 2.8 s at T=6 on the GPU, i.e. ~6 min for T=17 on
+# the CPU (fp32) vs ~8 s on the GPU.  The AR loop is the expensive part, so the
+# CPU decode costs ~12 min/clip and is exact.  Every r03 eval uses it, so the
+# numbers stay comparable.
+export WAVEAR_DECODE_DEVICE="${WAVEAR_DECODE_DEVICE:-cpu}"
 # 3D Conv time slices: 1 is mathematically identical and halves activations
 export TEMPORAL_CHUNK="${TEMPORAL_CHUNK:-2}"
 export CLIPS="${CLIPS:-Beauty Bosphorus}"
