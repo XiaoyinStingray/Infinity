@@ -53,8 +53,12 @@ def main() -> int:
 
     per = _PerceptualBundle(device="cuda")
     gt = gt_eval.permute(1, 0, 2, 3).unsqueeze(0).cuda() * 2 - 1
-    print("| codec | crf | bpp | PSNR | LPIPS | t-LPIPS |")
-    print("|---|---|---|---|---|---|")
+    gt_b = gt_base.permute(1, 0, 2, 3).unsqueeze(0).cuda() * 2 - 1
+    print(f"[check] GT variants: LPIPS of GT_base vs GT_eval = "
+          f"{float(per.lpips(gt_b, gt).mean()):.4f} (how much the two GT paths differ "
+          f"in the metric itself)")
+    print("| codec | crf | bpp | PSNR | LPIPS | t-LPIPS | LPIPS(GT_base) |")
+    print("|---|---|---|---|---|---|---|")
     for crf in CRFS:
         hevc = os.path.join(WORK, f"c{crf}.hevc")
         dec = os.path.join(WORK, f"c{crf}.yuv")
@@ -65,8 +69,10 @@ def main() -> int:
         bpp = os.path.getsize(hevc) * 8 / (W * H * T)
         rec = rgb_from_yuv(dec).permute(1, 0, 2, 3).unsqueeze(0).cuda() * 2 - 1
         psnr = float(10 * torch.log10(4.0 / ((rec - gt) ** 2).mean()))
+        lp_eval = float(per.lpips(rec, gt).mean())
+        lp_base = float(per.lpips(rec, gt_b).mean())
         print(f"| x265 | {crf} | {bpp:.5f} | {psnr:.2f} | "
-              f"{float(per.lpips(rec, gt).mean()):.4f} | {float(per.t_lpips(rec, gt).mean()):.4f} |",
+              f"{lp_eval:.4f} | {float(per.t_lpips(rec, gt).mean()):.4f} | {lp_base:.4f} |",
               flush=True)
     return 0
 
