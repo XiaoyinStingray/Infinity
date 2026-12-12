@@ -426,7 +426,16 @@ def _decode_stream_impl(
         if os.environ.get("WAVEAR_FREE_MODEL_BEFORE_DECODE", "0") == "1":
             model.to("cpu")
             torch.cuda.empty_cache()
-        if _parked:
+        dec_dev = os.environ.get("WAVEAR_DECODE_DEVICE", "cuda").lower()
+        if dec_dev == "cpu":
+            # T=17 at 720p: the 3D decoder's final nearest-upsample alone is
+            # [1,256,17,720,1280] (~4 GiB bf16) and the whole decode needs >24 GiB
+            # -- measured, and it is the last wall on a 24 GiB card.  Decoding on
+            # the CPU keeps T=17 exact; it is only slower.
+            vae.decoder.to("cpu").float()
+            torch.cuda.empty_cache()
+            code_sums = [cs.cpu().float() for cs in code_sums]
+        elif _parked:
             vae.decoder.to("cuda")
             torch.cuda.empty_cache()
         # bf16 decode: the 3D decoder's group_norm is not autocast-eligible, so
