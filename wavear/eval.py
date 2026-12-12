@@ -219,7 +219,13 @@ def arch_from_state(state: dict, *, fallback: dict | None = None) -> dict:
         if k.startswith("lora.") and k.endswith(".A"):
             lora_rank = int(state[k].shape[0])
             break
+    etime_rows = 0
+    for k in keys:
+        if k.startswith("adapters.") and k.endswith(".b_dt.weight"):
+            etime_rows = int(state[k].shape[0])
+            break
     return {
+        "etime_rows": etime_rows,
         "adapter_every": int(fallback.get("adapter_every", 4)),
         "adapter_layers": layers or None,
         "lora_rank": lora_rank or int(fallback.get("lora_rank", 0)),
@@ -547,41 +553,6 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
     # The tokenizer is per-frame: every scale entry must carry t=1.
     schedule = tok_vae.schedule_for(ratio, num_scales, pn) if args.h_div_w is not None         else tok_vae.schedule_169(num_scales)
     grid = tok_vae.grid_for(args.frames, ratio, num_scales, pn) if args.h_div_w is not None         else tok_vae.grid_169(args.frames, num_scales=num_scales)
-    plan = gop_plan(grid, args.k_tx, i_period=args.i_period)
-    header = header_for(grid, plan, args.height, args.width, i_period=args.i_period)
-
-    # Encode BEFORE the AR model is loaded.  The 3D VAE's group_norm allocates a
-    # full-resolution fp32 feature map (17x128x720x1280 = 7.47 GiB at T=17 720p),
-    # so the encoder peak is what decides whether a 24 GiB card can evaluate at
-    # all.  The 2B (~4.5 GiB) is not needed until decode, and holding it here is
-    # the difference between 20.4 GiB (fits) and 25 GiB (OOM).
-    if args.decode_only:
-        with open(os.path.join(args.out, "stream.war2"), "rb") as handle:
-            stream = Bitstream.from_bytes(handle.read())
-        load_meta = {}
-    else:
-        src_h = args.source_height or args.height
-        src_w = args.source_width or args.width
-        frames, load_meta = load_clip(
-            args.clip, height=src_h, width=src_w, frames=args.frames,
-            source_fps=args.source_fps, fps=args.fps,
-            out_height=args.height, out_width=args.width,
-        )
-        codes = tokenizer.encode(frames.cuda(), schedule)
-        stream = encode_stream(codes, plan, header)
-        del codes, frames
-        torch.cuda.empty_cache()
-
-    # Two pieces: the frozen 2B from --model-args, then the milestone (new
-    # parameters only) from --ckpt, exactly like training saves it.
-    model = load_infinity_checkpoint(
-        vae, model_args["model_path"], model_type=model_args.get("model_type", "infinity_2b"),
-        pn=pn, bf16=bool(model_args.get("bf16", 1)),
-    )
-    # The milestone records the architecture it was trained with (``extra`` is
-    # asdict(TrainConfig), plus ``adapter_layers``).  Trusting CLI defaults here
-    # is how the first r03 gate died: adapters exist on all 32 blocks, the eval
-    # built the r02 default (every 4th), and load_new_parameters rejected it.
     hint: dict = {}
     hint_layers: tuple[int, ...] = ()
     state_keys: list[str] = []
@@ -620,6 +591,52 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
     lora_alpha = arch["lora_alpha"]
     input_adapter = arch["input_adapter"]
     p_head = arch["p_head"]
+    # The Δt table is sized by the training GOP, so a 17-frame r03 run records 17
+    # rows and an eval built with --i-period 33 would mismatch by 16 rows.
+    if arch.get("etime_rows", 0) > 1:
+        trained_period = int(arch["etime_rows"]) - 1
+        if trained_period != args.i_period:
+            print(
+                f"[eval] i_period {args.i_period} -> {trained_period} "
+                f"(follows the checkpoint's Δt table)"
+            )
+            args.i_period = trained_period
+
+    plan = gop_plan(grid, args.k_tx, i_period=args.i_period)
+    header = header_for(grid, plan, args.height, args.width, i_period=args.i_period)
+
+    # Encode BEFORE the AR model is loaded.  The 3D VAE's group_norm allocates a
+    # full-resolution fp32 feature map (17x128x720x1280 = 7.47 GiB at T=17 720p),
+    # so the encoder peak is what decides whether a 24 GiB card can evaluate at
+    # all.  The 2B (~4.5 GiB) is not needed until decode, and holding it here is
+    # the difference between 20.4 GiB (fits) and 25 GiB (OOM).
+    if args.decode_only:
+        with open(os.path.join(args.out, "stream.war2"), "rb") as handle:
+            stream = Bitstream.from_bytes(handle.read())
+        load_meta = {}
+    else:
+        src_h = args.source_height or args.height
+        src_w = args.source_width or args.width
+        frames, load_meta = load_clip(
+            args.clip, height=src_h, width=src_w, frames=args.frames,
+            source_fps=args.source_fps, fps=args.fps,
+            out_height=args.height, out_width=args.width,
+        )
+        codes = tokenizer.encode(frames.cuda(), schedule)
+        stream = encode_stream(codes, plan, header)
+        del codes, frames
+        torch.cuda.empty_cache()
+
+    # Two pieces: the frozen 2B from --model-args, then the milestone (new
+    # parameters only) from --ckpt, exactly like training saves it.
+    model = load_infinity_checkpoint(
+        vae, model_args["model_path"], model_type=model_args.get("model_type", "infinity_2b"),
+        pn=pn, bf16=bool(model_args.get("bf16", 1)),
+    )
+    # The milestone records the architecture it was trained with (``extra`` is
+    # asdict(TrainConfig), plus ``adapter_layers``).  Trusting CLI defaults here
+    # is how the first r03 gate died: adapters exist on all 32 blocks, the eval
+    # built the r02 default (every 4th), and load_new_parameters rejected it.
     print(
         f"[eval] arch: adapters={len(adapter_layers) if adapter_layers else adapter_every} "
         f"(every={adapter_every}) lora={lora_rank}/{lora_alpha} "
