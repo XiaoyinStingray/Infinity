@@ -58,9 +58,9 @@ def main() -> int:
     ref = os.path.join(WORK, "ref.yuv")
     make_ref(UVG, ref, 1080, 1920, 120)
 
-    from wavear.eval_metrics import Lpips
+    from wavear.eval_metrics import _PerceptualBundle
 
-    lpips = Lpips(device="cuda")
+    lpips = _PerceptualBundle(device="cuda")
     gt = yuv_to_rgb(ref).unsqueeze(0).cuda() * 2 - 1
 
     print("| codec | crf | bpp | PSNR | LPIPS | t-LPIPS |")
