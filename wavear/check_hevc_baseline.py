@@ -61,7 +61,7 @@ def main() -> int:
     from wavear.eval_metrics import _PerceptualBundle
 
     lpips = _PerceptualBundle(device="cuda")
-    gt = yuv_to_rgb(ref).unsqueeze(0).cuda() * 2 - 1
+    gt = yuv_to_rgb(ref).permute(1, 0, 2, 3).unsqueeze(0).cuda() * 2 - 1  # (1,3,T,H,W)
 
     print("| codec | crf | bpp | PSNR | LPIPS | t-LPIPS |")
     print("|---|---|---|---|---|---|")
@@ -73,7 +73,7 @@ def main() -> int:
              "-x265-params", "log-level=none", "-f", "hevc", hevc])
         run([FF, "-y", "-i", hevc, "-f", "rawvideo", "-pix_fmt", "yuv420p", dec])
         bpp = os.path.getsize(hevc) * 8 / (W * H * T)
-        rec = yuv_to_rgb(dec).unsqueeze(0).cuda() * 2 - 1
+        rec = yuv_to_rgb(dec).permute(1, 0, 2, 3).unsqueeze(0).cuda() * 2 - 1
         psnr = float(10 * torch.log10(4.0 / ((rec - gt) ** 2).mean()))
         lp = float(lpips.lpips(rec, gt).mean())
         tl = float(lpips.t_lpips(rec, gt).mean())
