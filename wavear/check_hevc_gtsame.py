@@ -17,7 +17,7 @@ FF = "/gdata1/zhaojy/tools/ffmpeg/ffmpeg"
 UVG = "/gdata1/zhaojy/datasets/test/UVG/Beauty_1920x1080_120fps_420_8bit_YUV.yuv"
 H, W, T = 720, 1280, 17
 WORK = "/tmp/hevc_gt"
-CRFS = [16, 20, 24]
+CRFS = [18, 19]
 
 
 def run(cmd):
