@@ -19,6 +19,8 @@ else
 # T3 is an inflated 3D VAE with no temporal cache API, so the whole window is
 # encoded/decoded at once and 17 frames needs >24 GiB.
 FRAMES="${FRAMES:-17}"
+# 3D Conv slices per call; 1 halves the activation peak (identical math)
+TEMPORAL_CHUNK="${TEMPORAL_CHUNK:-2}"
 fi
 CLIPS="${CLIPS:-Beauty Bosphorus HoneyBee}"
 # tokenizer pin (T3 package); empty = the stock 2D VAE (r01/r02 comparisons)
@@ -43,7 +45,7 @@ for c in ${CLIPS}; do
       --clip "${UVG}/${c}_1920x1080_120fps_420_8bit_YUV.yuv" \
       --source-fps 120 --fps 16 --source-height 1080 --source-width 1920 \
       --height 720 --width 1280 --frames "${FRAMES}" --k-tx "${k}" --i-period 33 \
-      --pn 1M --out "${d}" "${TOK_ARGS[@]}" 2>&1 | tee "${OUT}/_logs/${c}_k${k}.log" | tail -4
+      --temporal-chunk "${TEMPORAL_CHUNK:-2}" --pn 1M --out "${d}" "${TOK_ARGS[@]}" 2>&1 | tee "${OUT}/_logs/${c}_k${k}.log" | tail -4
   done
 done
 
