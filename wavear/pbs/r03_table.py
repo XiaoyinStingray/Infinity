@@ -9,7 +9,9 @@ def rows(root: str) -> list[tuple]:
     for name in sorted(os.listdir(root)):
         d = os.path.join(root, name)
         meta = os.path.join(d, "meta.json")
-        mets = os.path.join(d, "metrics.json")
+        mets = os.path.join(d, "metrics_eval.json")
+        if not os.path.isfile(mets):
+            mets = os.path.join(d, "metrics.json")
         if not os.path.isfile(meta):
             continue
         m = json.load(open(meta))
