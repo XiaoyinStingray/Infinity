@@ -18,7 +18,9 @@ UVG = "/gdata1/zhaojy/datasets/test/UVG"
 
 def psnr(a, b):
     mse = ((a - b) ** 2).mean().item()
-    return 10 * torch.log10(torch.tensor(4.0)).item() - 10 * torch.log10(max(mse, 1e-12))
+    import math
+
+    return 10 * math.log10(4.0) - 10 * math.log10(max(mse, 1e-12))
 
 
 def main() -> int:
