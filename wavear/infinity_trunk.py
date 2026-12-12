@@ -696,6 +696,21 @@ class TemporalInfinity(nn.Module):
                         keep.add(slot.cell[1])
         return keep
 
+    def evict_unread(self, cache: dict, t: int) -> None:
+        """Drop cache entries for frames no later query can read.
+
+        Call this after frame ``t`` has been published.  Without it the cache
+        grows to ``layers x T x frame_hidden`` (~24 GiB at 32 adapters / 17
+        frames) even though only the I anchor and the previous frame are ever
+        referenced -- measured on the real BEN plan.
+        """
+        if not cache:
+            return
+        keep = self._retained_frames(t)
+        for bucket in cache.values():
+            for cell in [c for c in bucket if c[1] not in keep]:
+                del bucket[cell]
+
     def needed_ref_cells(self, t: int) -> tuple:
         """Cells of frame ``t`` that a *later* frame will read from the cache.
 
@@ -770,10 +785,7 @@ class TemporalInfinity(nn.Module):
                     cache.setdefault(layer, {}).update(bucket)
                 # evict frames no later query can read: without this the cache
                 # grows to layers x T x frame_hidden (~24 GiB at 32 adapters).
-                keep = self._retained_frames(t)
-                for bucket in cache.values():
-                    for cell in [c for c in bucket if c[1] not in keep]:
-                        del bucket[cell]
+                self.evict_unread(cache, t)
             elif frame_cache:
                 cache = frame_cache
             outs.append(logits_t)

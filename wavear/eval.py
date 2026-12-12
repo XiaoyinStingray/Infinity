@@ -408,6 +408,8 @@ def _decode_stream_impl(
             bits_by_cell[cell] = bits
             q_by_cell[cell] = bits_to_codes(vae.quantizer, bits, h, w)
 
+        if hasattr(temporal, "evict_unread"):
+            temporal.evict_unread(cache, t)
         q_list = [q_by_cell[(k, t)] for k in range(grid.num_scales)]
         code_sum = tok_vae.sum_codes([q_list], schedule)
         code_sums.append(code_sum)
