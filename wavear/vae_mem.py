@@ -126,3 +126,54 @@ def unpatch() -> None:
     if _PATCHED:
         F.group_norm = _TORCH_GROUP_NORM
         _PATCHED = False
+
+
+# ---------------------------------------------------------------------------
+# Temporal-chunked nearest upsample
+# ---------------------------------------------------------------------------
+_UPSAMPLE_CHUNK = 0
+
+
+def patch_upsample(chunk: int | None = None) -> int:
+    """Stream the 3D decoder's ``F.interpolate`` over T.
+
+    ``Upsample.forward`` runs ``interpolate(x, (1,2,2), 'nearest')`` on the whole
+    clip.  Nearest upsampling is *per frame*, so chunking T is exact -- and at
+    T=17 / 720p that single call allocates ~4 GiB, which is the last wall on a
+    24 GiB card.  Returns the chunk size (0 = disabled).
+    """
+    global _UPSAMPLE_CHUNK
+    if chunk is None:
+        chunk = int(os.environ.get("WAVEAR_UPSAMPLE_CHUNK", "0") or 0)
+    if chunk <= 0 or _UPSAMPLE_CHUNK:
+        return _UPSAMPLE_CHUNK or chunk
+
+    from infinity.models.bsq_vae.flux_vqgan import Upsample
+
+    original = Upsample.forward
+
+    def forward(self, x):  # noqa: ANN001
+        sf = self.scale_factor
+        if (
+            x.dim() != 5
+            or getattr(self, "use_pxsl", False)
+            or x.shape[2] <= chunk
+            or not isinstance(sf, tuple)
+        ):
+            return original(self, x)
+        b, c, t, h, w = x.shape
+        st, sh, sw = sf
+        out = torch.empty(
+            (b, c, int(t * st), int(h * sh), int(w * sw)),
+            dtype=x.dtype,
+            device=x.device,
+        )
+        for i in range(0, t, chunk):
+            out[:, :, i : i + chunk] = F.interpolate(
+                x[:, :, i : i + chunk], scale_factor=sf, mode="nearest"
+            )
+        return self.conv(out)
+
+    Upsample.forward = forward
+    _UPSAMPLE_CHUNK = int(chunk)
+    return _UPSAMPLE_CHUNK

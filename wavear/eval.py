@@ -562,6 +562,9 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
     # 24 GiB card viable.  Off unless WAVEAR_GROUPNORM_CHUNK>0.
     from . import vae_mem
     _gn_chunk = vae_mem.patch()
+    _up_chunk = vae_mem.patch_upsample()
+    if _up_chunk:
+        print(f"[eval] chunked upsample: {_up_chunk} frames")
     if _gn_chunk:
         print(f"[eval] chunked group_norm: {_gn_chunk} frames")
     model_args = json.loads(open(args.model_args).read())

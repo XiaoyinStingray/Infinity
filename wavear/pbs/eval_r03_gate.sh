@@ -32,7 +32,10 @@ export WAVEAR_TOKENIZER_DTYPE="${WAVEAR_TOKENIZER_DTYPE:-bf16}"
 #   fp32 max|d| 2.9e-6 ; end-to-end PSNR 62.96 dB, LPIPS 4e-5  (gate is 3e-3)
 export WAVEAR_GROUPNORM_CHUNK="${WAVEAR_GROUPNORM_CHUNK:-2}"
 # T=17 decode needs >24 GiB on the GPU; CPU decode keeps T exact.
-export WAVEAR_DECODE_DEVICE="${WAVEAR_DECODE_DEVICE:-cpu}"
+# nearest upsample is per-frame: chunking T is exact and saves ~4 GiB.
+export WAVEAR_UPSAMPLE_CHUNK="${WAVEAR_UPSAMPLE_CHUNK:-2}"
+# CPU decode is the fallback only (it is exact but slow)
+export WAVEAR_DECODE_DEVICE="${WAVEAR_DECODE_DEVICE:-cuda}"
 # 3D Conv time slices: 1 is mathematically identical and halves activations
 export TEMPORAL_CHUNK="${TEMPORAL_CHUNK:-2}"
 export CLIPS="${CLIPS:-Beauty}"
