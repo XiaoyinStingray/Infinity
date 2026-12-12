@@ -1,0 +1,12 @@
+#!/bin/bash
+# Single point (Beauty/k8) to get a number in ~8 min instead of 2 h.
+# GPU decode with group_norm chunk=1 -- the last attempt was 1.76 GiB short at
+# chunk=2, so this halves that buffer and keeps the decode on the GPU.
+#PBS -N r03p_base
+#PBS -o /gdata1/zhaojy/exp/ProjectInfinity/logs/r03p_base.${PBS_JOBID}.out
+#PBS -e /gdata1/zhaojy/exp/ProjectInfinity/logs/r03p_base.${PBS_JOBID}.err
+#PBS -l nodes=1:gpus=1:s
+#PBS -l walltime=01:00:00
+cd $PBS_O_WORKDIR
+ulimit -c 0 2>/dev/null || true
+startdocker -P /ghome/zhaojy -D /gdata1/zhaojy/   -u "--shm-size 32G -e HOME=/gdata1/zhaojy -e USER=zhaojy -e LOGNAME=zhaojy"   -c "env KTX=8 CLIPS=Beauty WAVEAR_GROUPNORM_CHUNK=1 WAVEAR_DECODE_DEVICE=cuda bash /ghome/zhaojy/tasks/Infinity/wavear/pbs/eval_r03_t3_base.sh"   bit:5000/xiongzw_py310_torch26
