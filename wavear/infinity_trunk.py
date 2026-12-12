@@ -590,6 +590,7 @@ class TemporalInfinity(nn.Module):
         capture: bool = True,
         p_frame: bool | None = None,
         checkpoint_blocks: bool | None = None,
+        capture_cells=None,
     ):
         """Block loop for an already assembled sequence (shared by both paths)."""
         if p_frame is None:
@@ -614,6 +615,7 @@ class TemporalInfinity(nn.Module):
             layout.frames,
             geometry=self.geometry,
             cache=cache,
+            capture_cells=capture_cells,
         )
         step.rope = self.frame_rope()
         step.capture_detach = capture_detach
@@ -674,6 +676,44 @@ class TemporalInfinity(nn.Module):
         )
         return logits, layout
 
+    def _retained_frames(self, t: int) -> set:
+        """Frames whose cached hidden must survive after frame ``t`` is done.
+
+        Measured on the real 13-scale / 17-frame BEN plan: every reference with
+        Δt >= 2 points at frame 0 (the I anchor), and Δt == 1 is the previous
+        frame.  Keeping all 17 frames costs layers x 17 x frame_hidden (~24 GiB
+        at 32 adapters); keeping only the frames a future query can still read is
+        exact and costs ~3 frames.
+        """
+        keep = set()
+        for t2 in range(t + 1, self.plan.frames):
+            if self.plan.is_i(t2):
+                keep.add(t2)
+                continue
+            for k in range(self.grid.num_scales):
+                for slot in ref_slots(self.grid, self.plan, (k, t2), geometry=self.geometry):
+                    if slot.cell[1] <= t:
+                        keep.add(slot.cell[1])
+        return keep
+
+    def needed_ref_cells(self, t: int) -> tuple:
+        """Cells of frame ``t`` that a *later* frame will read from the cache.
+
+        The cache exists only to serve references; storing every cell of every
+        frame costs ``layers x frames x frame_hidden`` -- at 32 adapters and 17
+        frames that is ~24 GiB, which is exactly what killed the T=17 eval on a
+        24 GiB card.  Keeping only the referenced cells is exact.
+        """
+        need = set()
+        for t2 in range(t + 1, self.plan.frames):
+            if self.plan.is_i(t2):
+                continue
+            for k in range(self.grid.num_scales):
+                for slot in ref_slots(self.grid, self.plan, (k, t2), geometry=self.geometry):
+                    if slot.cell[1] == t:
+                        need.add(slot.cell)
+        return tuple(sorted(need))
+
     def _forward_per_frame(self, codes: ClipCodes, text: TextCtx, layout, cache):
         """Run the window frame by frame, keeping the chain rule across frames.
 
@@ -721,12 +761,19 @@ class TemporalInfinity(nn.Module):
                 )
             else:
                 logits_t, hidden, _ = self.forward_from_x(
-                    x, frame_layout, text, cache=frame_cache, capture_detach=False
+                    x, frame_layout, text, cache=frame_cache, capture_detach=False,
+                    capture_cells=self.needed_ref_cells(t),
                 )
             # publish this frame's hidden (with graph) for the later frames
             if cache is not None:
                 for layer, bucket in frame_cache.items():
                     cache.setdefault(layer, {}).update(bucket)
+                # evict frames no later query can read: without this the cache
+                # grows to layers x T x frame_hidden (~24 GiB at 32 adapters).
+                keep = self._retained_frames(t)
+                for bucket in cache.values():
+                    for cell in [c for c in bucket if c[1] not in keep]:
+                        del bucket[cell]
             elif frame_cache:
                 cache = frame_cache
             outs.append(logits_t)

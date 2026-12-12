@@ -79,10 +79,16 @@ def test_chunked_group_norm_gpu_bf16_close_to_fp32() -> None:
     x = torch.randn(17, 64, 45, 80, device="cuda", dtype=torch.float32)
     w = torch.randn(64, device="cuda")
     b = torch.randn(64, device="cuda")
-    ref = F.group_norm(x, 8, w, b, 1e-5)
+    # apples to apples: chunked bf16 vs torch bf16 (comparing against fp32 would
+    # just measure bf16 rounding, ~0.06 on GN outputs of order 3)
+    ref_bf16 = F.group_norm(x.bfloat16(), 8, w, b, 1e-5).float()
     got = vae_mem._chunked_group_norm(x.bfloat16(), 8, w, b, 1e-5, chunk=2).float()
-    err = (got - ref).abs().max().item()
-    assert err < 0.05, f"bf16 max|Δ|={err:.3e}"
+    err = (got - ref_bf16).abs().max().item()
+    assert err < 0.01, f"bf16 max|Δ| vs torch-bf16={err:.3e}"
+
+    # and the bf16 result must stay within a sane distance of the fp32 reference
+    ref32 = F.group_norm(x, 8, w, b, 1e-5)
+    assert (got - ref32).abs().max().item() < 0.1
 
 
 @_gpu

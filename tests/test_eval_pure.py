@@ -122,3 +122,23 @@ def test_decode_stream_forces_no_grad() -> None:
     src = inspect.getsource(ev.decode_stream)
     assert "torch.no_grad()" in src, "decode_stream must enter no_grad itself"
     assert "with torch.no_grad()" in src
+
+
+def test_retained_frames_keeps_only_the_anchor_and_recent() -> None:
+    """Cache eviction: with 32 adapters / 17 frames, keeping everything is ~24 GiB
+    (the T=17 eval OOM).  Only frame 0 (the I anchor) and the previous frame can
+    still be referenced, so those are what must survive."""
+    from wavear.grid import Scale, Grid
+    from wavear.ip import IPPlan
+    from wavear.infinity_trunk import TemporalInfinity
+
+    K, T = 3, 6
+    grid = Grid(scales=tuple(Scale(i, i + 1, i + 1) for i in range(K)), frames=T)
+    plan = IPPlan(frames=T, num_scales=K, k_tx=1, i_period=T)
+    stub = TemporalInfinity.__new__(TemporalInfinity)
+    stub.grid, stub.plan, stub.geometry = grid, plan, "ben"
+    for t in range(1, T - 1):
+        keep = stub._retained_frames(t)
+        assert 0 in keep, f"the I anchor must be retained at t={t}, got {keep}"
+        assert max(keep) <= T - 1
+        assert len(keep) < T, f"no eviction at t={t}: {keep}"

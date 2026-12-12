@@ -145,6 +145,7 @@ class AdapterStep:
         frames: Iterable[int],
         geometry: str = "ben",
         cache: dict[int, dict[Cell, torch.Tensor]] | None = None,
+        capture_cells: Iterable[Cell] | None = None,
     ) -> "AdapterStep":
         frames = tuple(frames)
         queries: list[Cell] = []
@@ -162,7 +163,10 @@ class AdapterStep:
             query_cells=tuple(queries),
             ref_slots=slots,
             cache=cache,
-            capture_cells=tuple(layout.ranges),
+            # capturing every cell of the frame costs layers x frames x the whole
+            # frame hidden (~24 GiB at 32 layers / 17 frames); callers that know
+            # the reference geometry can pass just the cells a later frame reads.
+            capture_cells=tuple(capture_cells) if capture_cells is not None else tuple(layout.ranges),
         )
 
 
