@@ -1,0 +1,12 @@
+#!/bin/bash
+#PBS -N r01repro
+#PBS -o /gdata1/zhaojy/exp/ProjectInfinity/logs/r01repro.${PBS_JOBID}.out
+#PBS -e /gdata1/zhaojy/exp/ProjectInfinity/logs/r01repro.${PBS_JOBID}.err
+#PBS -l nodes=1:gpus=1:s
+#PBS -l walltime=01:00:00
+cd $PBS_O_WORKDIR
+ulimit -c 0 2>/dev/null || true
+startdocker -P /ghome/zhaojy -D /gdata1/zhaojy/ \
+  -u "--shm-size 32G -e HOME=/gdata1/zhaojy -e USER=zhaojy -e LOGNAME=zhaojy" \
+  -c "bash /ghome/zhaojy/tasks/Infinity/wavear/pbs/eval_r01_repro.sh" \
+  bit:5000/xiongzw_py310_torch26
