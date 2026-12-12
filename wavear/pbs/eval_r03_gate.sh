@@ -29,7 +29,7 @@ export WAVEAR_TOKENIZER_DTYPE="${WAVEAR_TOKENIZER_DTYPE:-bf16}"
 # T=17/720p).  Chunking T is exact and is what makes 24 GiB cards work.
 export WAVEAR_GROUPNORM_CHUNK="${WAVEAR_GROUPNORM_CHUNK:-2}"
 # 3D Conv time slices: 1 is mathematically identical and halves activations
-export TEMPORAL_CHUNK="${TEMPORAL_CHUNK:-1}"
+export TEMPORAL_CHUNK="${TEMPORAL_CHUNK:-2}"
 export CLIPS="${CLIPS:-Beauty}"
 # r03 checkpoints are trained on T3-20k tokens.  Evaluating them with the stock
 # 2D VAE is not a slower/worse number -- it is a *different experiment* (the

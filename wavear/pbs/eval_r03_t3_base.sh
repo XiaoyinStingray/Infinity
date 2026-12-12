@@ -36,7 +36,7 @@ export WAVEAR_TOKENIZER_DTYPE="${WAVEAR_TOKENIZER_DTYPE:-bf16}"
 # T=17/720p).  Chunking T is exact and is what makes 24 GiB cards work.
 export WAVEAR_GROUPNORM_CHUNK="${WAVEAR_GROUPNORM_CHUNK:-2}"
 # 3D Conv time slices: 1 is mathematically identical and halves activations
-export TEMPORAL_CHUNK="${TEMPORAL_CHUNK:-1}"
+export TEMPORAL_CHUNK="${TEMPORAL_CHUNK:-2}"
 export CLIPS="${CLIPS:-Beauty Bosphorus}"
 export TOKENIZER_CKPT="${TOKENIZER_CKPT:-$TOK_CKPT}"
 export TOKENIZER_SHA="${TOKENIZER_SHA:-$TOK_SHA}"

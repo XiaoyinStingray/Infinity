@@ -399,6 +399,9 @@ def decode_stream(
         if os.environ.get("WAVEAR_FREE_MODEL_BEFORE_DECODE", "0") == "1":
             model.to("cpu")
             torch.cuda.empty_cache()
+        if os.environ.get("WAVEAR_SPLIT_VAE", "1") == "1" and hasattr(vae, "encoder"):
+            vae.encoder.to("cpu")
+            torch.cuda.empty_cache()
         # bf16 decode: the 3D decoder's group_norm is not autocast-eligible, so
         # `--tokenizer-amp bf16` still leaves its activations in fp32 and T=17 at
         # 720p peaks at ~25 GiB.  Casting the module (and the codes) makes the
@@ -624,7 +627,17 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
             source_fps=args.source_fps, fps=args.fps,
             out_height=args.height, out_width=args.width,
         )
+        # The encoder and decoder never run at the same time, and their weights
+        # are ~hundreds of MB on a 24 GiB card that is short by tens of MB.
+        _dec_off = False
+        if os.environ.get("WAVEAR_SPLIT_VAE", "1") == "1" and hasattr(vae, "decoder"):
+            vae.decoder.to("cpu")
+            _dec_off = True
+            torch.cuda.empty_cache()
         codes = tokenizer.encode(frames.cuda(), schedule)
+        if _dec_off:
+            vae.decoder.to(frames.device if frames.is_cuda else "cuda")
+            torch.cuda.empty_cache()
         stream = encode_stream(codes, plan, header)
         del codes, frames
         torch.cuda.empty_cache()
