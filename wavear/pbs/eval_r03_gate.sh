@@ -19,7 +19,7 @@ STEP="${STEP:-250}"
 TAG="${TAG:-ckpt$STEP}"
 export CKPT="${CKPT:-$E/r01/ckpt_step$STEP.pth}"
 export OUT="${OUT:-$E/eval_$TAG}"
-export KTX="${KTX:-8 10}"
+export KTX="${KTX:-8 9 10}"
 export FRAMES="${FRAMES:-17}"
 # T3 (inflated 3D VAE) decodes the whole window in one call; park the AR model
 # on the CPU first so T=17 fits a 24 GiB card.  No numerical effect.
