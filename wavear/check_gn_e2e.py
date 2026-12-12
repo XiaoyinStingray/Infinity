@@ -63,7 +63,9 @@ def main() -> int:
     torch.cuda.empty_cache()
 
     # chunked: the memory fix
-    vae_mem.patch(2)
+    chunk = int(os.environ.get("CHUNK", "1"))
+    vae_mem.patch(chunk)
+    print(f"[e2e] chunked group_norm chunk={chunk}")
     recon_chunk = tok_vae.decode(vae, code_sums, temporal=True).float()
     vae_mem.unpatch()
     torch.cuda.empty_cache()
