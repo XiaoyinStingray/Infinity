@@ -177,3 +177,71 @@ def patch_upsample(chunk: int | None = None) -> int:
     Upsample.forward = forward
     _UPSAMPLE_CHUNK = int(chunk)
     return _UPSAMPLE_CHUNK
+
+
+# ---------------------------------------------------------------------------
+# In-place temporal concatenation for the 3D Conv
+# ---------------------------------------------------------------------------
+_CONV_INPLACE = False
+
+
+def patch_conv_inplace(enabled: bool | None = None) -> bool:
+    """Write each temporal slice straight into the output buffer.
+
+    ``Conv.forward`` collects the per-slice outputs in a list and then
+    ``torch.cat``s them, so the peak is 2x the output (7.47 GiB for the decoder's
+    finest stage at T=17) -- and the CPU fallback it tries on OOM moves the same
+    tensor back to the GPU, which cannot help.  Preallocating and filling the
+    buffer in place halves the peak and is numerically identical (same conv
+    calls, same order).
+    """
+    global _CONV_INPLACE
+    if enabled is None:
+        enabled = os.environ.get("WAVEAR_CONV_INPLACE", "1") == "1"
+    if not enabled or _CONV_INPLACE:
+        return _CONV_INPLACE
+
+    from infinity.models.bsq_vae.conv import Conv
+
+    original = Conv.forward
+
+    def forward(self, x):  # noqa: ANN001
+        if self.cnn_type != "3d" or x.dim() != 5:
+            return original(self, x)
+        step = self.slice_seq_len + self.stride[0] - 1
+        if x.shape[2] <= self.slice_seq_len:
+            return original(self, x)
+
+        out = None
+        cursor = 0
+        for i in range(0, x.shape[2], step):
+            st, en = i, min(i + self.slice_seq_len, x.shape[2])
+            piece = x[:, :, st:en]
+            if i == 0:
+                piece = F.pad(piece, (self.padding[2], self.padding[2],
+                                      self.padding[1], self.padding[1],
+                                      self.padding[0], 0))
+            else:
+                pad0 = self.kernel_size[0] - 1
+                piece = F.pad(piece, (self.padding[2], self.padding[2],
+                                      self.padding[1], self.padding[1],
+                                      pad0, 0))
+                piece[:, :, :pad0,
+                      self.padding[1]:piece.shape[-2] - self.padding[1],
+                      self.padding[2]:piece.shape[-1] - self.padding[2]] += x[:, :, i - pad0:i]
+            y = self.conv(piece)
+            if out is None:
+                out = torch.empty(
+                    (y.shape[0], y.shape[1], x.shape[2] // 1, y.shape[3], y.shape[4]),
+                    dtype=y.dtype,
+                    device=y.device,
+                ) if self.stride[0] == 1 else None
+                if out is None:  # temporal stride 2: fall back to the list form
+                    return original(self, x)
+            out[:, :, cursor:cursor + y.shape[2]] = y
+            cursor += y.shape[2]
+        return out[:, :, :cursor]
+
+    Conv.forward = forward
+    _CONV_INPLACE = True
+    return True
