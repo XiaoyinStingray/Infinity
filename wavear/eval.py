@@ -553,6 +553,7 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
     # built the r02 default (every 4th), and load_new_parameters rejected it.
     hint: dict = {}
     hint_layers: tuple[int, ...] = ()
+    state_keys: list[str] = []
     if args.ckpt:
         try:
             blob = torch.load(args.ckpt, map_location="cpu", mmap=True, weights_only=False)
@@ -560,6 +561,24 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
             blob = torch.load(args.ckpt, map_location="cpu", weights_only=False)
         hint = dict(blob.get("extra") or {})
         hint_layers = tuple(int(x) for x in (blob.get("adapter_layers") or ()))
+        state_keys = list((blob.get("state") or {}).keys())
+    # The checkpoint is the authority.  `extra` is asdict(TrainConfig), and the
+    # r03 architecture knobs (adapter_every / lora / input adapter / p_head) are
+    # CLI args, not config fields -- so they are read off the *state keys*, which
+    # cannot lie.  (Trusting flags is how the first gate died on adapters.0.)
+    if state_keys:
+        seen = {int(k.split(".")[1]) for k in state_keys if k.startswith("adapters.")}
+        if seen:
+            hint_layers = tuple(sorted(seen))
+        for k in state_keys:
+            if k.startswith("lora.") and k.endswith(".A"):
+                rank = int((blob["state"][k]).shape[0])
+                hint.setdefault("lora_rank", rank)
+                break
+        if any(k.startswith("input_adapter.") for k in state_keys):
+            hint.setdefault("input_adapter", True)
+        if any(k.startswith("p_head.") for k in state_keys):
+            hint.setdefault("p_head", True)
     adapter_every = int(hint.get("adapter_every", args.adapter_every))
     if hint_layers:
         adapter_layers = hint_layers
