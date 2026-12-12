@@ -8,10 +8,10 @@
 #
 #   ssh ghead; cd /ghome/zhaojy/tasks/Infinity; qsub -q batch wavear/pbs/eval_r03_t3_base.pbs
 #   log: /gdata1/zhaojy/exp/ProjectInfinity/logs/wavear720r03base.${PBS_JOBID}.out
-#PBS -N wavear720r03baseE
-#PBS -o /gdata1/zhaojy/exp/ProjectInfinity/logs/wavear720r03baseE.${PBS_JOBID}.out
-#PBS -e /gdata1/zhaojy/exp/ProjectInfinity/logs/wavear720r03baseE.${PBS_JOBID}.err
-#PBS -l nodes=1:gpus=1:e
+#PBS -N wavear720r03baseq
+#PBS -o /gdata1/zhaojy/exp/ProjectInfinity/logs/wavear720r03baseq.${PBS_JOBID}.out
+#PBS -e /gdata1/zhaojy/exp/ProjectInfinity/logs/wavear720r03baseq.${PBS_JOBID}.err
+#PBS -l nodes=1:gpus=1:q
 #PBS -l walltime=3:00:00
 #PBS -r y
 

@@ -7,10 +7,10 @@
 # Submit only AFTER exp/ar/v1_720p_r03/r01/ckpt_step<STEP>.pth exists:
 #   ssh ghead; cd /ghome/zhaojy/tasks/Infinity
 #   qsub -q batch -v STEP=250 wavear/pbs/eval_r03_gate_e.pbs
-#PBS -N wavear720r03gate
-#PBS -o /gdata1/zhaojy/exp/ProjectInfinity/logs/wavear720r03gate.${PBS_JOBID}.out
-#PBS -e /gdata1/zhaojy/exp/ProjectInfinity/logs/wavear720r03gate.${PBS_JOBID}.err
-#PBS -l nodes=1:gpus=1:e
+#PBS -N wavear720r03gateq
+#PBS -o /gdata1/zhaojy/exp/ProjectInfinity/logs/wavear720r03gateq.${PBS_JOBID}.out
+#PBS -e /gdata1/zhaojy/exp/ProjectInfinity/logs/wavear720r03gateq.${PBS_JOBID}.err
+#PBS -l nodes=1:gpus=1:q
 #PBS -l walltime=3:00:00
 #PBS -r y
 
