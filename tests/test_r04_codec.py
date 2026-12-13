@@ -33,7 +33,7 @@ from wavear.protocol import (
     pack_cell_chunks,
     unpack_cell_chunks,
 )
-from wavear.token import ClipCodes, codesum_at, ref_frame_cells, same_frame_cells, scale_schedule
+from wavear.token import ClipCodes, scale_schedule
 
 D = 4
 
@@ -72,21 +72,33 @@ class StubVae:
         self.quantizer = StubQuantizer()
 
 
-def make_codes(grid: Grid, frames: int, seed: int = 0) -> ClipCodes:
+def make_codes(grid: Grid, frames: int, seed: int = 0, flip: float = 0.1) -> ClipCodes:
+    """Frame 0 random, every later frame a 10%-flipped copy of the previous one.
+
+    That is the situation r04 is built for (and what makes "AC beats raw"
+    meaningful here): a random target would make any prior confidently wrong,
+    and the coded length would exceed the raw packer for a reason that has
+    nothing to do with the coder.
+    """
     gen = torch.Generator().manual_seed(seed)
     mag = ref_magnitude(D)
     q, bits = {}, {}
     for t in range(frames):
         for k in range(grid.num_scales):
             h, w = grid.scale(k).height, grid.scale(k).width
-            b = (torch.rand(1, h * w, D, generator=gen) > 0.5).float()
+            if t == 0:
+                b = (torch.rand(1, h * w, D, generator=gen) > 0.5).float()
+            else:
+                b = bits[(k, t - 1)].clone()
+                turn = torch.rand(1, h * w, D, generator=gen) < flip
+                b = torch.where(turn, 1.0 - b, b)
             q[(k, t)] = ((b * 2 - 1) * mag).reshape(1, h, w, D).permute(0, 3, 1, 2).contiguous()
             bits[(k, t)] = b
     return ClipCodes(q_by_cell=q, bits_by_cell=bits, scale_schedule=scale_schedule(grid))
 
 
 def fake_forward(temporal, grid, frame, codes, text, cache, capture, depth):
-    """Deterministic, prefix-only forward: predict the coarser cells of this frame.
+    """Deterministic, prefix-only forward: predict the previous frame's cell.
 
     Cell ``k``'s logits therefore depend on cells ``< k`` and on nothing else --
     the same causality the real mask enforces, which is what makes a
@@ -107,11 +119,11 @@ def fake_forward(temporal, grid, frame, codes, text, cache, capture, depth):
         cell = (k, frame)
         sl = layout.token_slice(cell)
         h, w = grid.scale(k).height, grid.scale(k).width
-        coarse = codesum_at(q, grid, cell, same_frame_cells(grid, cell))
-        if coarse is None:
+        prev = q.get((k, frame - 1))
+        if prev is None:
             values = torch.full((1, h * w, depth), 0.5)
         else:
-            values = coarse.flatten(2).transpose(1, 2) * 3.0
+            values = prev.flatten(2).transpose(1, 2) * 3.0
         margins[:, sl] = values
     if plan.is_i(frame):
         pass
