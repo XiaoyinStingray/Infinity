@@ -1,0 +1,20 @@
+#!/bin/bash
+# Gate 1: 2 optimizer steps on one A800; exits 1 if memory/loss/keys are not OK.
+# The 120 h run is submitted with -W depend=afterok:<this job>, so a failed
+# preflight can never cost the long slot.
+#PBS -N r04gate1q
+#PBS -o /gdata1/zhaojy/exp/ProjectInfinity/logs/r04gate1q.${PBS_JOBID}.out
+#PBS -e /gdata1/zhaojy/exp/ProjectInfinity/logs/r04gate1q.${PBS_JOBID}.err
+# HEDGE gate: same 2-step check on a Q node, separate OUT/RUN so the two
+# preflights cannot race.  Whichever passes first releases the 120 h job.
+#PBS -l nodes=1:gpus=1:Q
+#PBS -l walltime=02:00:00
+#PBS -r y
+
+cd $PBS_O_WORKDIR
+ulimit -c 0 2>/dev/null || true
+
+startdocker -P /ghome/zhaojy -D /gdata1/zhaojy/ \
+  -u "--shm-size 64G -e HOME=/gdata1/zhaojy -e TORCH_EXTENSIONS_DIR=/gdata1/zhaojy/.cache/torch_extensions -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True -e USER=zhaojy -e LOGNAME=zhaojy" \
+  -c "env OUT=/gdata1/zhaojy/exp/ProjectInfinity/ar/v1_720p_r04_preflight_q RUN=preflight_q REPO=/ghome/zhaojy/tasks/Infinity bash /ghome/zhaojy/tasks/Infinity/wavear/pbs/r04_preflight.sh" \
+  bit:5000/xiongzw_py310_torch26
