@@ -620,3 +620,32 @@ def test_eval_recovers_the_m1_stream_count_from_the_weights(tmp_path) -> None:
         save_new_parameters(temporal, path)
         blob = torch.load(path, map_location="cpu", weights_only=False)
         assert _resid_streams_from_state(blob["state"]) == streams
+
+
+def test_fit_gain_ce_is_two_sided() -> None:
+    """The cost of a partly-wrong token has two sides; dropping one inflates s0.
+
+    With hit=0.97 on every token the best achievable cost is H(0.97)=0.194
+    bits/bit, reached when p=0.97 (s0 ~ 7).  The old one-sided objective scored
+    that same configuration at 0.0009 and pushed s0 to the cap, i.e. it made the
+    prior confidently wrong -- which is what the first real step measured
+    (bpp_ideal 0.97 vs r03's 0.048).
+    """
+    import math
+
+    from wavear.prior import fit_gain_ce
+
+    mag = ref_magnitude(D_BITS)
+    n = 4000
+    m = torch.zeros(n)
+    hit = torch.full((n,), 0.97)
+    s0 = fit_gain_ce(m, hit, 0.0, 0.0, mag)  # w = 0.5 everywhere
+    assert 2.0 < s0 < 20.0, s0
+
+    def ce(gain: float) -> float:
+        p = torch.sigmoid(torch.tensor(2.0 * gain * mag * 0.5)).clamp(1e-6, 1 - 1e-6)
+        return float(-(hit * torch.log2(p) + (1 - hit) * torch.log2(1 - p)).mean())
+
+    entropy = -(0.97 * math.log2(0.97) + 0.03 * math.log2(0.03))
+    assert ce(s0) <= entropy + 0.02, (ce(s0), entropy)
+    assert ce(min(s0 * 3.0, 100.0)) > ce(s0) + 0.05   # overconfidence must hurt

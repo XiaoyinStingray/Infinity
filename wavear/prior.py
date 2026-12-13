@@ -336,10 +336,16 @@ def fit_gain_ce(
     if m_t.numel() == 0:
         return 0.0
     w = torch.sigmoid(float(a) + float(b) * m_t)
-    z = 2.0 * ref_mag * w * (2.0 * hit - 1.0)  # (signed) logit margin per unit s0
-
+    # `hit` is the fraction of a token's 32 bits that match the reference.  With
+    # the symmetric injection, P(the copy bit is right) = sigmoid(2 s0 w |q|), so
+    # the cost is **two-sided**: the bits that match cost -log2 p and the ones
+    # that do not cost -log2(1-p).  Writing it as -log2 sigmoid(s0 z) with
+    # z = 2|q|w(2hit-1) silently drops the wrong side: at hit=0.97 with p=0.999
+    # it reports 0.0009 bits/bit instead of the true 0.36, which pushes s0 from
+    # ~7 to ~26 and leaves a prior that is confidently wrong on 15% of the bits.
     def ce(s0: float) -> float:
-        return float(-torch.log2(torch.sigmoid(s0 * z).clamp_min(1e-12)).mean())
+        p = torch.sigmoid(2.0 * float(s0) * ref_mag * w).clamp(1e-6, 1 - 1e-6)
+        return float(-(hit * torch.log2(p) + (1.0 - hit) * torch.log2(1.0 - p)).mean())
 
     lo, hi = 0.0, clip / max(ref_mag * float(w.mean()), 1e-6)
     for _ in range(int(iters)):
