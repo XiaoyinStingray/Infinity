@@ -269,3 +269,33 @@ def test_build_temporal_random_init_ignores_the_ckpt_path(monkeypatch, tmp_path)
     )
     assert called["load"] == 0
     assert temporal.ar_report == {"random_init": True}
+
+
+def test_copy_codes_are_frame0_everywhere() -> None:
+    """AR ask r04 (a)/(b): duplicated-code decode is a valid code set."""
+    import importlib.util
+    import pathlib
+
+    root = pathlib.Path(__file__).resolve().parents[1]
+    spec = importlib.util.spec_from_file_location(
+        "tok_ask_r04", root / "tools" / "tok_ask_r04.py"
+    )
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)  # type: ignore[union-attr]
+
+    from wavear.tok_vae import decode, encode_clip_gop, sum_codes_from_cells
+
+    vae = _unfrozen_vae()
+    vae.requires_grad_(False)
+    frames = rand_frames(1, 4, 16)
+    codes, _ = encode_clip_gop(
+        vae, frames, TINY_SCHEDULE, temporal=True, i_period=4
+    )
+    copied = mod.copy_codes(codes, 4)
+    assert {t for _, t in copied.q_by_cell} == {0, 1, 2, 3}
+    for cell, q in copied.q_by_cell.items():
+        assert q is codes.q_by_cell[(cell[0], 0)]
+    with torch.no_grad():
+        rec = decode(vae, sum_codes_from_cells(copied), temporal=True)
+    assert rec.shape == frames.shape
+    assert torch.isfinite(rec).all()
