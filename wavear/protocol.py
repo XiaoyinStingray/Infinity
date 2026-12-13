@@ -37,6 +37,10 @@ FLAG_HAS_CORRECTION = 1 << 0
 FLAG_CAPTION = 1 << 1
 FLAG_GEN_ARGMAX = 1 << 2
 FLAG_HAS_I_MASK = 1 << 3
+#: payload is arithmetic-coded per transmitted cell instead of raw bits (r04 M4)
+FLAG_ENTROPY_AC = 1 << 4
+#: which AC implementation produced it (same math, different byte layout)
+FLAG_AC_PYTHON = 1 << 5
 
 MASK_IDS = ("a2", "ben")
 GEN_MODES = ("argmax",)
@@ -61,6 +65,8 @@ class Header:
     gen_mode: str = "argmax"
     has_correction: bool = False
     caption: bool = False
+    entropy_ac: bool = False
+    ac_python: bool = False
     i_flags: tuple[bool, ...] = ()
 
     def __post_init__(self) -> None:
@@ -140,6 +146,10 @@ class Header:
         if self.gen_mode == "argmax":
             flags |= FLAG_GEN_ARGMAX
         flags |= FLAG_HAS_I_MASK
+        if self.entropy_ac:
+            flags |= FLAG_ENTROPY_AC
+        if self.ac_python:
+            flags |= FLAG_AC_PYTHON
 
         head = struct.pack(
             _HEADER_FMT,
@@ -206,6 +216,8 @@ class Header:
             gen_mode="argmax",
             has_correction=bool(flags & FLAG_HAS_CORRECTION),
             caption=bool(flags & FLAG_CAPTION),
+            entropy_ac=bool(flags & FLAG_ENTROPY_AC),
+            ac_python=bool(flags & FLAG_AC_PYTHON),
             i_flags=i_flags,
         )
         return header, _HEADER_SIZE + i_count
@@ -340,3 +352,113 @@ class RawBitCoder:
     def decode_like(self, stream: bytes, like: torch.Tensor) -> torch.Tensor:
         flat = self.decode(stream)
         return flat[: like.numel()].reshape(like.shape)
+
+
+# ----------------------------------------------------------------------
+# probability quantisation (shared by every coder, so encoder == decoder)
+# ----------------------------------------------------------------------
+PROB_BITS = 12
+PROB_ONE = 1 << 16  # CDF universe (torchac's int16 normalised format)
+PROB_STEP = PROB_ONE >> PROB_BITS
+
+
+def quantize_prob(p1: torch.Tensor, bits: int = PROB_BITS) -> torch.Tensor:
+    """``p(bit=1)`` -> int32 CDF step in ``[step, 65536 - step]``.
+
+    Both sides of a real coder must agree bit for bit, and they do not: the
+    encoder scores a whole frame's transmitted cells in one pass while the
+    decoder must score one scale at a time (scale k's probabilities need scale
+    <k's *decoded* codes).  Those two sums agree in exact arithmetic and differ
+    by ~1e-3 in bf16, which is enough to move a symbol across a bin boundary and
+    desync the whole stream.  Snapping to a 12-bit grid first is what makes the
+    stream robust; ``p`` is clamped away from 0/1 so no symbol is uncodable.
+    """
+    levels = 1 << int(bits)
+    step = PROB_ONE >> int(bits)
+    q = (p1.detach().float().clamp(0.0, 1.0) * levels).round().clamp(1, levels - 1)
+    return (q * step).to(torch.int32)
+
+
+class TorchACBitCoder:
+    """``torchac`` (prebuilt, ships with the cluster image) behind a 2-symbol API.
+
+    ``encode`` / ``decode`` take a ``(N, 2)`` probability tensor and ``(N,)``
+    bits, i.e. one *cell* at a time: see :func:`pack_cell_chunks` for why a cell
+    (not the whole payload) is the framing unit.
+    """
+
+    def __init__(self, prob_bits: int = PROB_BITS) -> None:
+        import torchac  # the only coder: never imported on a machine without it
+
+        self._ac = torchac
+        self.prob_bits = int(prob_bits)
+
+    def _cdf(self, probabilities: torch.Tensor) -> torch.Tensor:
+        probs = probabilities.detach().float().reshape(-1, 2)
+        p1 = quantize_prob(probs[:, 1], self.prob_bits)
+        p0 = PROB_ONE - p1
+        cdf = torch.stack([p0, torch.full_like(p0, PROB_ONE)], dim=0)  # (2, N)
+        return cdf.unsqueeze(1).to(torch.int16)  # torchac wants (C, B, N)
+
+    def encode(self, symbols: torch.Tensor, probabilities: torch.Tensor) -> bytes:
+        sym = symbols.reshape(1, -1).to(torch.int16)
+        return self._ac.encode_int16_normalized_cdf(self._cdf(probabilities), sym)
+
+    def decode(self, stream: bytes, probabilities: torch.Tensor) -> torch.Tensor:
+        count = probabilities.reshape(-1, 2).shape[0]
+        shell = torch.zeros(1, count, dtype=torch.int16)
+        out = self._ac.decode_int16_normalized_cdf(self._cdf(probabilities), shell)
+        return out.reshape(-1).to(torch.bool)
+
+
+def make_coder() -> TorchACBitCoder:
+    """The one entropy coder.  Raises (with the fix) if the image lacks it."""
+    try:
+        return TorchACBitCoder()
+    except ImportError as exc:  # pragma: no cover - depends on the image
+        raise ImportError(
+            "entropy coding needs `torchac` (prebuilt on the cluster image: "
+            "`import torchac` compiles in ~10 s the first time). Use "
+            "--entropy-coder raw to evaluate without it."
+        ) from exc
+
+
+# ----------------------------------------------------------------------
+# per-cell payload framing
+# ----------------------------------------------------------------------
+# An arithmetic stream is not self-delimiting, and the decoder must decode one
+# scale at a time (scale k's probabilities need scale <k's decoded codes).  One
+# self-contained stream per transmitted cell costs 2 bytes per cell (~280 bytes
+# on a 17-frame k8 clip) and keeps the decoder a plain loop.
+def pack_cell_chunks(chunks: list[bytes]) -> bytes:
+    out = bytearray()
+    out += struct.pack("<H", len(chunks))
+    for chunk in chunks:
+        if len(chunk) > 0xFFFF:
+            raise ValueError(f"cell stream is {len(chunk)} bytes, framing is u16")
+        out += struct.pack("<H", len(chunk))
+        out += chunk
+    return bytes(out)
+
+
+def unpack_cell_chunks(payload: bytes, count: int) -> list[bytes]:
+    if len(payload) < 2:
+        raise ValueError("AC payload is missing its cell count")
+    (declared,) = struct.unpack("<H", payload[:2])
+    if declared != count:
+        raise ValueError(f"AC payload declares {declared} cells, expected {count}")
+    cursor = 2
+    out: list[bytes] = []
+    for index in range(count):
+        if cursor + 2 > len(payload):
+            raise ValueError(f"AC payload truncated at cell {index}")
+        (size,) = struct.unpack("<H", payload[cursor : cursor + 2])
+        cursor += 2
+        chunk = payload[cursor : cursor + size]
+        if len(chunk) != size:
+            raise ValueError(f"AC cell {index} declares {size} bytes, got {len(chunk)}")
+        cursor += size
+        out.append(chunk)
+    if cursor != len(payload):
+        raise ValueError(f"{len(payload) - cursor} trailing bytes in the AC payload")
+    return out

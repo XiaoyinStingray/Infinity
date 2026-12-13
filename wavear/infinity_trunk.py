@@ -45,6 +45,7 @@ from .ip import IPPlan
 from .layout import VideoLayout, tile_rope_cache
 from .lora import build_lora, lora_enabled
 from .model import AdapterStep, CellInput, assemble_input, run_blocks
+from .prior import PriorConfig, ResAdapter, ResidPrior
 from .slots import ref_slots
 from .temporal import DenseTemporal, RefRoles, TemporalAdapter
 from .token import ClipCodes, codesum_at, ref_frame_cells, same_frame_cells
@@ -254,6 +255,13 @@ class TemporalInfinity(nn.Module):
         input_adapter: bool = False,
         input_adapter_hidden: int | None = None,
         p_head: bool = False,
+        residual_input: bool = False,
+        resid_prior: bool = False,
+        prior_suffix: bool = True,
+        prior_clip: float = 5.0,
+        per_token_gate: bool = False,
+        ref_jitter: float = 0.0,
+        resid_hidden: int | None = None,
     ) -> None:
         super().__init__()
         self.model = model
@@ -292,7 +300,8 @@ class TemporalInfinity(nn.Module):
         self.adapters = nn.ModuleDict(
             {
                 str(layer): TemporalAdapter(
-                    dim=dim, num_heads=heads, roles=self.roles, max_dt=max_dt
+                    dim=dim, num_heads=heads, roles=self.roles, max_dt=max_dt,
+                    per_token_gate=per_token_gate,
                 )
                 for layer in self.adapter_layers
             }
@@ -332,6 +341,31 @@ class TemporalInfinity(nn.Module):
             )
         else:
             self.lora = nn.ModuleDict()
+
+        # ---- r04 differential reference (PLAN_r04 §3.1 / §3.2) --------------
+        # Both are P-only and both are *absent* when the flags are off, so an
+        # r03 milestone loads and runs with no extra key and no extra math (I1).
+        self.wants_refs = bool(residual_input or resid_prior)
+        if residual_input:
+            self.resid_adapter = ResAdapter(dim, resid_hidden)
+        else:
+            self.resid_adapter = None
+        if resid_prior:
+            d_bits = int(model.d_vae)
+            self.resid_prior = ResidPrior(
+                PriorConfig(
+                    num_scales=grid.num_scales,
+                    d_bits=d_bits,
+                    clip=float(prior_clip),
+                    use_suffix=bool(prior_suffix),
+                )
+            )
+        else:
+            self.resid_prior = None
+        #: r04 §3.5: flip reference bits so "the reference may be wrong" is trained
+        self.ref_jitter = float(ref_jitter)
+        #: r04 monitoring: ||corr|| / ||ref_s|| (one sync per forward, not per cell)
+        self.last_ref_stats: dict[str, float] = {}
 
         self._rope_keys: dict[str, torch.Tensor] = {}
         self._per_frame_rope: torch.Tensor | None = None
@@ -466,31 +500,94 @@ class TemporalInfinity(nn.Module):
         device,
     ) -> dict[Cell, CellInput]:
         q = codes.q_by_cell
+        # r04 §3.5: a reference is the *decoder's own* previous output at
+        # inference and GT at train time.  Flipping a reference bit = negating
+        # that channel of q (BSQ: bit <-> sign), so no quantizer is needed here.
+        # Only reference frames are jittered; a cell's own frame is either
+        # transmitted (exact) or being predicted (must not be perturbed).
+        q_jit = self._jitter_refs(q) if self.ref_jitter > 0 and self.training else q
         inputs: dict[Cell, CellInput] = {}
         for t in layout.frames:
+            frame_q = (
+                {cell: (q[cell] if cell[1] == t else q_jit[cell]) for cell in q}
+                if q_jit is not q
+                else q
+            )
             for k in range(self.grid.num_scales):
                 cell = (k, t)
-                same = codesum_at(q, self.grid, cell, same_frame_cells(self.grid, cell))
+                same = codesum_at(
+                    frame_q, self.grid, cell, same_frame_cells(self.grid, cell)
+                )
                 short = long = None
+                ref_s = ref_l = corr = None
                 if not self.plan.is_i(t):
                     t_short = self.plan.short_ref(t)
                     t_long = self.plan.long_ref(t)
                     if t_short is not None:
                         short = codesum_at(
-                            q, self.grid, cell, ref_frame_cells(self.grid, k, t_short)
+                            frame_q, self.grid, cell,
+                            ref_frame_cells(self.grid, k, t_short),
                         )
                     if t_long is not None and t_long != t_short:
                         # t = t_I + 1: short and long are the same frame (I8)
                         long = codesum_at(
-                            q, self.grid, cell, ref_frame_cells(self.grid, k, t_long)
+                            frame_q, self.grid, cell,
+                            ref_frame_cells(self.grid, k, t_long),
                         )
+                    if self.wants_refs and t_short is not None:
+                        # native cell of the same scale: no resampling (PLAN_r04 C1)
+                        ref_s = frame_q.get((k, t_short))
+                        if t_long is not None and t_long != t_short:
+                            ref_l = frame_q.get((k, t_long))
+                        if k > 0 and same is not None:
+                            # Coarse-layer change built with the *same* resample
+                            # procedure as `same`, so identical codes cancel
+                            # bit for bit (a `short - same - ref_s` difference
+                            # would carry the trilinear round-trip error).
+                            coarse = codesum_at(
+                                frame_q, self.grid, cell,
+                                ref_frame_cells(self.grid, k - 1, t_short),
+                            )
+                            if coarse is not None:
+                                corr = coarse - same
                 inputs[cell] = CellInput(
                     same=same,
                     short=short,
                     long=long,
                     extra=self.lvl_extra(k, t, batch, dtype, device),
+                    ref_s=ref_s,
+                    ref_l=ref_l,
+                    corr=corr,
                 )
+        if self.wants_refs:
+            self._record_ref_stats(inputs)
         return inputs
+
+    def _record_ref_stats(self, inputs: dict[Cell, CellInput]) -> None:
+        """``mean|corr| / mean|ref_s|`` per window: how much the coarse layers moved.
+
+        One ``float()`` at the end, not one per cell: this runs inside the
+        training step and a hundred GPU syncs would be worse than the metric.
+        """
+        nums = [item.corr.detach().abs().mean() for item in inputs.values() if item.corr is not None]
+        dens = [item.ref_s.detach().abs().mean() for item in inputs.values() if item.ref_s is not None]
+        if not nums or not dens:
+            self.last_ref_stats = {}
+            return
+        den = torch.stack(dens).mean().clamp_min(1e-6)
+        self.last_ref_stats = {
+            "corr_over_ref": float(torch.stack(nums).mean() / den),
+        }
+
+
+    def _jitter_refs(self, q: dict[Cell, torch.Tensor]) -> dict[Cell, torch.Tensor]:
+        """``q`` with each channel negated with probability ``ref_jitter``."""
+        out: dict[Cell, torch.Tensor] = {}
+        for cell, value in q.items():
+            mask = torch.rand_like(value) < self.ref_jitter
+            out[cell] = torch.where(mask, -value, value)
+        return out
+
 
     # ------------------------------------------------------------------
     # forward
@@ -577,7 +674,7 @@ class TemporalInfinity(nn.Module):
         x = assemble_input(
             layout, self.dense, inputs, embed=self.embed, sos=text.sos
         )
-        return self.forward_from_x(x, layout, text, cache=cache)
+        return self.forward_from_x(x, layout, text, cache=cache, cell_inputs=inputs)
 
     def forward_from_x(
         self,
@@ -591,6 +688,7 @@ class TemporalInfinity(nn.Module):
         p_frame: bool | None = None,
         checkpoint_blocks: bool | None = None,
         capture_cells=None,
+        cell_inputs: dict[Cell, CellInput] | None = None,
     ):
         """Block loop for an already assembled sequence (shared by both paths)."""
         if p_frame is None:
@@ -606,6 +704,8 @@ class TemporalInfinity(nn.Module):
             weight_dtype = self.input_adapter[0].weight.dtype
             delta = self.input_adapter(x.to(weight_dtype))
             x = x + delta.to(x.dtype)
+        if p_frame and self.resid_adapter is not None and cell_inputs is not None:
+            x = self._apply_resid_adapter(x, layout, cell_inputs)
         key = self.register_rope(layout)
         attn = self.build_attn(layout, x.shape[0])
         step = AdapterStep.for_frames(
@@ -664,7 +764,33 @@ class TemporalInfinity(nn.Module):
                 flush=True,
             )
         logits = self._logits(h, text.cond_BD, p_frame)
+        if p_frame and self.resid_prior is not None and cell_inputs is not None:
+            logits = self.resid_prior.apply_logits(
+                logits, layout, self.plan, cell_inputs
+            )
         return logits, h, layout
+
+    def _apply_resid_adapter(
+        self, x: torch.Tensor, layout: VideoLayout, cell_inputs: dict[Cell, CellInput]
+    ) -> torch.Tensor:
+        """M1: per-cell ``x += ResAdapter([x, embed(ref_s), embed(ref_l), embed(corr)])``."""
+        from .model import _scatter
+
+        updates: list[tuple[slice, torch.Tensor]] = []
+        for cell in layout.ranges:
+            item = cell_inputs.get(cell)
+            if item is None or item.ref_s is None:
+                continue
+            sl = layout.token_slice(cell)
+            x_cell = x[:, sl]
+            streams = [
+                self.embed(item.ref_s),
+                self.embed(item.ref_l) if item.ref_l is not None else None,
+                self.embed(item.corr) if item.corr is not None else None,
+            ]
+            updates.append((sl, x_cell + self.resid_adapter.delta(x_cell, streams)))
+        return _scatter(x, updates) if updates else x
+
 
     def forward(
         self, codes: ClipCodes, text: TextCtx, *, frames=None, prefix=None,
@@ -754,30 +880,33 @@ class TemporalInfinity(nn.Module):
             frame_layout = VideoLayout.build(self.grid, self.plan, (t,))
             batch = next(iter(codes.q_by_cell.values())).shape[0]
             dtype = codes.q_by_cell[(0, t)].dtype
+            frame_inputs = self.cell_inputs(codes, frame_layout, batch, dtype, "cuda")
             x = assemble_input(
                 frame_layout,
                 self.dense,
-                self.cell_inputs(codes, frame_layout, batch, dtype, "cuda"),
+                frame_inputs,
                 embed=self.embed,
                 sos=text.sos,
             )
             if self.checkpoint_frames and torch.is_grad_enabled() and x.requires_grad:
-                def _one_frame(x_, layout_, cache_):
+                def _one_frame(x_, layout_, cache_, inputs_):
                     # Nested on purpose: the outer checkpoint stores only the
                     # frame input, the inner (block) one keeps the per-layer
                     # attention score matrices from being saved for all 8 frames.
                     return self.forward_from_x(
                         x_, layout_, text, cache=cache_, capture_detach=False,
-                        checkpoint_blocks=True,
+                        checkpoint_blocks=True, cell_inputs=inputs_,
                     )
 
                 logits_t, hidden, _ = torch.utils.checkpoint.checkpoint(
-                    _one_frame, x, frame_layout, frame_cache, use_reentrant=False
+                    _one_frame, x, frame_layout, frame_cache, frame_inputs,
+                    use_reentrant=False,
                 )
             else:
                 logits_t, hidden, _ = self.forward_from_x(
                     x, frame_layout, text, cache=frame_cache, capture_detach=False,
                     capture_cells=self.needed_ref_cells(t),
+                    cell_inputs=frame_inputs,
                 )
             # publish this frame's hidden (with graph) for the later frames
             if cache is not None:
@@ -1163,6 +1292,9 @@ def new_parameter_state(module) -> dict:
         "dense", "roles", "adapters", "e_time", "e_type", "e_start",
         # r03 tokenizer-interface modules
         "input_adapter", "p_head", "lora",
+        # r04 differential reference (s0/a/b live here, not only in calib.json:
+        # "stream + ckpt" must stay sufficient -- PLAN_r04 I4)
+        "resid_adapter", "resid_prior",
     ):
         sub = getattr(module, name, None)
         if sub is None:
@@ -1218,6 +1350,50 @@ def checkpoint_step(path: str) -> int | None:
     blob = torch.load(path, map_location="cpu")
     step = blob.get("step") if isinstance(blob, dict) else None
     return int(step) if step is not None else None
+
+
+def load_warm_start(
+    module, path: str, *, allow_new_prefixes: tuple[str, ...] = ("resid_adapter.", "resid_prior.")
+) -> dict:
+    """Load an *earlier* milestone that predates the r04 modules (warm start).
+
+    ``load_new_parameters(strict=True)`` is right for ``--resume`` (same run),
+    but r04 starts from an r03 best milestone, which legitimately has no
+    ``resid_*`` keys.  Anything else missing, or anything extra, still fails:
+    a silent partial load is exactly how a Gate-1 runs a random model.
+    """
+    blob = torch.load(path, map_location="cpu", mmap=True, weights_only=False)
+    state = blob["state"] if isinstance(blob, dict) and "state" in blob else blob
+    current = new_parameter_state(module)
+    unexpected = sorted(set(state) - set(current))
+    missing = sorted(set(current) - set(state))
+    hard_missing = [k for k in missing if not k.startswith(allow_new_prefixes)]
+    if unexpected or hard_missing:
+        raise KeyError(
+            f"warm start mismatch: missing={hard_missing[:5]} unexpected={unexpected[:5]}"
+        )
+    for key, value in state.items():
+        if tuple(value.shape) != tuple(current[key].shape):
+            raise ValueError(
+                f"shape mismatch for {key}: checkpoint {tuple(value.shape)} "
+                f"vs module {tuple(current[key].shape)}"
+            )
+    target: dict[str, dict] = {}
+    for key, value in state.items():
+        name, _, rest = key.partition(".")
+        sub = getattr(module, name, None)
+        if rest and sub is not None and not isinstance(sub, nn.Parameter):
+            target.setdefault(name, {})[rest] = value
+        else:
+            with torch.no_grad():
+                sub.copy_(value)
+    for name, sub_state in target.items():
+        getattr(module, name).load_state_dict(sub_state)
+    return {
+        "loaded": len(state),
+        "missing_fresh": missing,
+        "step": blob.get("step") if isinstance(blob, dict) else None,
+    }
 
 
 def load_new_parameters(module, path: str, *, strict: bool = True) -> dict:

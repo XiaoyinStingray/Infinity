@@ -89,7 +89,18 @@ GEOMETRY="${GEOMETRY:-ben}"
 SMALL_MODEL="${SMALL_MODEL:-0}"
 MODEL_TYPE="${MODEL_TYPE:-infinity_layer12_po2}"
 RESUME="${RESUME:-}"
+WARM_START="${WARM_START:-}"
 VERIFY_I_FRAME="${VERIFY_I_FRAME:-0}"
+
+# ---- r04 differential reference (PLAN_r04 §3) -----------------------------
+RESIDUAL_INPUT="${RESIDUAL_INPUT:-0}"
+RESID_PRIOR="${RESID_PRIOR:-0}"
+PRIOR_SUFFIX="${PRIOR_SUFFIX:-1}"
+PRIOR_CLIP="${PRIOR_CLIP:-5.0}"
+PER_TOKEN_GATE="${PER_TOKEN_GATE:-0}"
+REF_JITTER="${REF_JITTER:-0}"
+LR_RESID="${LR_RESID:-0}"
+PRIOR_LR="${PRIOR_LR:-0}"
 
 {
   echo "campaign=${CAMPAIGN} run=${RUN}"
@@ -100,6 +111,7 @@ VERIFY_I_FRAME="${VERIFY_I_FRAME:-0}"
   echo "k_tx=${K_TX} stages=${K_TX_STAGES}"
   echo "val=${VAL_EVERY}/${VAL_CLIPS} k_tx=${VAL_K_TX} decode=${VAL_DECODE_CLIPS} no_replace=${NO_REPLACE}"
   echo "tokenizer=${TOKENIZER_CKPT} chunk=${TEMPORAL_CHUNK} sha=${TOKENIZER_SHA:-unpinned}"
+  echo "r04: warm_start=${WARM_START:-none} resid_input=${RESIDUAL_INPUT} prior=${RESID_PRIOR} suffix=${PRIOR_SUFFIX} clip=${PRIOR_CLIP} gate=${PER_TOKEN_GATE} jitter=${REF_JITTER} lr_resid=${LR_RESID} prior_lr=${PRIOR_LR}"
   echo "small_model=${SMALL_MODEL} model_args=${MODEL_ARGS_FILE}"
 echo "split=${SPLIT_FILE} root=${DATASET_ROOT}"
   echo "host=$(hostname)"; date
@@ -168,6 +180,15 @@ COMMON+=(--per-frame)
 [ -n "${MILESTONES}" ] && COMMON+=(--milestones "${MILESTONES}")
 [ -n "${START_STEP}" ] && COMMON+=(--start-step "${START_STEP}")
 [ -n "${RESUME}" ] && COMMON+=(--resume "${RESUME}")
+[ -n "${WARM_START}" ] && COMMON+=(--warm-start "${WARM_START}")
+[ "${RESIDUAL_INPUT}" != "0" ] && COMMON+=(--residual-input)
+[ "${RESID_PRIOR}" != "0" ] && COMMON+=(--resid-prior)
+[ "${PRIOR_SUFFIX}" = "0" ] && COMMON+=(--no-prior-suffix)
+[ "${RESID_PRIOR}" != "0" ] && COMMON+=(--prior-clip "${PRIOR_CLIP}")
+[ "${PER_TOKEN_GATE}" != "0" ] && COMMON+=(--per-token-gate)
+[ "${REF_JITTER}" != "0" ] && COMMON+=(--ref-jitter "${REF_JITTER}")
+[ "${LR_RESID}" != "0" ] && COMMON+=(--lr-resid "${LR_RESID}")
+[ "${PRIOR_LR}" != "0" ] && COMMON+=(--prior-lr "${PRIOR_LR}")
 
 if [ "${NPROC}" -gt 1 ]; then
   /opt/conda/bin/torchrun --nproc_per_node="${NPROC}" --master_port=29510 \

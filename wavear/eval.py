@@ -15,9 +15,12 @@ Hard rules (AGENTS §7.5):
   generated bit comes from the model's argmax, fed back as ``q``.
 * ``full_clip_*`` rate counts **I + all P + header** over ``H*W*T``; the P-only
   and I-only numbers are diagnostics.
-* There is no entropy coder yet: ``RawBitCoder`` packs bits, so only
-  ``rate_bpp_ideal`` (``-log2 p``) and ``bitstream_bytes`` are meaningful; the
-  byte count is not a rate.
+* ``--entropy-coder raw`` (default) packs the bits, so ``bitstream_bytes`` is a
+  byte count, not a rate -- only ``rate_bpp_ideal`` is meaningful there.
+  ``--entropy-coder ac`` arithmetic-codes every transmitted cell with the
+  model's own (12-bit quantised) probabilities, so ``bitstream_bytes`` becomes
+  the real rate.  It needs ``torchac`` and it encodes *after* the model loads,
+  because the probabilities come from the model; the raw path is untouched.
 
 Decoding is per frame and per scale: cell ``k``'s input is the code-sum of
 scales ``< k``, which for ``k >= k_tx`` includes *generated* scales, so the
@@ -121,7 +124,8 @@ def encode_stream(codes: ClipCodes, plan: PrefixPlan, header: Header) -> Bitstre
 
 
 def header_for(
-    grid: Grid, plan: PrefixPlan, height: int, width: int, i_period: int | None = None
+    grid: Grid, plan: PrefixPlan, height: int, width: int, i_period: int | None = None,
+    *, entropy_ac: bool = False,
 ) -> Header:
     return Header(
         frames=grid.frames,
@@ -132,11 +136,12 @@ def header_for(
         width=width,
         mask_id="ben",
         gen_mode=GEN_MODE,
+        entropy_ac=entropy_ac,
         i_flags=plan.i_flags,
     )
 
 
-def decode_stream(*args, **kwargs):
+def decode_stream(stream_bytes: bytes, **kwargs):
     """Public entry: decode, always without autograd.
 
     A ``@torch.no_grad()`` decorator was silently displaced by a function
@@ -145,7 +150,10 @@ def decode_stream(*args, **kwargs):
     guarantee lives inside the call now.
     """
     with torch.no_grad():
-        return _decode_stream_impl(*args, **kwargs)
+        header = Bitstream.from_bytes(stream_bytes).header
+        if header.entropy_ac:
+            return decode_stream_ac(stream_bytes, **kwargs)
+        return _decode_stream_impl(stream_bytes, **kwargs)
 
 
 # ----------------------------------------------------------------------
@@ -209,7 +217,8 @@ def _forward_frame(
     inputs = temporal.cell_inputs(codes_obj, layout, 1, dtype, "cuda")
     x = assemble_input(layout, temporal.dense, inputs, embed=temporal.embed, sos=text.sos)
     logits, _, _ = temporal.forward_from_x(
-        x, layout, text, cache=cache, capture_detach=True, capture=capture
+        x, layout, text, cache=cache, capture_detach=True, capture=capture,
+        cell_inputs=inputs,
     )
     return logits, layout
 
@@ -245,6 +254,12 @@ def arch_from_state(state: dict, *, fallback: dict | None = None) -> dict:
         or bool(fallback.get("input_adapter", False)),
         "p_head": any(k.startswith("p_head.") for k in keys)
         or bool(fallback.get("p_head", False)),
+        # r04: the reference modules are *absent* from an r03 milestone, so the
+        # state keys (not the flags) decide whether to build them -- same rule
+        # that stopped the first r03 gate from loading a r02 architecture.
+        "residual_input": any(k.startswith("resid_adapter.") for k in keys),
+        "resid_prior": any(k.startswith("resid_prior.") for k in keys),
+        "per_token_gate": any(k.endswith(".g_mlp.0.weight") for k in keys),
     }
 
 
@@ -336,6 +351,32 @@ def _decode_stream_impl(
     uncertainty: dict[Cell, dict[str, torch.Tensor]] = {}
     tx_nll = torch.zeros((), device=bits_flat.device)
 
+    # r04: "is the previous frame's code the answer?" -- read from the stream
+    # alone (no GT), which is exactly what the decoder's copy prior can know.
+    copy_hits: dict[str, list[float]] = {"tx": [0.0, 0], "suffix": [0.0, 0]}
+    copy_scale: dict[int, list[float]] = {}
+    p_copy = [0.0, 0]
+
+    def track_copy(cell: Cell, probs: torch.Tensor, role: str) -> None:
+        k, t = cell
+        if t == 0:
+            return
+        prev = bits_by_cell.get((k, t - 1))
+        if prev is None:
+            return
+        prev_l = prev.long()
+        hit = float((probs.argmax(dim=-1) == prev_l).float().mean())
+        scale = copy_scale.setdefault(k, [0.0, 0])
+        scale[0] += hit
+        scale[1] += 1
+        copy_hits[role][0] += hit
+        copy_hits[role][1] += 1
+        p_copy[0] += float(
+            probs.gather(-1, prev_l.unsqueeze(-1)).squeeze(-1).mean()
+        )
+        p_copy[1] += 1
+
+
     def take(cell: Cell, count: int) -> torch.Tensor:
         nonlocal cursor
         chunk = bits_flat[cursor : cursor + count * n_bits]
@@ -378,6 +419,7 @@ def _decode_stream_impl(
             cell = (k, t)
             cell_logits = cell_logits_of(logits, layout, cell)
             probs = torch.softmax(cell_logits, dim=-1)
+            track_copy(cell, probs, "tx")
             p_true = probs.gather(
                 -1, bits_by_cell[cell].long().unsqueeze(-1)
             ).squeeze(-1)
@@ -394,6 +436,7 @@ def _decode_stream_impl(
                 )
             cell_logits = cell_logits_of(logits, layout, cell)
             probs = torch.softmax(cell_logits, dim=-1)
+            track_copy(cell, probs, "suffix")
             bits = cell_logits.argmax(dim=-1).squeeze(-1).to(torch.float32)
             top2 = cell_logits.topk(2, dim=-1).values
             # per token: average over the d_bits binary channels
@@ -417,44 +460,7 @@ def _decode_stream_impl(
             recon_frames.append(tok_vae.decode(vae, code_sum, temporal=False))
 
     if temporal_vae:
-        # The inflated 3D decoder is causal *across frames* (no cache API), so a
-        # P frame cannot be decoded alone: decode the whole clip in one call.
-        # That single call is the memory peak (T=17 at 720p wants ~25 GiB), and
-        # by now the AR model has done all its work -- park it on the CPU so a
-        # 24 GiB card can still evaluate T=17 (this flag is what makes the
-        # 4090D path possible; it changes nothing numerically).
-        if os.environ.get("WAVEAR_FREE_MODEL_BEFORE_DECODE", "0") == "1":
-            model.to("cpu")
-            torch.cuda.empty_cache()
-        dec_dev = os.environ.get("WAVEAR_DECODE_DEVICE", "cuda").lower()
-        if dec_dev == "cpu":
-            # T=17 at 720p: the 3D decoder's final nearest-upsample alone is
-            # [1,256,17,720,1280] (~4 GiB bf16) and the whole decode needs >24 GiB
-            # -- measured, and it is the last wall on a 24 GiB card.  Decoding on
-            # the CPU keeps T=17 exact; it is only slower.
-            vae.decoder.to("cpu").float()
-            torch.cuda.empty_cache()
-            code_sums = [cs.cpu().float() for cs in code_sums]
-        elif _parked:
-            vae.decoder.to("cuda")
-            torch.cuda.empty_cache()
-        # bf16 decode: the 3D decoder's group_norm is not autocast-eligible, so
-        # `--tokenizer-amp bf16` still leaves its activations in fp32 and T=17 at
-        # 720p peaks at ~25 GiB.  Casting the module (and the codes) makes the
-        # whole decode bf16 -- half the activations, and bf16 is the precision
-        # tok_train itself used.  Opt-in so fp32 stays the default/reference.
-        dec = os.environ.get("WAVEAR_TOKENIZER_DTYPE", "").lower()
-        # the CPU path already pinned the decoder to fp32; casting the codes to
-        # bf16 here is what raised "Input type BFloat16 and bias type float".
-        if dec_dev == "cpu":
-            pass
-        elif dec in ("bf16", "bf"):
-            code_sums = [cs.to(torch.bfloat16) for cs in code_sums]
-        elif dec in ("fp16", "float16", "half"):
-            code_sums = [cs.to(torch.float16) for cs in code_sums]
-        recon = tok_vae.decode(
-            vae, torch.cat(code_sums, dim=2), temporal=True
-        )
+        recon = _decode_pixels(model, vae, temporal_vae, code_sums, parked=_parked)
     else:
         recon = torch.cat(recon_frames, dim=2)
     if cursor != expected_bits:
@@ -464,9 +470,281 @@ def _decode_stream_impl(
         header=header, plan=plan, grid=grid, stream=stream,
         payload_bits_read=cursor, tx_nll=float(tx_nll),
     )
+    stats.update(_copy_stats(copy_hits, copy_scale, p_copy))
     return DecodeResult(
         recon=recon, q_by_cell=q_by_cell, bits_by_cell=bits_by_cell,
         uncertainty=uncertainty, stats=stats,
+    )
+
+
+def _copy_stats(hits: dict, scale: dict, p_copy: list) -> dict:
+    """``acc_copy`` / ``p_copy`` -- decoder-side, no GT involved (r04 §6.3)."""
+    out: dict[str, float] = {}
+    for k, (total, count) in sorted(scale.items()):
+        out[f"acc_copy_k{k}"] = total / max(count, 1)
+    for role, (total, count) in hits.items():
+        out[f"acc_copy_{role}"] = total / max(count, 1)
+    out["p_copy"] = p_copy[0] / max(p_copy[1], 1)
+    return out
+
+
+def _decode_pixels(model, vae, temporal_vae: bool, code_sums: list, *, parked: bool = True):
+    """Code-sums -> pixels.  One call for the whole clip when the VAE is 3-D."""
+    if not temporal_vae:
+        return torch.cat(code_sums, dim=2)
+    # The inflated 3D decoder is causal *across frames* (no cache API), so a
+    # P frame cannot be decoded alone: decode the whole clip in one call.
+    # That single call is the memory peak (T=17 at 720p wants ~25 GiB), and
+    # by now the AR model has done all its work -- park it on the CPU so a
+    # 24 GiB card can still evaluate T=17 (this flag is what makes the
+    # 4090D path possible; it changes nothing numerically).
+    if os.environ.get("WAVEAR_FREE_MODEL_BEFORE_DECODE", "0") == "1":
+        model.to("cpu")
+        torch.cuda.empty_cache()
+    dec_dev = os.environ.get("WAVEAR_DECODE_DEVICE", "cuda").lower()
+    if dec_dev == "cpu":
+        # T=17 at 720p: the 3D decoder's final nearest-upsample alone is
+        # [1,256,17,720,1280] (~4 GiB bf16) and the whole decode needs >24 GiB
+        # -- measured, and it is the last wall on a 24 GiB card.  Decoding on
+        # the CPU keeps T=17 exact; it is only slower.
+        vae.decoder.to("cpu").float()
+        torch.cuda.empty_cache()
+        code_sums = [cs.cpu().float() for cs in code_sums]
+    else:
+        if parked:
+            vae.decoder.to("cuda")
+            torch.cuda.empty_cache()
+    # bf16 decode: the 3D decoder's group_norm is not autocast-eligible, so
+    # `--tokenizer-amp bf16` still leaves its activations in fp32 and T=17 at
+    # 720p peaks at ~25 GiB.  Casting the module (and the codes) makes the
+    # whole decode bf16 -- half the activations, and bf16 is the precision
+    # tok_train itself used.  Opt-in so fp32 stays the default/reference.
+    dec = os.environ.get("WAVEAR_TOKENIZER_DTYPE", "").lower()
+    if dec_dev == "cpu":
+        pass
+    elif dec in ("bf16", "bf"):
+        code_sums = [cs.to(torch.bfloat16) for cs in code_sums]
+    elif dec in ("fp16", "float16", "half"):
+        code_sums = [cs.to(torch.float16) for cs in code_sums]
+    from . import tok_vae
+
+    return tok_vae.decode(vae, torch.cat(code_sums, dim=2), temporal=True)
+
+
+# ----------------------------------------------------------------------
+# arithmetic coding (r04 M4)
+# ----------------------------------------------------------------------
+def _codec_ac(
+    *,
+    header: Header,
+    plan: PrefixPlan,
+    grid: Grid,
+    model,
+    temporal,
+    vae,
+    text,
+    depth: int,
+    direction: str,
+    coder=None,
+    chunks: list[bytes] | None = None,
+    gt_bits: dict | None = None,
+) -> dict:
+    """One loop for both directions: encode (GT bits in) and decode (stream in).
+
+    The two directions must produce the *same probabilities*, so they share the
+    forward schedule: one pass per transmitted scale.  A one-pass encode would be
+    mathematically equal but bf16-different, and one symbol on the wrong side of
+    a CDF bin desyncs the whole stream -- see ``quantize_prob``.
+
+    The suffix is generated by argmax exactly like the raw path: the encoder
+    needs it too, because the next frame's references are the *decoder's* codes.
+    """
+    if direction not in ("encode", "decode"):
+        raise ValueError(f"direction must be encode/decode, got {direction!r}")
+    n_bits = header.d_bits
+    last = grid.num_scales - 1
+    cache: dict = {}
+    bits_by_cell: dict[Cell, torch.Tensor] = {}
+    q_by_cell: dict[Cell, torch.Tensor] = {}
+    uncertainty: dict[Cell, dict[str, torch.Tensor]] = {}
+    copy_hits: dict[str, list[float]] = {"tx": [0.0, 0], "suffix": [0.0, 0]}
+    copy_scale: dict[int, list[float]] = {}
+    p_copy = [0.0, 0]
+    out_chunks: list[bytes] = []
+    code_sums: list[torch.Tensor] = []
+    tx_nll = 0.0
+    index = 0
+    schedule = tuple(
+        (1, grid.scale(k).height, grid.scale(k).width) for k in range(grid.num_scales)
+    )
+
+    def track_copy(cell: Cell, probs: torch.Tensor, role: str) -> None:
+        k, t = cell
+        if t == 0:
+            return
+        prev = bits_by_cell.get((k, t - 1))
+        if prev is None:
+            return
+        prev_l = prev.long()
+        hit = float((probs.argmax(dim=-1) == prev_l).float().mean())
+        scale = copy_scale.setdefault(k, [0.0, 0])
+        scale[0] += hit
+        scale[1] += 1
+        copy_hits[role][0] += hit
+        copy_hits[role][1] += 1
+        p_copy[0] += float(probs.gather(-1, prev_l.unsqueeze(-1)).squeeze(-1).mean())
+        p_copy[1] += 1
+
+    def pass_once(t: int, capture: bool):
+        return _forward_frame(
+            temporal, grid, t, q_by_cell, text,
+            cache=cache, capture=capture, depth=depth,
+        )
+
+    def cell_logits_of(logits: torch.Tensor, layout: VideoLayout, cell: Cell):
+        h = grid.scale(cell[0]).height
+        w = grid.scale(cell[0]).width
+        sl = layout.token_slice(cell)
+        return logits[:, sl].reshape(1, h * w, n_bits, 2)
+
+    for t in range(grid.frames):
+        limit = grid.num_scales if plan.is_i(t) else plan.k_tx
+
+        # (1) transmitted cells: scale k's probabilities need scales < k decoded
+        for k in range(limit):
+            cell = (k, t)
+            h, w = grid.scale(k).height, grid.scale(k).width
+            logits, layout = pass_once(t, capture=False)
+            probs = torch.softmax(cell_logits_of(logits, layout, cell), dim=-1)
+            flat = probs.reshape(-1, 2)
+            if direction == "encode":
+                bits = gt_bits[cell].reshape(-1).to(torch.float32)
+                out_chunks.append(coder.encode(bits, flat))
+            else:
+                if chunks is None or index >= len(chunks):
+                    raise ValueError(f"AC stream has no chunk for cell {cell}")
+                bits = coder.decode(chunks[index], flat).to(torch.float32)
+            index += 1
+            bits = bits.reshape(1, h * w, n_bits)
+            p_true = probs.gather(-1, bits.long().unsqueeze(-1)).squeeze(-1)
+            tx_nll += float(-torch.log2(p_true.clamp_min(1e-12)).sum())
+            bits_by_cell[cell] = bits
+            q_by_cell[cell] = bits_to_codes(vae.quantizer, bits, h, w)
+            track_copy(cell, probs, "tx")
+
+        # (2) one pass that scores the frame (and may publish the adapter cache)
+        logits, layout = pass_once(t, capture=(limit >= last))
+
+        # (3) suffix: argmax, exactly like the raw path
+        for k in range(limit, grid.num_scales):
+            cell = (k, t)
+            h, w = grid.scale(k).height, grid.scale(k).width
+            if k > limit:
+                logits, layout = pass_once(t, capture=(k == last))
+            cell_logits = cell_logits_of(logits, layout, cell)
+            probs = torch.softmax(cell_logits, dim=-1)
+            track_copy(cell, probs, "suffix")
+            bits = cell_logits.argmax(dim=-1).squeeze(-1).to(torch.float32)
+            top2 = cell_logits.topk(2, dim=-1).values
+            entropy = (-(probs * torch.log2(probs.clamp_min(1e-12))).sum(-1)).mean(-1)
+            margin = (top2[..., 0] - top2[..., 1]).mean(-1)
+            p_argmax = probs.gather(-1, bits.long().unsqueeze(-1)).squeeze(-1).mean(-1)
+            uncertainty[cell] = {
+                "entropy": entropy.reshape(h * w),
+                "margin": margin.reshape(h * w),
+                "p_argmax": p_argmax.reshape(h * w),
+            }
+            bits_by_cell[cell] = bits
+            q_by_cell[cell] = bits_to_codes(vae.quantizer, bits, h, w)
+
+        if hasattr(temporal, "evict_unread"):
+            temporal.evict_unread(cache, t)
+        q_list = [q_by_cell[(k, t)] for k in range(grid.num_scales)]
+        code_sums.append(tok_vae.sum_codes([q_list], schedule))
+
+    return {
+        "bits_by_cell": bits_by_cell,
+        "q_by_cell": q_by_cell,
+        "uncertainty": uncertainty,
+        "chunks": out_chunks,
+        "code_sums": code_sums,
+        "tx_nll": tx_nll,
+        "payload_bits_read": index,
+        "copy": _copy_stats(copy_hits, copy_scale, p_copy),
+    }
+
+
+def encode_stream_ac(
+    codes: ClipCodes, plan: PrefixPlan, header: Header, *, model, temporal, vae, text,
+    depth: int,
+) -> Bitstream:
+    """Encode the transmitted cells with the model's own probabilities."""
+    from .protocol import make_coder, pack_cell_chunks
+
+    coder = make_coder()
+    out = _codec_ac(
+        header=header, plan=plan, grid=temporal.grid, model=model, temporal=temporal,
+        vae=vae, text=text, depth=depth, direction="encode",
+        coder=coder, gt_bits=codes.bits_by_cell,
+    )
+    expected = len(tx_cells(plan))
+    if len(out["chunks"]) != expected:
+        raise AssertionError(
+            f"encoded {len(out['chunks'])} cells, plan has {expected}"
+        )
+    payload = pack_cell_chunks(out["chunks"])
+    return Bitstream(header=header, payload=payload, side={})
+
+
+def decode_stream_ac(
+    stream_bytes: bytes, *, model, vae, text, grid: Grid, temporal, temporal_vae: bool = False,
+):
+    """Decode an ``FLAG_ENTROPY_AC`` stream: one arithmetic stream per cell."""
+    from .protocol import make_coder, unpack_cell_chunks
+
+    stream = Bitstream.from_bytes(stream_bytes)
+    header = stream.header
+    plan = gop_plan(grid, header.k_tx, i_period=header.i_period)
+    if plan.i_flags != header.i_flags:
+        raise ValueError("header I/P flags disagree with i_period")
+    module_plan = getattr(temporal, "plan", None)
+    if module_plan is None or module_plan.k_tx != header.k_tx:
+        raise ValueError("temporal module plan disagrees with the stream")
+    if module_plan.resolved_i_period != header.i_period:
+        raise ValueError(
+            f"module i_period {module_plan.resolved_i_period} != stream {header.i_period}"
+        )
+    geometry = getattr(temporal, "geometry", None)
+    if geometry != header.mask_id:
+        raise ValueError(f"module geometry {geometry!r} != stream mask {header.mask_id!r}")
+    # same memory dance as the raw path: the AR loop and the pixel decode never
+    # need the VAE at the same time, and 24 GiB cards cannot hold both
+    if temporal_vae and os.environ.get("WAVEAR_SPLIT_VAE", "1") == "1":
+        for _mod in ("encoder", "decoder"):
+            _m = getattr(vae, _mod, None)
+            if _m is not None:
+                _m.to("cpu")
+        torch.cuda.empty_cache()
+    coder = make_coder()
+    chunks = unpack_cell_chunks(stream.payload, len(tx_cells(plan)))
+    out = _codec_ac(
+        header=header, plan=plan, grid=grid, model=model, temporal=temporal, vae=vae,
+        text=text, depth=int(model.d_vae), direction="decode", coder=coder, chunks=chunks,
+    )
+    recon = _decode_pixels(
+        model, vae, temporal_vae, out["code_sums"], parked=True
+    )
+    stats = stream_stats(
+        header=header, plan=plan, grid=grid, stream=stream,
+        payload_bits_read=out["payload_bits_read"], tx_nll=out["tx_nll"],
+    )
+    stats.update(out["copy"])
+    return DecodeResult(
+        recon=recon,
+        q_by_cell=out["q_by_cell"],
+        bits_by_cell=out["bits_by_cell"],
+        uncertainty=out["uncertainty"],
+        stats=stats,
     )
 
 
@@ -549,6 +827,14 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
     parser.add_argument("--lora-alpha", type=int, default=32)
     parser.add_argument("--input-adapter", action="store_true")
     parser.add_argument("--p-head", action="store_true")
+    parser.add_argument("--entropy-coder", choices=("raw", "ac"), default="raw",
+                        help="raw = byte count only (r03 口径); ac = real arithmetic "
+                             "coding per cell (torchac). The AC path encodes after the "
+                             "model loads, because the probabilities come from the model.")
+    parser.add_argument("--prior-suffix", type=int, default=None,
+                        help="r04 M2 also steers the generated cells (default: from ckpt)")
+    parser.add_argument("--prior-clip", type=float, default=None,
+                        help="|delta| cap of the r04 prior (default: from ckpt)")
     parser.add_argument("--dry-run", action="store_true",
                         help="build the model, load the milestone, print the arch, exit "
                              "(catches a train/eval contract break without a full encode)")
@@ -639,6 +925,17 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
     lora_alpha = arch["lora_alpha"]
     input_adapter = arch["input_adapter"]
     p_head = arch["p_head"]
+    residual_input = arch["residual_input"]
+    resid_prior = arch["resid_prior"]
+    per_token_gate = arch["per_token_gate"]
+    prior_suffix = (
+        bool(hint.get("prior_suffix", True))
+        if args.prior_suffix is None
+        else bool(args.prior_suffix)
+    )
+    prior_clip = float(
+        hint.get("prior_clip", 5.0) if args.prior_clip is None else args.prior_clip
+    )
     # The Δt table is sized by the training GOP, so a 17-frame r03 run records 17
     # rows and an eval built with --i-period 33 would mismatch by 16 rows.
     if arch.get("etime_rows", 0) > 1:
@@ -653,13 +950,20 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
             args.i_period = trained_period
 
     plan = gop_plan(grid, args.k_tx, i_period=args.i_period)
-    header = header_for(grid, plan, args.height, args.width, i_period=args.i_period)
+    ac = args.entropy_coder == "ac"
+    header = header_for(
+        grid, plan, args.height, args.width, i_period=args.i_period, entropy_ac=ac
+    )
 
     # Encode BEFORE the AR model is loaded.  The 3D VAE's group_norm allocates a
     # full-resolution fp32 feature map (17x128x720x1280 = 7.47 GiB at T=17 720p),
     # so the encoder peak is what decides whether a 24 GiB card can evaluate at
     # all.  The 2B (~4.5 GiB) is not needed until decode, and holding it here is
     # the difference between 20.4 GiB (fits) and 25 GiB (OOM).
+    #
+    # With ``--entropy-coder ac`` this order cannot hold: the arithmetic coder
+    # needs the model's probabilities.  The VAE encoder is parked to the CPU
+    # right after it has produced the codes, which keeps the peak the same.
     if args.decode_only:
         with open(os.path.join(args.out, "stream.war2"), "rb") as handle:
             stream = Bitstream.from_bytes(handle.read())
@@ -675,8 +979,14 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
         # The encoder and decoder never run at the same time, and their weights
         # are ~hundreds of MB on a 24 GiB card that is short by tens of MB.
         codes = tokenizer.encode(frames.cuda(), schedule)
-        stream = encode_stream(codes, plan, header)
-        del codes, frames
+        del frames
+        stream = None
+        if not ac:
+            stream = encode_stream(codes, plan, header)
+            del codes
+        else:
+            vae.encoder.to("cpu")
+            torch.cuda.empty_cache()
         torch.cuda.empty_cache()
 
     # Two pieces: the frozen 2B from --model-args, then the milestone (new
@@ -704,6 +1014,11 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
         lora_alpha=lora_alpha,
         input_adapter=input_adapter,
         p_head=p_head,
+        residual_input=residual_input,
+        resid_prior=resid_prior,
+        prior_suffix=prior_suffix,
+        prior_clip=prior_clip,
+        per_token_gate=per_token_gate,
     ).to("cuda")
     if args.ckpt:
         from .infinity_trunk import load_new_parameters
@@ -717,6 +1032,17 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
         return 0
 
     text = prepare_text(model, null_label(model, 1))
+    if ac and not args.decode_only:
+        stream = encode_stream_ac(
+            codes, plan, header, model=model, temporal=temporal, vae=vae,
+            text=text, depth=int(model.d_vae),
+        )
+        print(
+            f"[eval] AC encode: {len(stream.payload)} payload bytes, "
+            f"{header.frames}f k_tx={header.k_tx}"
+        )
+        del codes
+        torch.cuda.empty_cache()
     result = decode_stream(
         stream.to_bytes(), model=model, vae=vae, text=text, grid=grid, temporal=temporal,
         temporal_vae=tokenizer.temporal,
@@ -749,6 +1075,7 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
         "commit": commit,
         "k_tx": args.k_tx,
         "i_period": args.i_period,
+        "entropy_coder": args.entropy_coder,
         "height": args.height,
         "width": args.width,
         "frames": args.frames,

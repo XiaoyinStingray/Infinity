@@ -76,6 +76,16 @@ class TrainConfig:
     empty_cache: bool = False  # return cached blocks to the driver each step
     k_tx_stages: tuple[tuple[float, tuple[int, ...]], ...] = ()  # (until_fraction, choices)
 
+    # ---- r04 differential reference (PLAN_r04 §3.1/§3.2) -------------------
+    residual_input: bool = False  # M1: hidden-side ResAdapter on P cells
+    resid_prior: bool = False  # M2: logits-side calibrated copy prior
+    prior_suffix: bool = True  # M2 also steers the generated cells (argmax)
+    prior_clip: float = 5.0  # |delta| cap -> p <= 0.99995
+    per_token_gate: bool = False  # M3: per-token gate on the additive adapter
+    ref_jitter: float = 0.0  # §3.5: flip reference bits with this probability
+    lr_resid: float = 0.0  # ResAdapter; 0 -> use lr
+    prior_lr: float = 0.0  # s0/a/b; 0 -> frozen (calibrated, not learned)
+
     def __post_init__(self) -> None:
         if self.steps < 1:
             raise ValueError("steps must be >= 1")
@@ -308,6 +318,56 @@ def step_metrics(
     return out
 
 
+def r04_stats(module, logits, *, bits_by_cell, layout, plan, k_tx) -> dict:
+    """PLAN_r04 §5 log keys that tell "rate" from "quality" apart.
+
+    * ``acc_copy_{tx,suffix}`` / ``acc_copy_k*`` -- does the model's argmax agree
+      with the previous frame's code? (the only legal read of "is it copying")
+    * ``corr_over_ref`` -- did the coarse layers move? (M2's confidence input)
+    * ``prior_*`` -- the calibrated gain actually in use
+    * ``g_p*`` -- the per-token adapter gate (M3); MUST NOT be used to infer copy.
+    """
+    out: dict[str, float] = {}
+    core = core_module(module)
+    with torch.no_grad():
+        pred = logits.detach().reshape(*logits.shape[:2], -1, 2).argmax(dim=-1)
+        hits: dict[str, list[float]] = {"tx": [0.0, 0], "suffix": [0.0, 0]}
+        per_k: dict[int, list[float]] = {}
+        for cell in layout.ranges:
+            k, t = cell
+            if plan.is_i(t) or t == 0:
+                continue
+            prev = bits_by_cell.get((k, t - 1))
+            if prev is None:
+                continue
+            sl = layout.token_slice(cell)
+            hit = float((pred[:, sl] == prev.long()).float().mean())
+            role = "tx" if k < k_tx else "suffix"
+            hits[role][0] += hit
+            hits[role][1] += 1
+            bucket = per_k.setdefault(k, [0.0, 0])
+            bucket[0] += hit
+            bucket[1] += 1
+        for role, (total, count) in hits.items():
+            out[f"acc_copy_{role}"] = total / max(count, 1)
+        for k, (total, count) in sorted(per_k.items()):
+            out[f"acc_copy_k{k}"] = total / max(count, 1)
+        out.update(getattr(core, "last_ref_stats", {}) or {})
+        prior = getattr(core, "resid_prior", None)
+        if prior is not None and prior.last:
+            out.update(prior.last)
+        gates = [
+            adapter.last_g
+            for adapter in getattr(core, "adapters", {}).values()
+            if getattr(adapter, "last_g", None)
+        ]
+        if gates:
+            out["g_p50_mean"] = sum(g["g_p50"] for g in gates) / len(gates)
+            out["g_p10_min"] = min(g["g_p10"] for g in gates)
+            out["g_p90_max"] = max(g["g_p90"] for g in gates)
+    return out
+
+
 def gate_stats(module) -> dict[str, float]:
     """Gate values and the ``||g·ref|| / ||same||`` ratio (PLAN §2.3)."""
     out: dict[str, float] = {}
@@ -352,6 +412,8 @@ NEW_PARAM_OWNERS = (
     "dense", "roles", "adapters", "e_time", "e_type", "e_start",
     # r03 tokenizer-interface modules (PLAN_r03 §2.2-§2.4)
     "input_adapter", "p_head", "lora",
+    # r04 differential reference (PLAN_r04 §3.1/§3.2)
+    "resid_adapter", "resid_prior",
 )
 
 
@@ -453,6 +515,7 @@ def build_param_groups(module, cfg: TrainConfig) -> list[dict]:
     module = core_module(module)
     lr_input = cfg.lr_input or cfg.lr
     lr_lora = cfg.lr_lora or cfg.lr
+    lr_resid = cfg.lr_resid or cfg.lr
     buckets: dict[float, list] = {}
     seen: set[int] = set()
     for name in NEW_PARAM_OWNERS:
@@ -463,6 +526,11 @@ def build_param_groups(module, cfg: TrainConfig) -> list[dict]:
             lr = lr_input
         elif name == "lora":
             lr = lr_lora
+        elif name == "resid_adapter":
+            lr = lr_resid
+        elif name == "resid_prior":
+            # s0/a/b are *calibrated*; frozen unless prior_lr > 0 (PLAN_r04 §5)
+            lr = cfg.prior_lr or cfg.lr
         else:
             lr = cfg.lr
         params = [sub] if isinstance(sub, torch.nn.Parameter) else list(sub.parameters())
@@ -856,6 +924,16 @@ def run(
             ),
         )
         metrics.update(gate_stats(module))
+        metrics.update(
+            r04_stats(
+                module,
+                logits,
+                bits_by_cell=step_codes.bits_by_cell,
+                layout=layout,
+                plan=plan,
+                k_tx=k_tx,
+            )
+        )
         if val_fn is not None and cfg.val_every and (step + 1) % cfg.val_every == 0:
             metrics.update(val_fn())
         metrics["step"] = step
@@ -970,6 +1048,7 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
         build_random_infinity,
         load_infinity_checkpoint,
         load_new_parameters,
+        load_warm_start,
         null_label,
         prepare_text,
     )
@@ -1032,6 +1111,22 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
                         help="loss weight of transmitted cells (suffix is always 1.0)")
     parser.add_argument("--k-tx-stages", default=None,
                         help="curriculum, e.g. '0.3:12,10,8 0.7:8,6 1.0:6,4'")
+    parser.add_argument("--residual-input", action="store_true",
+                        help="r04 M1: hidden-side ResAdapter over ref_s/ref_l/corr (P only)")
+    parser.add_argument("--resid-prior", action="store_true",
+                        help="r04 M2: calibrated copy prior on the logits (P only)")
+    parser.add_argument("--no-prior-suffix", action="store_true",
+                        help="M2 only on transmitted cells (loses the step-0 quality read)")
+    parser.add_argument("--prior-clip", type=float, default=5.0,
+                        help="|delta| cap of M2 (5.0 -> p <= 0.99995)")
+    parser.add_argument("--per-token-gate", action="store_true",
+                        help="r04 M3: per-token gate on the additive adapter output")
+    parser.add_argument("--ref-jitter", type=float, default=0.0,
+                        help="r04 §3.5: probability of flipping a reference bit (0.05)")
+    parser.add_argument("--lr-resid", type=float, default=0.0,
+                        help="ResAdapter lr (0 -> --lr; PLAN_r04 §5 says 1e-3)")
+    parser.add_argument("--prior-lr", type=float, default=0.0,
+                        help="s0/a/b lr (0 -> frozen: they are calibrated on val)")
     parser.add_argument("--val-every", type=int, default=0, help="validation cadence in steps")
     parser.add_argument("--val-clips", type=int, default=0, help="how many held-out clips per val")
     parser.add_argument("--val-k-tx", type=int, default=8,
@@ -1060,7 +1155,11 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
     parser.add_argument("--random", action="store_true", help="random small trunk (Gate 0)")
     parser.add_argument("--model-type", default="infinity_layer12_po2")
     parser.add_argument("--save", default=None)
-    parser.add_argument("--resume", default=None)
+    parser.add_argument("--resume", default=None,
+                        help="same-run resume; requires an exact parameter match")
+    parser.add_argument("--warm-start", default=None,
+                        help="start from an earlier milestone (r03 best): the r04 "
+                             "modules are allowed to be absent, nothing else")
     parser.add_argument("--ddp", action="store_true", help="launched by torchrun")
     parser.add_argument("--no-freeze-trunk", action="store_true",
                         help="Gate-0 end-to-end gradient check: also train the trunk")
@@ -1146,7 +1245,17 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
         lora_alpha=args.lora_alpha,
         input_adapter=args.input_adapter,
         p_head=args.p_head,
+        residual_input=args.residual_input,
+        resid_prior=args.resid_prior,
+        prior_suffix=not args.no_prior_suffix,
+        prior_clip=args.prior_clip,
+        per_token_gate=args.per_token_gate,
+        ref_jitter=args.ref_jitter,
     ).to("cuda")
+    if args.prior_lr == 0 and getattr(module, "resid_prior", None) is not None:
+        # calibrated (on val), not learned: freezing keeps the copy prior from
+        # being talked out of its job by the transmitted-cell CE
+        module.resid_prior.requires_grad_(False)
     # one decisive line: the trunk size tells a 2B from a random 152M at a glance
     # (the first Gate-1 silently ran the small model because of a $RANDOM clash)
     trunk_params = sum(p.numel() for p in model.parameters())
@@ -1166,6 +1275,9 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
     if is_main:
         print("[train] new params by owner: " + json.dumps(_report, sort_keys=True))
     start_step = 0
+    if args.warm_start:
+        report = load_warm_start(module, args.warm_start)
+        print(f"[train] warm start {args.warm_start} {report}")
     if args.resume:
         report = load_new_parameters(module, args.resume)
         print(f"[train] resumed {args.resume} {report}")
@@ -1286,6 +1398,14 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
         warmup=args.warmup,
         cosine=not args.no_cosine,
         k_tx_stages=k_tx_stages,
+        residual_input=args.residual_input,
+        resid_prior=args.resid_prior,
+        prior_suffix=not args.no_prior_suffix,
+        prior_clip=args.prior_clip,
+        per_token_gate=args.per_token_gate,
+        ref_jitter=args.ref_jitter,
+        lr_resid=args.lr_resid,
+        prior_lr=args.prior_lr,
     )
 
     val_fn = None

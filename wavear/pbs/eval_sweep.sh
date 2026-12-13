@@ -29,6 +29,8 @@ TOKENIZER_SHA="${TOKENIZER_SHA-}"
 TOK_ARGS=()
 [ -n "${TOKENIZER_CKPT}" ] && TOK_ARGS+=(--tokenizer-ckpt "${TOKENIZER_CKPT}")
 [ -n "${TOKENIZER_SHA}" ] && TOK_ARGS+=(--tokenizer-sha256 "${TOKENIZER_SHA}")
+# extra eval.py flags (r04: --entropy-coder ac / --prior-suffix 0 ...)
+EXTRA_ARGS="${EXTRA_ARGS:-}"
 UVG=/gdata1/zhaojy/datasets/test/UVG
 mkdir -p "${OUT}"
 
@@ -45,7 +47,7 @@ for c in ${CLIPS}; do
       --clip "${UVG}/${c}_1920x1080_120fps_420_8bit_YUV.yuv" \
       --source-fps 120 --fps 16 --source-height 1080 --source-width 1920 \
       --height 720 --width 1280 --frames "${FRAMES}" --k-tx "${k}" --i-period 33 \
-      --temporal-chunk "${TEMPORAL_CHUNK:-2}" --pn 1M --out "${d}" "${TOK_ARGS[@]}" 2>&1 | tee "${OUT}/_logs/${c}_k${k}.log" | tail -4
+      --temporal-chunk "${TEMPORAL_CHUNK:-2}" --pn 1M --out "${d}" "${TOK_ARGS[@]}" ${EXTRA_ARGS} 2>&1 | tee "${OUT}/_logs/${c}_k${k}.log" | tail -4
   done
 done
 

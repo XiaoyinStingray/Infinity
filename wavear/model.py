@@ -48,12 +48,24 @@ from .temporal import DenseTemporal, RefKV, TemporalAdapter
 # ----------------------------------------------------------------------
 @dataclass
 class CellInput:
-    """Pre-resampled code-sums of one cell (VAE space, native scale)."""
+    """Pre-resampled code-sums of one cell (VAE space, native scale).
+
+    ``ref_s`` / ``ref_l`` are r04's *per-scale* reference codes (``q_{k,t-1}`` /
+    ``q_{k,t_long}``), **not** resampled: the code of cell ``(k,t)`` already
+    lives on scale ``k``'s grid, so resampling would only replace the exact
+    ``+-1/sqrt(d)`` handness by an interpolation.  ``corr`` is the coarse-layer
+    change ``codesum(ref, k'<=k-1) - same`` -- zero, bit for bit, when the
+    coarser codes of the two frames agree, which is what makes it a legal
+    confidence signal at the decoder.
+    """
 
     same: torch.Tensor | None = None
     short: torch.Tensor | None = None
     long: torch.Tensor | None = None
     extra: torch.Tensor | None = None  # lvl_embed[k] + E_time + E_type
+    ref_s: torch.Tensor | None = None  # q_{k,t-1}   (native scale, no resample)
+    ref_l: torch.Tensor | None = None  # q_{k,t_long}(native scale, no resample)
+    corr: torch.Tensor | None = None  # coarse change, same shape as ref_s
 
 
 def assemble_input(

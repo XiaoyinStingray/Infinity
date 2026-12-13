@@ -252,6 +252,8 @@ class TemporalAdapter(nn.Module):
         dropout: float = 0.0,
         roles: RefRoles | None = None,
         q_chunk: int = 128,
+        per_token_gate: bool = False,
+        gate_hidden: int | None = None,
     ) -> None:
         super().__init__()
         if dim % num_heads:
@@ -294,6 +296,23 @@ class TemporalAdapter(nn.Module):
 
         self.dropout = dropout
         self.gamma = nn.Parameter(torch.zeros(1))
+
+        # r04 M3: per-token gate on the *additive* adapter output.  Kept
+        # additive on purpose -- `h + g(A - h)` would shrink the residual
+        # stream by (1-g)^32 at step 0 (0.07x at g=0.08) and break the warm
+        # start; "copy" is M2's job, not the adapter's (PLAN_r04 §13-C4).
+        self.per_token_gate = bool(per_token_gate)
+        if self.per_token_gate:
+            hidden = int(gate_hidden or max(dim // 4, 8))
+            self.g_mlp = nn.Sequential(
+                nn.Linear(dim, hidden), nn.GELU(), nn.Linear(hidden, 1)
+            )
+            nn.init.zeros_(self.g_mlp[-1].weight)
+            nn.init.zeros_(self.g_mlp[-1].bias)
+        else:
+            self.g_mlp = None
+        self.last_g: dict[str, float] = {}
+
 
     # ------------------------------------------------------------------
     def _dk_index(self, dk: int) -> int:
@@ -401,6 +420,20 @@ class TemporalAdapter(nn.Module):
         out = outs[0] if len(outs) == 1 else torch.cat(outs, dim=1)
         out = out.reshape(batch, n_q, channels).to(dtype)
         delta = self.proj(out.float()).to(dtype)
+        if self.g_mlp is not None:
+            g = self.gamma.to(dtype) * (
+                1.0 + torch.tanh(self.g_mlp(hidden.float())).to(dtype)
+            )
+            with torch.no_grad():
+                flat = g.detach().float().flatten()
+                if flat.numel() > 4096:  # quantile is O(n log n) and unsampled is huge
+                    flat = flat[:: max(1, flat.numel() // 4096)]
+                self.last_g = {
+                    "g_p10": float(torch.quantile(flat, 0.1)),
+                    "g_p50": float(torch.quantile(flat, 0.5)),
+                    "g_p90": float(torch.quantile(flat, 0.9)),
+                }
+            return hidden + g * delta
         return hidden + self.gamma.to(dtype) * delta
 
     # ------------------------------------------------------------------
