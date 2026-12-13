@@ -27,8 +27,11 @@ PY="${PY:-/opt/conda/bin/python}"
 OUT="${OUT:-$EXP/ar/v1_720p_r04}"
 TOK="${TOK:-$EXP/tokenizer/t3_v1/r07/ckpt_step20000.pth}"
 TOK_SHA="${TOK_SHA:-9d82e6f343911a3dc7d820e3f54317eb5ed9fecf351a359a5b7e64a26ec62c52}"
-# r03 best milestone; ckpt500 supersedes ckpt250 only if its own gate row is better
-R03_CKPT="${R03_CKPT:-$EXP/ar/v1_720p_r03/r01/ckpt_step500.pth}"
+# ckpt250 on purpose: every r04 gate is written against the *ckpt250* table
+# (Beauty k8 0.0698 / Bosphorus 0.2190 / HoneyBee 0.2644), so using 500 here
+# would move the denominator. ckpt500's rate_bpp_ideal is also slightly worse on
+# Beauty (0.04437 vs 0.04281), so 250 is both the reference and the better base.
+R03_CKPT="${R03_CKPT:-$EXP/ar/v1_720p_r03/r01/ckpt_step250.pth}"
 ARGS="${ARGS:-$REPO/wavear/pbs/model_args_2b.json}"
 
 VENV_SITE="$(ls -d /gdata1/zhaojy/envs/infinity/venv/lib/*/site-packages 2>/dev/null | head -1)"
