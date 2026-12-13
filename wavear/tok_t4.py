@@ -724,10 +724,14 @@ def build_temporal(
         per_frame=per_frame,
         checkpoint_blocks=checkpoint_blocks,
     )
+    # the wrapper owns new modules (adapters / e_time / dense); they are built on
+    # CPU, so it must follow the trunk to the device before any forward
+    device = next(vae.parameters()).device
+    temporal = temporal.to(device)
     if base_only:
         # memory probe only: real 2B trunk, r03 adapters stay at their init
         report = {"base_only": True}
-    elif not ar_ckpt:
+    elif random_init or not ar_ckpt:
         report = {"random_init": True}
     else:
         report = load_new_parameters(temporal, ar_ckpt)
