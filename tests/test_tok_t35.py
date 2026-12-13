@@ -189,6 +189,7 @@ def test_static_gate_shapes_with_fake_perceptual() -> None:
     # a constant output: the drift the gate measures appears only after training
     assert gate["to_frame0_mean"] <= 1e-6
     assert gate["to_prev_mean"] <= 1e-6
-    # single-frame comparisons plus one temporal (T-1 frames) call
-    assert any(shape[2] == 1 for shape in fake.calls)
-    assert all(shape[2] == 4 for shape in fake.calls if shape[2] != 1)
+    # three shapes are legal: full clip (5), temporal delta (4), pair (1)
+    seen = {shape[2] for shape in fake.calls}
+    assert seen <= {1, 4, 5}, seen
+    assert 1 in seen and 4 in seen
