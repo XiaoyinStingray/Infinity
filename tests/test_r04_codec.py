@@ -129,7 +129,9 @@ def make_case(frames: int = 3, scales: int = 3, k_tx: int = 1):
 
 
 def run_codec(monkeypatch, suffix: bool = True):
-    grid, plan, temporal, codes, text = make_case()
+    grid, iplan, temporal, codes, text = make_case()
+    # the stream side uses PrefixPlan (mrtc); the model side uses IPPlan
+    plan = ev.gop_plan(grid, iplan.k_tx, i_period=grid.frames)
     monkeypatch.setattr(ev, "_forward_frame", fake_forward)
     header = ev.header_for(grid, plan, 64, 64, i_period=plan.frames, entropy_ac=True)
 
@@ -177,7 +179,7 @@ def test_generated_bits_are_identical_on_both_sides(monkeypatch) -> None:
         pytest.skip("torchac not usable here")
     plan, codes, stream, decoded = run_codec(monkeypatch)
     grid, _, temporal, _, _ = make_case()
-    layout = VideoLayout.build(grid, plan, (1,))
+    layout = VideoLayout.build(grid, temporal.plan, (1,))
     enc = ev._codec_ac(
         header=ev.header_for(grid, plan, 64, 64, i_period=plan.frames, entropy_ac=True),
         plan=plan, grid=grid, model=object(), temporal=temporal, vae=StubVae(),
