@@ -109,6 +109,15 @@ run_eval () {  # $1 = ckpt dir, $2 = tag, $3 = clips, $4 = k list
   "${PY}" -u -m wavear.eval_metrics --root "${OUT}/eval_$2" 2>&1 | tail -8
 }
 
+# (2.5) the decision number: does the val-fit gate transfer to the test clips?
+UVG_STATS="${UVG_STATS:-${OUT}/p0_probe/from_cells_uvg/stats.pt}"
+if [ -f "${UVG_STATS}" ] && [ -f "${OUT}/p0_probe/stats.pt" ]; then
+  echo "=== (2.5) copy-prior transfer: fit on val, measure on UVG ==="
+  "${PY}" -u tools/check_prior_transfer.py     --fit "${OUT}/p0_probe/stats.pt" --name-fit val     --eval "${UVG_STATS}" --name-eval uvg 2>&1 | tail -20 || true
+else
+  echo "=== (2.5) skipped: need both stats files ==="
+fi
+
 run_eval "${OUT}/prior0" prior0 "HoneyBee Beauty" "8 10"
 run_eval "${OUT}/prior0_g1" prior0_g1 "HoneyBee" "8"
 
