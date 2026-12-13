@@ -63,8 +63,8 @@ class StubQuantizer:
         def indices_to_codes(five_d: torch.Tensor, label_type: str = "bit_label"):
             assert label_type == "bit_label"
             mag = ref_magnitude(five_d.shape[-1])
-            b, _, h, w, d = five_d.shape
-            return (five_d * 2 - 1).permute(0, 4, 1, 2, 3).squeeze(2) * mag
+            # (B,1,h,w,d) -> (B,d,1,h,w): ``bits_to_codes`` does the squeeze(2)
+            return (five_d * 2 - 1).permute(0, 4, 1, 2, 3) * mag
 
 
 class StubVae:
