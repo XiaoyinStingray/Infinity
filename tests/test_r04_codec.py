@@ -223,6 +223,10 @@ def test_stream_bytes_track_the_ideal_plus_per_cell_overhead(monkeypatch) -> Non
     stream termination on ~100 bits, a constant that vanishes at 720p (14 KB
     per cell).
     """
+    import pytest
+
+    if not codec_available():
+        pytest.skip("torchac not usable here")
     plan, codes, stream, decoded = run_codec(monkeypatch)
     grid, iplan, temporal, _, text = make_case()
     q: dict = {}
