@@ -1278,6 +1278,19 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
     if args.warm_start:
         report = load_warm_start(module, args.warm_start)
         print(f"[train] warm start {args.warm_start} {report}")
+        prior = getattr(module, "resid_prior", None)
+        if prior is not None:
+            s0, s0s = prior.s0.detach(), prior.s0_suffix.detach()
+            print(
+                f"[train] resid_prior from ckpt: s0 max={float(s0.abs().max()):.2f} "
+                f"s0_suffix max={float(s0s.abs().max()):.2f}"
+            )
+            if float(s0.abs().max()) == 0.0:
+                raise SystemExit(
+                    "warm start loaded an uncalibrated prior (all s0 = 0): run "
+                    "tools/calib_resid_prior.py --out <ckpt> first, or drop --resid-prior. "
+                    "Training a zero prior would silently be r03 plus M1."
+                )
     if args.resume:
         report = load_new_parameters(module, args.resume)
         print(f"[train] resumed {args.resume} {report}")

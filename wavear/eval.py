@@ -1089,6 +1089,23 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
 
         report = load_new_parameters(temporal, args.ckpt)
         print(f"[eval] milestone {args.ckpt}: {report}")
+    prior = getattr(temporal, "resid_prior", None)
+    if prior is not None:
+        # a silently-zero prior is indistinguishable from "M2 does not work":
+        # print what was actually loaded before any GPU time is spent reading it
+        s0, s0s = prior.s0.detach(), prior.s0_suffix.detach()
+        print(
+            f"[eval] resid_prior: s0[tx] max={float(s0.abs().max()):.2f} "
+            f"nonzero={(s0 != 0).sum().item()}/{s0.numel()} "
+            f"s0[suffix] max={float(s0s.abs().max()):.2f} "
+            f"nonzero={(s0s != 0).sum().item()}/{s0s.numel()} "
+            f"clip={prior.cfg.clip} suffix={prior.cfg.use_suffix}"
+        )
+        if float(s0.abs().max()) == 0.0:
+            print(
+                "[eval] WARNING: the prior gain is 0 at every scale -- this run is "
+                "r03 plus nothing. Calibrate it (tools/calib_resid_prior.py)."
+            )
 
     if args.dry_run:
         n_new = sum(p.numel() for p in temporal.parameters() if p.requires_grad)
