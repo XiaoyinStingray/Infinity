@@ -148,6 +148,16 @@ def evaluate_dir(path: str, lpips: Lpips | None = None, device: str = "cuda") ->
             out["lpips"] = float(lpips.lpips(recon, gt).mean())
             if recon.shape[2] > 1:
                 out["t_lpips"] = float(lpips.t_lpips(recon, gt).mean())
+                # r04 §9: "reuse the previous *decoded* frame" is a 0-bit
+                # strategy, so it must appear as a row, not as a legend.  It is
+                # also the honest floor of any copy mechanism: PSNR/LPIPS of
+                # rec_{t-1} against gt_t.
+                out["copy_prev_lpips"] = float(
+                    lpips.lpips(recon[:, :, :-1], gt[:, :, 1:]).mean()
+                )
+                out["copy_prev_psnr"] = float(
+                    psnr_per_frame(recon[:, :, :-1], gt[:, :, 1:]).mean()
+                )
             dists = lpips.dists_score(recon, gt)
             if dists is not None:
                 out["dists"] = float(dists.mean())

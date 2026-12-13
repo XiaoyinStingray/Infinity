@@ -356,6 +356,8 @@ def _decode_stream_impl(
     # alone (no GT), which is exactly what the decoder's copy prior can know.
     copy_hits: dict[str, list[float]] = {"tx": [0.0, 0], "suffix": [0.0, 0]}
     copy_scale: dict[int, list[float]] = {}
+    ref_hits: dict[str, list[float]] = {"tx": [0.0, 0], "suffix": [0.0, 0]}
+    ref_scale: dict[int, list[float]] = {}
     p_copy = [0.0, 0]
 
     def track_copy(cell: Cell, probs: torch.Tensor, role: str) -> None:
@@ -372,6 +374,12 @@ def _decode_stream_impl(
         scale[1] += 1
         copy_hits[role][0] += hit
         copy_hits[role][1] += 1
+        ref_hit = float((bits_by_cell[cell].long() == prev_l).float().mean())
+        rscale = ref_scale.setdefault(k, [0.0, 0])
+        rscale[0] += ref_hit
+        rscale[1] += 1
+        ref_hits[role][0] += ref_hit
+        ref_hits[role][1] += 1
         p_copy[0] += float(
             probs.gather(-1, prev_l.unsqueeze(-1)).squeeze(-1).mean()
         )
@@ -471,21 +479,37 @@ def _decode_stream_impl(
         header=header, plan=plan, grid=grid, stream=stream,
         payload_bits_read=cursor, tx_nll=float(tx_nll),
     )
-    stats.update(_copy_stats(copy_hits, copy_scale, p_copy))
+    stats.update(_copy_stats(copy_hits, copy_scale, p_copy, ref_hits, ref_scale))
     return DecodeResult(
         recon=recon, q_by_cell=q_by_cell, bits_by_cell=bits_by_cell,
         uncertainty=uncertainty, stats=stats,
     )
 
 
-def _copy_stats(hits: dict, scale: dict, p_copy: list) -> dict:
-    """``acc_copy`` / ``p_copy`` -- decoder-side, no GT involved (r04 §6.3)."""
+def _copy_stats(hits: dict, scale: dict, p_copy: list, ref_hits=None, ref_scale=None) -> dict:
+    """Two different numbers, never to be mixed up (review P0-3):
+
+    * ``acc_copy_*`` = P(the model's argmax *chose* the copy bit) -- measures how
+      strong the prior is, not how good the reference is.  If the base head is
+      confident and wrong, this drops even when the reference is perfect.
+    * ``acc_ref_*``  = P(bits_t == bits_{t-1}) -- how accurate the reference is.
+      On transmitted cells both are *real* bits (from the stream), so this is the
+      quantity the rate ceiling H(acc) is about, and it is free at decode time.
+      On generated cells bits == argmax, so there they coincide.
+    * ``p_copy``     = mean probability the model puts on the reference bit.
+    """
     out: dict[str, float] = {}
     for k, (total, count) in sorted(scale.items()):
         out[f"acc_copy_k{k}"] = total / max(count, 1)
     for role, (total, count) in hits.items():
         out[f"acc_copy_{role}"] = total / max(count, 1)
     out["p_copy"] = p_copy[0] / max(p_copy[1], 1)
+    if ref_hits:
+        for role, (total, count) in ref_hits.items():
+            out[f"acc_ref_{role}"] = total / max(count, 1)
+    if ref_scale:
+        for k, (total, count) in sorted(ref_scale.items()):
+            out[f"acc_ref_k{k}"] = total / max(count, 1)
     return out
 
 
@@ -576,10 +600,13 @@ def _codec_ac(
     uncertainty: dict[Cell, dict[str, torch.Tensor]] = {}
     copy_hits: dict[str, list[float]] = {"tx": [0.0, 0], "suffix": [0.0, 0]}
     copy_scale: dict[int, list[float]] = {}
+    ref_hits: dict[str, list[float]] = {"tx": [0.0, 0], "suffix": [0.0, 0]}
+    ref_scale: dict[int, list[float]] = {}
     p_copy = [0.0, 0]
     out_chunks: list[bytes] = []
     code_sums: list[torch.Tensor] = []
     tx_nll = 0.0
+    tx_bits = 0  # real transmitted bits (stream_stats documents payload_bits_read)
     index = 0
     schedule = tuple(
         (1, grid.scale(k).height, grid.scale(k).width) for k in range(grid.num_scales)
@@ -599,6 +626,12 @@ def _codec_ac(
         scale[1] += 1
         copy_hits[role][0] += hit
         copy_hits[role][1] += 1
+        ref_hit = float((bits_by_cell[cell].long() == prev_l).float().mean())
+        rscale = ref_scale.setdefault(k, [0.0, 0])
+        rscale[0] += ref_hit
+        rscale[1] += 1
+        ref_hits[role][0] += ref_hit
+        ref_hits[role][1] += 1
         p_copy[0] += float(probs.gather(-1, prev_l.unsqueeze(-1)).squeeze(-1).mean())
         p_copy[1] += 1
 
@@ -632,6 +665,7 @@ def _codec_ac(
                     raise ValueError(f"AC stream has no chunk for cell {cell}")
                 bits = coder.decode(chunks[index], flat).to(torch.float32)
             index += 1
+            tx_bits += h * w * n_bits
             bits = bits.reshape(1, h * w, n_bits)
             p_true = probs.gather(-1, bits.long().unsqueeze(-1)).squeeze(-1)
             tx_nll += float(-torch.log2(p_true.clamp_min(1e-12)).sum())
@@ -676,8 +710,8 @@ def _codec_ac(
         "chunks": out_chunks,
         "code_sums": code_sums,
         "tx_nll": tx_nll,
-        "payload_bits_read": index,
-        "copy": _copy_stats(copy_hits, copy_scale, p_copy),
+        "payload_bits_read": tx_bits,
+        "copy": _copy_stats(copy_hits, copy_scale, p_copy, ref_hits, ref_scale),
     }
 
 
@@ -842,6 +876,9 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
                         help="r04 M2 also steers the generated cells (default: from ckpt)")
     parser.add_argument("--prior-clip", type=float, default=None,
                         help="|delta| cap of the r04 prior (default: from ckpt)")
+    parser.add_argument("--suffix-gain", type=float, default=None,
+                        help="override s0_suffix = gain * s0 (A/B for stage 0: 1 vs 4). "
+                             "The suffix is 0 bit, so its optimum is 'argmax = copy'.")
     parser.add_argument("--dry-run", action="store_true",
                         help="build the model, load the milestone, print the arch, exit "
                              "(catches a train/eval contract break without a full encode)")
@@ -1027,6 +1064,12 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
         prior_clip=prior_clip,
         per_token_gate=per_token_gate,
     ).to("cuda")
+    if args.suffix_gain is not None and getattr(temporal, "resid_prior", None) is not None:
+        prior = temporal.resid_prior
+        if float(prior.s0_suffix.abs().sum()) > 0:
+            with torch.no_grad():
+                prior.s0_suffix.mul_(float(args.suffix_gain))
+        print(f"[eval] suffix gain override x{args.suffix_gain}")
     if args.ckpt:
         from .infinity_trunk import load_new_parameters
 

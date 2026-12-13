@@ -630,14 +630,19 @@ class TemporalInfinity(nn.Module):
                 layout = VideoLayout.build(self.grid, self.plan, (t,))
                 dtype = codes.q_by_cell[(0, t)].dtype
                 batch = codes.q_by_cell[(0, t)].shape[0]
-                x = assemble_input(
-                    layout,
-                    self.dense,
-                    self.cell_inputs(codes, layout, batch, dtype, "cuda"),
-                    embed=self.embed,
-                    sos=text.sos,
+                prefix_inputs = self.cell_inputs(
+                    codes, layout, batch, dtype, "cuda"
                 )
-                self.forward_from_x(x, layout, text, cache=cache)
+                x = assemble_input(
+                    layout, self.dense, prefix_inputs, embed=self.embed, sos=text.sos
+                )
+                # cell_inputs must reach forward_from_x, or the cached adapter
+                # K/V are produced by a network *without* M1/M2 while the window
+                # frames (and inference) use them -- two different models feeding
+                # the same adapter.  For the I frame both are inert (ref_s=None).
+                self.forward_from_x(
+                    x, layout, text, cache=cache, cell_inputs=prefix_inputs
+                )
         return cache
 
     def forward_window(

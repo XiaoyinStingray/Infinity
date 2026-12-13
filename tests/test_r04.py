@@ -16,12 +16,14 @@ from __future__ import annotations
 
 import math
 
+import pytest
 import torch
 
 from wavear.grid import Grid, Scale
 from wavear.infinity_trunk import TemporalInfinity
 from wavear.ip import IPPlan
 from wavear.layout import VideoLayout
+from wavear.model import assemble_input
 from wavear.prior import (
     PriorConfig,
     ResAdapter,
@@ -514,3 +516,91 @@ def test_warm_start_accepts_an_r03_milestone_without_the_r04_modules(tmp_path) -
         pass
     else:  # pragma: no cover
         raise AssertionError("a missing r03 tensor must not be tolerated")
+
+
+# ----------------------------------------------------------------------
+# I1: the whole plan's fallback assumption -- flags on at init == r03, bitwise
+# ----------------------------------------------------------------------
+def test_i1_flags_on_at_init_are_bitwise_identical(monkeypatch) -> None:
+    """I1 with the blocks stubbed: x, M1 and M2 must all be exact identities.
+
+    ``test_flags_off_build_no_modules`` only proves nothing was *built*; this one
+    proves the numbers do not move, which is what a warm start depends on.
+    """
+    import wavear.infinity_trunk as it
+
+    grid = tiny_grid(3, 3)
+    plan = IPPlan(frames=3, num_scales=3, k_tx=1, i_period=3)
+    model = FakeModel()
+    half = model.C // 2
+    model.rope2d_freqs_grid[
+        str(tuple((1, grid.scale(k).height, grid.scale(k).width)
+                  for k in range(grid.num_scales)))
+    ] = torch.zeros(2, 1, 1, 1, grid.tokens_per_frame, half)
+    model.get_logits = lambda h, cond: torch.zeros(1, h.shape[1], 2 * D_BITS)
+
+    # the block stack is irrelevant to I1; keep it *out* so the comparison is
+    # about our own three layers and nothing else
+    monkeypatch.setattr(it, "run_blocks", lambda h, blocks, **kw: h)
+
+    codes = bsq_codes(grid, 3)
+    layout = VideoLayout.build(grid, plan, (1,))
+    text = type(
+        "T", (),
+        {
+            "sos": torch.zeros(1, 1, model.C),
+            "cond_BD": torch.zeros(1, model.C),
+            "cond_BD_or_gss": torch.zeros(1, 6 * model.C),
+            "ca_kv": None,
+        },
+    )()
+
+    r03 = TemporalInfinity(model, grid=grid, plan=plan, adapter_layers=(0,))
+    r04 = TemporalInfinity(
+        model, grid=grid, plan=plan, adapter_layers=(0,),
+        residual_input=True, resid_prior=True, per_token_gate=True,
+    )
+    x03 = assemble_input(layout, r03.dense, inputs_of(r03, codes, layout),
+                         embed=r03.embed, sos=text.sos)
+    x04 = assemble_input(layout, r04.dense, inputs_of(r04, codes, layout),
+                         embed=r04.embed, sos=text.sos)
+    assert torch.equal(x03, x04), "dense streams must be identical at init"
+
+    logits03, _, _ = r03.forward_from_x(x03, layout, text)
+    logits04, _, _ = r04.forward_from_x(
+        x04, layout, text, cell_inputs=inputs_of(r04, codes, layout)
+    )
+    assert torch.equal(logits03, logits04), "r04 must be bit-identical at init"
+
+    # ... and the prior is genuinely wired: a calibrated gain must move the logits
+    with torch.no_grad():
+        r04.resid_prior.s0.fill_(6.0)
+        r04.resid_prior.a.fill_(0.0)
+        r04.resid_prior.b.fill_(0.0)
+    logits_cal, _, _ = r04.forward_from_x(
+        x04, layout, text, cell_inputs=inputs_of(r04, codes, layout)
+    )
+    assert not torch.equal(logits03, logits_cal), "M2 is not connected to the logits"
+
+
+def test_suffix_uses_its_own_gain() -> None:
+    """The suffix is 0 bit: minimising codelength there is the wrong objective."""
+    _m, grid, plan, temporal, codes, layout = make(frames=3, resid_prior=True)
+    prior = temporal.resid_prior
+    with torch.no_grad():
+        prior.s0.fill_(1.0)  # rate-optimal-ish for tx
+        prior.s0_suffix.fill_(1e3)  # distortion-optimal: saturate the clamp
+        prior.a.fill_(0.0)
+        prior.b.fill_(0.0)
+    ref = codes.q_by_cell[(1, 1)]
+    tx = prior.delta(ref, None, 1, suffix=False)
+    sfx = prior.delta(ref, None, 1, suffix=True)
+    assert float(tx.abs().max()) < float(sfx.abs().max())
+    assert float(sfx.abs().max()) == pytest.approx(prior.cfg.clip, abs=1e-6)
+
+    # an uncalibrated s0_suffix falls back to the tx gain (old checkpoints)
+    with torch.no_grad():
+        prior.s0_suffix.fill_(0.0)
+    assert torch.equal(
+        prior.delta(ref, None, 1, suffix=True), prior.delta(ref, None, 1, suffix=False)
+    )

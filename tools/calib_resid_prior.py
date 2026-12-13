@@ -60,6 +60,11 @@ def main(argv=None) -> int:
     parser.add_argument("--ckpt", default=None, help="r03 milestone to patch (never overwritten)")
     parser.add_argument("--out", default=None, help="patched milestone path")
     parser.add_argument("--prior-suffix", type=int, default=1)
+    parser.add_argument("--suffix-gain", type=float, default=4.0,
+                        help="suffix s0 = suffix_gain * s0_tx.  The suffix is 0 bit, so its "
+                             "optimum is 'make the argmax a copy', not the CE-optimal gain. "
+                             "1.0 reproduces the old (tx-gain-everywhere) behaviour; 4.0 drives "
+                             "trusted tokens into the clamp.  Stage 0 should compare {1, 4}.")
     args = parser.parse_args(argv)
 
     stats = torch.load(args.stats, map_location="cpu")
@@ -68,6 +73,7 @@ def main(argv=None) -> int:
     a = torch.zeros(max(scales) + 1)
     b = torch.ones(max(scales) + 1)
     s0 = torch.zeros(max(scales) + 1)
+    s0_suffix = torch.zeros(max(scales) + 1)
     table = {}
     for k in scales:
         pairs = stats[k].float()  # (N, 2): [m_t, hit-rate of the token]
@@ -85,6 +91,12 @@ def main(argv=None) -> int:
         analytic = calibrate_gain(acc, mean_w, mag, clip=args.clip)
         gain = fit_gain_ce(m, hit, a_k, b_k, mag, clip=args.clip)
         a[k], b[k], s0[k] = a_k, b_k, gain
+        # the suffix is generated (0 bit): the only cost is distortion, so its
+        # gain should saturate the clamp for tokens the gate trusts instead of
+        # being the code-length optimum (which is deliberately *less* confident
+        # than the base head and leaves the argmax a coin flip).
+        w_p50 = float(torch.quantile(gate, 0.5)) if gate.numel() else 1.0
+        s0_suffix[k] = min(args.suffix_gain * gain, args.clip / max(w_p50 * mag, 1e-6))
         table[k] = {
             "acc": acc,
             "H": _entropy(acc),
@@ -92,12 +104,14 @@ def main(argv=None) -> int:
             "b": b_k,
             "mean_w": mean_w,
             "s0": gain,
+            "s0_suffix": float(s0_suffix[k]),
             "s0_analytic": analytic,
             "tokens": int(pairs.shape[0]),
         }
         print(
             f"[calib] k{k}: acc={acc:.4f} b={b_k:+.3f} w={mean_w:.3f} "
-            f"H={_entropy(acc):.3f} s0_ce={gain:.2f} (analytic {analytic:.2f}) "
+            f"H={_entropy(acc):.3f} s0_tx={gain:.2f} (analytic {analytic:.2f}) "
+            f"s0_suffix={float(s0_suffix[k]):.2f} "
             f"p~{_sigmoid(2 * gain * mean_w * mag):.4f}"
         )
         if acc < 0.5:
@@ -110,6 +124,7 @@ def main(argv=None) -> int:
         "d_bits": args.d_bits,
         "clip": args.clip,
         "prior_suffix": bool(args.prior_suffix),
+        "suffix_gain": args.suffix_gain,
         "per_scale": table,
     }
     if args.json:
@@ -127,6 +142,7 @@ def main(argv=None) -> int:
             raise SystemExit(f"{args.ckpt} has no 'state' (not a milestone)")
         n = s0.numel()
         state["resid_prior.s0"] = s0
+        state["resid_prior.s0_suffix"] = s0_suffix
         state["resid_prior.a"] = a
         state["resid_prior.b"] = b
         state["resid_prior.ref_mag"] = torch.tensor(mag)
@@ -137,7 +153,9 @@ def main(argv=None) -> int:
             {
                 "resid_prior": True,
                 "prior_suffix": bool(args.prior_suffix),
+        "suffix_gain": args.suffix_gain,
                 "prior_clip": args.clip,
+                "prior_suffix_gain": args.suffix_gain,
                 "prior_calibrated": True,
                 "prior_calib_source": os.path.basename(args.stats),
             }

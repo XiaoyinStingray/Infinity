@@ -107,6 +107,12 @@ class PriorConfig:
     d_bits: int
     clip: float = 5.0  # |delta| cap -> p <= sigmoid(10) = 0.99995
     use_suffix: bool = True  # also steer the generated cells (argmax only)
+    #: suffix gain relative to the tx one.  The suffix is **0 bit**: there is no
+    #: code length to minimise there, only distortion, so its optimum is
+    #: "make the argmax a copy", i.e. saturate the clamp -- not the CE-optimal
+    #: gain (which is tuned to be *less* confident than the base head and would
+    #: leave the argmax a coin flip between copy and the base's hallucination).
+    suffix_gain: float = 4.0
 
 
 class ResidPrior(nn.Module):
@@ -129,6 +135,8 @@ class ResidPrior(nn.Module):
         self.d_bits = int(cfg.d_bits)
         # zero gain until calibrated: an un-set prior is a no-op, not a guess
         self.s0 = nn.Parameter(torch.zeros(cfg.num_scales))
+        #: separate gain for the generated cells (distortion-optimal, see cfg)
+        self.s0_suffix = nn.Parameter(torch.zeros(cfg.num_scales))
         self.a = nn.Parameter(torch.zeros(cfg.num_scales))
         self.b = nn.Parameter(torch.ones(cfg.num_scales))
         self.register_buffer("ref_mag", torch.tensor(ref_magnitude(self.d_bits)))
@@ -145,14 +153,25 @@ class ResidPrior(nn.Module):
             m = corr.detach().abs().mean(dim=1, keepdim=True) / self.ref_mag
         return torch.sigmoid(self.a[k] + self.b[k] * torch.log1p(m))
 
+    def gain(self, k: int, *, suffix: bool = False) -> torch.Tensor:
+        """Per-scale gain: the rate-optimal one for tx cells, the distortion one for suffix.
+
+        ``s0_suffix`` falls back to ``s0`` when it was never calibrated, so an
+        old checkpoint keeps its behaviour.
+        """
+        if suffix and bool(self.cfg.use_suffix) and float(self.s0_suffix[k].abs()) > 0:
+            return self.s0_suffix[k]
+        return self.s0[k]
+
     def delta(
-        self, ref_s: torch.Tensor, corr: torch.Tensor | None, k: int
+        self, ref_s: torch.Tensor, corr: torch.Tensor | None, k: int,
+        *, suffix: bool = False,
     ) -> torch.Tensor:
         """Code-space delta ``(B, d, h, w)``; ``|delta| <= cfg.clip``."""
         if ref_s.ndim != 4:
             raise ValueError(f"ref_s must be (B, d, h, w), got {tuple(ref_s.shape)}")
         w = self.gate(corr, k, (ref_s.shape[0], 1, *ref_s.shape[-2:]))
-        out = (self.s0[k] * w.to(ref_s.dtype)) * ref_s
+        out = (self.gain(k, suffix=suffix) * w.to(ref_s.dtype)) * ref_s
         return out.clamp(-self.cfg.clip, self.cfg.clip)
 
     # ------------------------------------------------------------------
@@ -188,7 +207,9 @@ class ResidPrior(nn.Module):
             ref_s = None if item is None else item.ref_s
             if ref_s is None:
                 continue
-            delta = self.delta(ref_s, getattr(item, "corr", None), k)
+            delta = self.delta(
+                ref_s, getattr(item, "corr", None), k, suffix=(k >= k_tx)
+            )
             delta = delta.flatten(2).transpose(1, 2)  # (B, N, d)
             sl = token_slice(cell)
             chunk = logits[:, sl]

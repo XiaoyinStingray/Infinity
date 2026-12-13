@@ -20,7 +20,8 @@ def rows(root: str) -> list[tuple]:
         out.append((clip, int(k), m.get("rate_bpp_ideal"), m.get("nominal_bpp"),
                     m.get("bitstream_bytes"), s.get("lpips"), s.get("t_lpips"),
                     s.get("psnr"), m.get("acc_copy_tx"), m.get("p_copy"),
-                    m.get("entropy_coder")))
+                    m.get("entropy_coder"), m.get("acc_ref_tx"),
+                    s.get("copy_prev_lpips")))
     return out
 
 
@@ -29,8 +30,8 @@ def main() -> int:
     b = {(c, k): r for c, k, *r in rows(base)}
     g = {(c, k): r for c, k, *r in rows(gate)}
     print("| clip | k_tx | bpp_ideal | nominal_bpp | bytes | base LPIPS | r03 LPIPS | Δ | "
-          "base t-LPIPS | r03 t-LPIPS | acc_copy_tx | p_copy | coder |")
-    print("|---|---|---|---|---|---|---|---|---|---|---|---|---|")
+          "base t-LPIPS | r03 t-LPIPS | acc_copy_tx | p_copy | coder | acc_ref_tx | copy_prev |")
+    print("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
     for key in sorted(set(b) | set(g)):
         c, k = key
         br, gr = b.get(key), g.get(key)
@@ -45,8 +46,10 @@ def main() -> int:
         acc = f"{gr[7]:.3f}" if gr and len(gr) > 7 and gr[7] is not None else "—"
         pcop = f"{gr[8]:.3f}" if gr and len(gr) > 8 and gr[8] is not None else "—"
         cod = gr[9] if gr and len(gr) > 9 and gr[9] else "raw"
+        ref = f"{gr[10]:.3f}" if gr and len(gr) > 10 and gr[10] is not None else "—"
+        cpv = f"{gr[11]:.4f}" if gr and len(gr) > 11 and gr[11] is not None else "—"
         print(f"| {c} | {k} | {bpp} | {nom} | {byt} | {bl} | {gl} | {d} | {bt} | {gt} | "
-              f"{acc} | {pcop} | {cod} |")
+              f"{acc} | {pcop} | {cod} | {ref} | {cpv} |")
     return 0
 
 
