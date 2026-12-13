@@ -141,6 +141,13 @@ class _ShapeCheckedPerceptual:
         self.calls.append(tuple(a.shape))
         return (a - b).abs().mean()
 
+    def temporal(self, gt, rec):
+        d_gt = (gt[:, :, 1:] - gt[:, :, :-1]) / 2
+        d_rec = (rec[:, :, 1:] - rec[:, :, :-1]) / 2
+        assert d_gt.shape == d_rec.shape
+        self.calls.append(tuple(d_gt.shape))
+        return (d_gt - d_rec).abs().mean()
+
 
 def test_step_with_perceptual_matches_variant_targets() -> None:
     """static/prev targets must have exactly the shape of the rec slice."""
@@ -160,3 +167,28 @@ def test_step_with_perceptual_matches_variant_targets() -> None:
     # real = W frames, static/prev = W-1 frames
     assert (1, 3, 4, 16, 16) in fake.calls
     assert (1, 3, 3, 16, 16) in fake.calls
+
+
+def test_static_gate_shapes_with_fake_perceptual() -> None:
+    """The in-training gate must run on (1,3,T,H,W) and keep every pair aligned."""
+    from wavear.tok_t35 import static_gate
+
+    vae = _vae()
+    frames = rand_frames(1, 5, 16)
+    fake = _ShapeCheckedPerceptual()
+    gate = static_gate(vae, frames, TINY_SCHEDULE, perceptual=fake)
+    assert set(gate) == {
+        "to_frame0_mean",
+        "to_frame0_max",
+        "to_prev_mean",
+        "copy_lpips",
+        "copy_psnr",
+        "copy_t_lpips",
+    }
+    # at init the inflated past slices are exactly zero, so repeated codes give
+    # a constant output: the drift the gate measures appears only after training
+    assert gate["to_frame0_mean"] <= 1e-6
+    assert gate["to_prev_mean"] <= 1e-6
+    # single-frame comparisons plus one temporal (T-1 frames) call
+    assert any(shape[2] == 1 for shape in fake.calls)
+    assert all(shape[2] == 4 for shape in fake.calls if shape[2] != 1)
