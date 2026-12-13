@@ -76,7 +76,7 @@ try () {  # $1 = streams (0 = M1 off)
   return 0
 }
 
-for s in 3 2 1 0; do
+for s in 3 2 1; do
   if try "${s}"; then
     echo "[gate1] PASS with RESID_STREAMS=${s}"
     date
