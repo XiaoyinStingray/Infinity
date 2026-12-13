@@ -21,6 +21,13 @@ RUN_DIR="${RUN_DIR:-${CAMPAIGN_DIR}/r01}"
 STEPS="${STEPS:-250 500}"
 KTX="${KTX:-8 10}"
 CLIPS="${CLIPS:-HoneyBee Beauty Bosphorus}"
+# val (progvc720 split) is evaluated the same way, per clip, so the delivered
+# checkpoint can be chosen on val while UVG stays a test set
+VAL_CLIPS="${VAL_CLIPS:-4}"
+SPLIT="${SPLIT:-/gdata1/zhaojy/exp/ProjectInfinity/progvc720_split.json}"
+VAL_K="${VAL_K:-8}"
+TOKENIZER_CKPT="${TOKENIZER_CKPT:-/gdata1/zhaojy/exp/ProjectInfinity/tokenizer/t3_v1/r07/ckpt_step20000.pth}"
+TOKENIZER_SHA="${TOKENIZER_SHA:-9d82e6f343911a3dc7d820e3f54317eb5ed9fecf351a359a5b7e64a26ec62c52}"
 PY="${PY:-/opt/conda/bin/python}"
 REPO="${REPO:-/ghome/zhaojy/tasks/Infinity}"
 
@@ -37,6 +44,30 @@ for step in ${STEPS}; do
   EXTRA_ARGS="" \
   "${PY}" -u -m wavear.eval_metrics --root "${BASE_OUT}/eval_ckpt${step}" 2>&1 | tail -6
 done
+
+if [ "${VAL_CLIPS}" != "0" ] && [ -f "${SPLIT}" ]; then
+  echo "=== val clips (first ${VAL_CLIPS} of the split, k_tx=${VAL_K}) ==="
+  VAL_LIST=$("${PY}" -c "import json;print('\n'.join(str(c) for c in json.load(open('${SPLIT}'))['val'][:${VAL_CLIPS}]))")
+  for step in ${STEPS}; do
+    ckpt="${RUN_DIR}/ckpt_step${step}.pth"
+    [ -f "${ckpt}" ] || continue
+    for clip in ${VAL_LIST}; do
+      name=$(basename "${clip}" .mp4)
+      d="${BASE_OUT}/eval_ckpt${step}/val/${name}_k${VAL_K}"
+      [ -f "${d}/meta.json" ] && continue
+      mkdir -p "${d}"
+      "${PY}" -u -m wavear.eval \
+        --model-args "${REPO}/wavear/pbs/model_args_2b.json" --ckpt "${ckpt}" \
+        --clip "${clip}" --clip-format mp4 --clip-start 0 \
+        --height 720 --width 1280 --source-height 720 --source-width 1280 \
+        --frames "${FRAMES:-17}" --k-tx "${VAL_K}" --i-period 33 \
+        --temporal-chunk "${TEMPORAL_CHUNK:-2}" --pn 1M --out "${d}" \
+        --tokenizer-ckpt "${TOKENIZER_CKPT}" \
+        --tokenizer-sha256 "${TOKENIZER_SHA}" 2>&1 | tail -3
+    done
+    "${PY}" -u -m wavear.eval_metrics --root "${BASE_OUT}/eval_ckpt${step}/val" 2>&1 | tail -8
+  done
+fi
 
 echo
 echo "================ per-clip table (UVG, T=${FRAMES:-17}) ================"

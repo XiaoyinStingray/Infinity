@@ -873,7 +873,11 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
     parser.add_argument("--model-args", required=True)
     parser.add_argument("--ckpt", default=None,
                         help="milestone checkpoint (new params only); base weights come from --model-args")
-    parser.add_argument("--clip", default=None, help="YUV420 8bit file")
+    parser.add_argument("--clip", default=None, help="YUV420 8bit file (or mp4 with --clip-format mp4)")
+    parser.add_argument("--clip-format", choices=("yuv", "mp4"), default="yuv",
+                        help="mp4 = a progvc720 val clip (per-frame decode via wavear.data)")
+    parser.add_argument("--clip-start", type=int, default=0, help="first frame (mp4 only)")
+    parser.add_argument("--ffmpeg", default=None, help="ffmpeg path for --clip-format mp4")
     parser.add_argument("--source-fps", type=float, default=16.0)
     parser.add_argument("--fps", type=float, default=16.0)
     parser.add_argument("--height", type=int, default=720)
@@ -1056,11 +1060,24 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
     else:
         src_h = args.source_height or args.height
         src_w = args.source_width or args.width
-        frames, load_meta = load_clip(
-            args.clip, height=src_h, width=src_w, frames=args.frames,
-            source_fps=args.source_fps, fps=args.fps,
-            out_height=args.height, out_width=args.width,
-        )
+        if args.clip_format == "mp4":
+            # val clips are mp4 (progvc720); test clips are raw YUV.  One eval
+            # entry for both, so "per clip at every milestone" is one loop.
+            from .data import decode_clip, frames_to_float
+
+            raw = decode_clip(
+                args.clip, args.frames, args.clip_start,
+                ffmpeg=args.ffmpeg or "/gdata1/zhaojy/tools/ffmpeg/ffmpeg",
+                height=src_h, width=src_w,
+            )
+            frames = frames_to_float(raw, "cuda")
+            load_meta = {"clip": args.clip, "format": "mp4", "start": args.clip_start}
+        else:
+            frames, load_meta = load_clip(
+                args.clip, height=src_h, width=src_w, frames=args.frames,
+                source_fps=args.source_fps, fps=args.fps,
+                out_height=args.height, out_width=args.width,
+            )
         # The encoder and decoder never run at the same time, and their weights
         # are ~hundreds of MB on a 24 GiB card that is short by tens of MB.
         codes = tokenizer.encode(frames.cuda(), schedule)
