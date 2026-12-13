@@ -1,0 +1,24 @@
+#!/bin/bash
+# T3.5 debug smoke: 1x 4090D 24G (1:e), 30 min ceiling.
+#   qsub -q batch wavear/pbs/tok_t35_smoke.pbs
+# Debug only (3 steps, W=2, no LPIPS); logs in exp/tokenizer/_debug/.
+#PBS -N tokt35sm
+#PBS -o /gdata1/zhaojy/exp/ProjectInfinity/logs/tokt35sm.${PBS_JOBID}.out
+#PBS -e /gdata1/zhaojy/exp/ProjectInfinity/logs/tokt35sm.${PBS_JOBID}.err
+#PBS -l nodes=1:gpus=1:e
+#PBS -l walltime=00:30:00
+#PBS -r y
+
+cd $PBS_O_WORKDIR
+ulimit -c 0 2>/dev/null || true
+mkdir -p /gdata1/zhaojy/exp/ProjectInfinity/logs
+
+EXTRA_ENV=""
+for v in CKPT OUT EVAL_OUT SALT; do
+  if [ -n "${!v:-}" ]; then EXTRA_ENV="${EXTRA_ENV} -e ${v}=${!v}"; fi
+done
+
+startdocker -P /ghome/zhaojy -D /gdata1/zhaojy/ \
+  -u "--shm-size 32G -e HOME=/gdata1/zhaojy -e USER=zhaojy -e LOGNAME=zhaojy -e TORCH_EXTENSIONS_DIR=/gdata1/zhaojy/.cache/torch_extensions ${EXTRA_ENV}" \
+  -c "bash $PBS_O_WORKDIR/wavear/pbs/run_tok_t35_smoke.sh" \
+  bit:5000/xiongzw_py310_torch26
