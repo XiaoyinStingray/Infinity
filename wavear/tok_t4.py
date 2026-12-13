@@ -691,6 +691,11 @@ def build_temporal(
     encoder_trainable: bool = False,
 ) -> TemporalInfinity:
     """Frozen AR v0 on the T3 tokenizer (r03 recipe, PLAN_r03 §2)."""
+    # the RoPE cache / flex masks are built in Infinity.__init__ from the
+    # registered 16:9 ladder; without this the first forward raises KeyError
+    from .resolution import register_169
+
+    register_169()
     model_args = json.loads(Path(model_args_path).read_text(encoding="utf-8"))
     device = next(vae.parameters()).device
     on_cuda = torch.device(device).type == "cuda"
