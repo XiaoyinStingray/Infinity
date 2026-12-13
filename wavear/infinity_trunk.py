@@ -262,6 +262,7 @@ class TemporalInfinity(nn.Module):
         per_token_gate: bool = False,
         ref_jitter: float = 0.0,
         resid_hidden: int | None = None,
+        resid_streams: int = 3,
     ) -> None:
         super().__init__()
         self.model = model
@@ -346,8 +347,13 @@ class TemporalInfinity(nn.Module):
         # Both are P-only and both are *absent* when the flags are off, so an
         # r03 milestone loads and runs with no extra key and no extra math (I1).
         self.wants_refs = bool(residual_input or resid_prior)
+        #: how many reference streams M1 consumes.  3 = [ref_s, ref_l, corr],
+        #: 2 = [ref_s, corr], 1 = [ref_s].  The concat is the memory cost
+        #: (~590 MB per stream at W=8 / 720p / bf16) and r03 already peaked at
+        #: 79.15 GiB reserved, so this is the first knob to turn if Gate 1 OOMs.
+        self.resid_streams = max(1, min(3, int(resid_streams)))
         if residual_input:
-            self.resid_adapter = ResAdapter(dim, resid_hidden)
+            self.resid_adapter = ResAdapter(dim, resid_hidden, streams=self.resid_streams)
         else:
             self.resid_adapter = None
         if resid_prior:
@@ -788,11 +794,11 @@ class TemporalInfinity(nn.Module):
                 continue
             sl = layout.token_slice(cell)
             x_cell = x[:, sl]
-            streams = [
-                self.embed(item.ref_s),
-                self.embed(item.ref_l) if item.ref_l is not None else None,
-                self.embed(item.corr) if item.corr is not None else None,
-            ]
+            streams: list[torch.Tensor | None] = [self.embed(item.ref_s)]
+            if self.resid_streams >= 3:
+                streams.append(self.embed(item.ref_l) if item.ref_l is not None else None)
+            if self.resid_streams >= 2:
+                streams.append(self.embed(item.corr) if item.corr is not None else None)
             updates.append((sl, x_cell + self.resid_adapter.delta(x_cell, streams)))
         return _scatter(x, updates) if updates else x
 

@@ -1123,6 +1123,10 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
                         help="r04 M3: per-token gate on the additive adapter output")
     parser.add_argument("--ref-jitter", type=float, default=0.0,
                         help="r04 §3.5: probability of flipping a reference bit (0.05)")
+    parser.add_argument("--resid-streams", type=int, default=3, choices=(1, 2, 3),
+                        help="M1 input streams: 3=[ref_s,ref_l,corr] 2=[ref_s,corr] "
+                             "1=[ref_s].  ~590 MB of activation per stream at W=8/720p; "
+                             "drop to 2 first if Gate 1 is near the card limit.")
     parser.add_argument("--lr-resid", type=float, default=0.0,
                         help="ResAdapter lr (0 -> --lr; PLAN_r04 §5 says 1e-3)")
     parser.add_argument("--prior-lr", type=float, default=0.0,
@@ -1251,6 +1255,7 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
         prior_clip=args.prior_clip,
         per_token_gate=args.per_token_gate,
         ref_jitter=args.ref_jitter,
+        resid_streams=args.resid_streams,
     ).to("cuda")
     if args.prior_lr == 0 and getattr(module, "resid_prior", None) is not None:
         # calibrated (on val), not learned: freezing keeps the copy prior from

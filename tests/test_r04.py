@@ -604,3 +604,19 @@ def test_suffix_uses_its_own_gain() -> None:
     assert torch.equal(
         prior.delta(ref, None, 1, suffix=True), prior.delta(ref, None, 1, suffix=False)
     )
+
+
+def test_eval_recovers_the_m1_stream_count_from_the_weights(tmp_path) -> None:
+    """A wrong guess here silently rebuilds a different M1 and the ckpt refuses."""
+    from wavear.eval import _resid_streams_from_state
+    from wavear.infinity_trunk import save_new_parameters
+
+    for streams in (1, 2, 3):
+        model, grid, plan, temporal, codes, layout = make(
+            frames=3, residual_input=True, resid_streams=streams
+        )
+        assert temporal.resid_adapter.streams == streams
+        path = str(tmp_path / f"s{streams}.pth")
+        save_new_parameters(temporal, path)
+        blob = torch.load(path, map_location="cpu", weights_only=False)
+        assert _resid_streams_from_state(blob["state"]) == streams

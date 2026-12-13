@@ -274,7 +274,33 @@ def arch_from_state(state: dict, *, fallback: dict | None = None) -> dict:
         "residual_input": any(k.startswith("resid_adapter.") for k in keys),
         "resid_prior": any(k.startswith("resid_prior.") for k in keys),
         "per_token_gate": any(k.endswith(".g_mlp.0.weight") for k in keys),
+        # M1's first layer shape encodes how many reference streams it consumed
+        "resid_streams": _resid_streams_from_state(state),
     }
+
+
+def _resid_streams_from_state(state: dict) -> int:
+    """``resid_adapter.fc1.weight`` is ``(hidden, (1 + streams) * C)``.
+
+    ``C`` is read off the shared role table (``roles.embedding.weight`` is
+    ``(n_roles, C)``), so the stream count is exact rather than guessed from
+    divisibility -- a wrong guess silently changes the architecture and the
+    milestone refuses to load.
+    """
+    weight = state.get("resid_adapter.fc1.weight")
+    roles = state.get("roles.embedding.weight")
+    if weight is None or roles is None:
+        return 3
+    dim = int(roles.shape[1])
+    if dim <= 0 or int(weight.shape[1]) % dim:
+        raise ValueError(
+            f"resid_adapter.fc1 in_features {int(weight.shape[1])} is not a "
+            f"multiple of C={dim}; the checkpoint is not a r04 milestone"
+        )
+    streams = int(weight.shape[1]) // dim - 1
+    if not 1 <= streams <= 3:
+        raise ValueError(f"resid streams={streams} outside [1, 3]")
+    return streams
 
 
 def _decode_stream_impl(
@@ -984,6 +1010,7 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
     p_head = arch["p_head"]
     residual_input = arch["residual_input"]
     resid_prior = arch["resid_prior"]
+    resid_streams = int(arch.get("resid_streams", 3))
     per_token_gate = arch["per_token_gate"]
     prior_suffix = (
         bool(hint.get("prior_suffix", True))
@@ -1074,6 +1101,7 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
         p_head=p_head,
         residual_input=residual_input,
         resid_prior=resid_prior,
+        resid_streams=resid_streams,
         prior_suffix=prior_suffix,
         prior_clip=prior_clip,
         per_token_gate=per_token_gate,
