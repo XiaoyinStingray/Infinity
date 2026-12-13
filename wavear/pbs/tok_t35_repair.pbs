@@ -1,12 +1,12 @@
 #!/bin/bash
-# T3.5 decoder-only repair: 1x A800 (1:S), 8h, resume-able.
+# T3.5 decoder-only repair: one A800 (1:Q = a single GPU on a Q node), 8h, resume-able.
 # Submit from the repo root (ask the owner first):
 #   qsub -q batch wavear/pbs/tok_t35_repair.pbs
 #   qsub -v CHUNK_CHECK=1 -q batch wavear/pbs/tok_t35_repair.pbs
 #PBS -N tokt35
 #PBS -o /gdata1/zhaojy/exp/ProjectInfinity/logs/tokt35.${PBS_JOBID}.out
 #PBS -e /gdata1/zhaojy/exp/ProjectInfinity/logs/tokt35.${PBS_JOBID}.err
-#PBS -l nodes=1:gpus=1:S
+#PBS -l nodes=1:gpus=1:Q
 #PBS -l walltime=08:00:00
 #PBS -r y
 
