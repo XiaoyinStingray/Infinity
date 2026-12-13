@@ -19,10 +19,16 @@ backward -> E only
 
 Deviations from a literal reading of the plan, all recorded here on purpose:
 
-* the AR's reference geometry needs the cache frames' own ``short`` refs, so a
-  step also encodes ``t-ctx-1`` and the GOP's I frame as **single frames**
-  (``T=1``, ``no_grad``).  Those cells are conditioning only and never decoded;
-  without them ``cell_inputs`` raises ``KeyError`` once ``t > ctx+1``.
+* **the window is the AR's context**: a cache frame's ``short`` reference is the
+  *hidden* of ``t-1`` (not its ``q``), so caching ``win[:-1]`` alone leaves the
+  first cached frame's reference dangling.  Two exact-inside-the-window cases
+  (:func:`ar_plan_for`): while the window still contains the GOP's I frame
+  (``offset <= ctx``) cache ``0 .. target-1``; later in the GOP cache
+  ``offset .. target-1`` and make ``offset`` this window's I anchor.  The rate
+  model then sees ``dt_i`` up to ``ctx`` deep instead of the whole past it sees
+  at eval — PLAN_MRTC §2.3's conservative window approximation.  Caching the
+  full prefix instead costs ~1.4 GiB per frame (32 layers x 44.8 MiB) and does
+  not fit next to the 3D VAE on one 80 GiB GPU.
 * the training window is a window: past frames are decoded from their GT codes
   (plan §2.3 Step 7), so G3 measures how optimistic that is against the
   bits-only rollout used at eval.
@@ -198,17 +204,36 @@ def detach_frames(codes: ClipCodes, keep: Iterable[int]) -> ClipCodes:
     )
 
 
-def single_frame_codes(
-    vae, pixels: torch.Tensor, schedule, *, amp_dtype: torch.dtype | None
-) -> ClipCodes:
-    """``(1,3,1,H,W)`` -> ClipCodes at frame 0, ``no_grad`` (conditioning only)."""
-    if pixels.ndim != 5 or pixels.shape[2] != 1:
-        raise ValueError(f"need (1,3,1,H,W), got {tuple(pixels.shape)}")
-    with torch.no_grad():
-        codes, _ = encode_clip(
-            vae, pixels, schedule, temporal=True, autocast_dtype=amp_dtype
-        )
-    return detach_frames(codes, keep=())
+def ar_plan_for(
+    plan: PrefixPlan, offset: int, target: int, ctx: int, *, fallback_period: int
+) -> tuple[IPPlan, int]:
+    """AR-side plan + cache start for one window (see the module docstring).
+
+    Two regimes, both exact inside the window:
+
+    * ``offset <= ctx``: the window still contains the GOP's real I frame, so
+      cache ``0 .. target-1`` (at most ``ctx + 2`` frames) and keep the true
+      plan.  Every reference of a cache frame is then already cached.
+    * ``offset > ctx``: cache only ``offset .. target-1`` and make ``offset``
+      this window's I anchor (``i_period = offset``).  ``i_period`` must not put
+      another I inside the window: ``2*offset > offset + ctx = target`` holds.
+
+    ``IPPlan`` (not ``PrefixPlan``) is what ``TemporalInfinity`` consumes:
+    ``short_ref`` / ``long_ref`` / ``time_index`` are derived from ``i_period``.
+    """
+    if offset > ctx:
+        period, cache_start = offset, offset
+    else:
+        period, cache_start = fallback_period, 0
+    return (
+        IPPlan(
+            frames=plan.frames,
+            num_scales=plan.num_scales,
+            k_tx=plan.k_tx,
+            i_period=period,
+        ),
+        cache_start,
+    )
 
 
 def assemble_ar_codes(
@@ -218,10 +243,9 @@ def assemble_ar_codes(
     *,
     offset: int,
     target: int,
-    ctx_pixels: dict[int, torch.Tensor] | None,
     amp_dtype: torch.dtype | None,
-) -> tuple[ClipCodes, ClipCodes, ClipCodes | None]:
-    """Returns ``(window_codes, ar_codes, extra_codes)``.
+) -> tuple[ClipCodes, ClipCodes]:
+    """Returns ``(window_codes, ar_codes)``.
 
     ``window_codes`` keeps the gradient on **all** window frames (the decoder is
     causal, so the target's pixels do depend on the past ones);
@@ -232,17 +256,7 @@ def assemble_ar_codes(
         vae, frames_win, schedule, temporal=True, autocast_dtype=amp_dtype
     )
     window_codes = shift_codes(window_codes, offset)
-    extra = None
-    if ctx_pixels:
-        parts = [
-            shift_codes(
-                single_frame_codes(vae, pixels, schedule, amp_dtype=amp_dtype), t
-            )
-            for t, pixels in sorted(ctx_pixels.items())
-        ]
-        extra = merge_codes(*parts)
-        window_codes = merge_codes(extra, window_codes)
-    return window_codes, detach_frames(window_codes, keep=(target,)), extra
+    return window_codes, detach_frames(window_codes, keep=(target,))
 
 
 # ----------------------------------------------------------------------
@@ -260,7 +274,6 @@ def t4_step(
     optimizer: torch.optim.Optimizer,
     *,
     perceptual: Perceptual | None = None,
-    ctx_pixels: dict[int, torch.Tensor] | None = None,
     frame_offset: int | None = None,
     lambda_star: float | None = None,
 ) -> dict[str, float]:
@@ -285,17 +298,19 @@ def t4_step(
     vae.train()
     optimizer.zero_grad(set_to_none=True)
 
-    codes, ar_codes, _extra = assemble_ar_codes(
+    codes, ar_codes = assemble_ar_codes(
         vae,
         frames_win,
         schedule,
         offset=offset,
         target=target,
-        ctx_pixels=ctx_pixels,
         amp_dtype=cfg.amp_dtype,
     )
 
-    cache_frames = tuple(range(offset, target))
+    ar.plan, cache_start = ar_plan_for(
+        plan, offset, target, cfg.ctx, fallback_period=cfg.i_period
+    )
+    cache_frames = tuple(range(cache_start, target))
     cache = ar.build_prefix_cache(ar_codes, text, cache_frames)
     teacher = temporal_infinity_frame(ar, text, ar_codes, target, cache=cache)
 
@@ -332,6 +347,7 @@ def t4_step(
     out["k_tx"] = float(plan.k_tx)
     out["target"] = float(target)
     out["window"] = float(frames_win.shape[2])
+    out["ar_context"] = float(target - offset)
     out["suffix_tokens"] = float(
         sum(int(teacher.logits_by_cell[cell].shape[1]) for cell in plan.suffix_cells(target))
     )
@@ -352,7 +368,6 @@ def gradient_ratio(
     cfg: T4Config,
     *,
     perceptual: Perceptual | None = None,
-    ctx_pixels: dict[int, torch.Tensor] | None = None,
     frame_offset: int | None = None,
 ) -> dict[str, float]:
     """Step-0 calibration: ``||∂(λ_k R_tok)/∂θ|| / ||∂L_dist/∂θ||`` at λ*=1.
@@ -369,16 +384,18 @@ def gradient_ratio(
         if frame_offset is not None
         else max(0, target - (frames_win.shape[2] - 1))
     )
-    codes, ar_codes, _ = assemble_ar_codes(
+    codes, ar_codes = assemble_ar_codes(
         vae,
         frames_win,
         schedule,
         offset=offset,
         target=target,
-        ctx_pixels=ctx_pixels,
         amp_dtype=cfg.amp_dtype,
     )
-    cache = ar.build_prefix_cache(ar_codes, text, tuple(range(offset, target)))
+    ar.plan, cache_start = ar_plan_for(
+        plan, offset, target, cfg.ctx, fallback_period=cfg.i_period
+    )
+    cache = ar.build_prefix_cache(ar_codes, text, tuple(range(cache_start, target)))
     teacher = temporal_infinity_frame(ar, text, ar_codes, target, cache=cache)
     objective = MrtcObjective(
         vae,
@@ -429,14 +446,12 @@ def load_t4_window(
     clip_start: int = 0,
     total_frames: int = 81,
     device: str | torch.device = "cuda",
-) -> tuple[torch.Tensor, int, dict[int, torch.Tensor]]:
-    """Pixels around ``target`` (local to the GOP that starts at ``clip_start``).
+) -> tuple[torch.Tensor, int]:
+    """Pixels ``target-ctx .. target`` (local to the GOP at ``clip_start``).
 
-    Returns ``(window, offset, extra)`` where ``window`` is
-    ``(1,3,n,H,W)`` covering ``target-ctx .. target`` (global pixels from
-    ``clip_start + target - ctx``), ``offset`` is the window's local frame index,
-    and ``extra`` holds single frames the AR needs as conditioning: the frame
-    just before the window and the GOP's I anchor (when it is not in the window).
+    Returns ``(window, offset)``: ``window`` is ``(1,3,n,H,W)`` and ``offset``
+    is the local index of its first frame.  No frames outside the window are
+    read: the AR context is truncated there (see the module docstring).
     """
     if not 1 <= target < total_frames:
         raise ValueError(f"target {target} outside [1, {total_frames})")
@@ -444,17 +459,7 @@ def load_t4_window(
     start = max(clip_start, t_abs - ctx)
     n = t_abs - start + 1
     raw = decode_clip(clip_path, n, start, seek=start > 0)
-    frames = to_bcthw(frames_to_float(raw, device=device))
-    offset = start - clip_start
-    extra: dict[int, torch.Tensor] = {}
-    before = start - 1
-    if before >= clip_start and before > 0:
-        raw_before = decode_clip(clip_path, 1, before, seek=before > 0)
-        extra[before - clip_start] = to_bcthw(frames_to_float(raw_before, device=device))
-    if clip_start < start:
-        raw_i = decode_clip(clip_path, 1, clip_start, seek=clip_start > 0)
-        extra[0] = to_bcthw(frames_to_float(raw_i, device=device))
-    return frames, offset, extra
+    return to_bcthw(frames_to_float(raw, device=device)), start - clip_start
 
 
 # ----------------------------------------------------------------------
@@ -955,7 +960,7 @@ def main(argv: Iterable[str] | None = None) -> int:
             say(f"wall guard: stopping at step {step}")
             break
         clip_path, clip_start, target = sample_target()
-        frames_win, offset, extra = load_t4_window(
+        frames_win, offset = load_t4_window(
             clip_path,
             target,
             cfg.ctx,
@@ -980,7 +985,6 @@ def main(argv: Iterable[str] | None = None) -> int:
                 target,
                 cfg,
                 perceptual=perceptual,
-                ctx_pixels=extra,
                 frame_offset=offset,
             )
             say(json.dumps({"grad_ratio": ratio}))
@@ -1000,7 +1004,6 @@ def main(argv: Iterable[str] | None = None) -> int:
             cfg,
             optimizer,
             perceptual=perceptual,
-            ctx_pixels=extra,
             frame_offset=offset,
         )
         stats["step"] = step

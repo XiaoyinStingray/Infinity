@@ -113,7 +113,6 @@ def test_t4_step_updates_encoder_only() -> None:
         i_period=4,
     )
     frames_win = rand_frames(1, 3, 16)
-    extra = {0: rand_frames(1, 1, 16)}
 
     stats = t4_step(
         vae,
@@ -125,7 +124,6 @@ def test_t4_step_updates_encoder_only() -> None:
         target=3,
         cfg=cfg,
         optimizer=opt,
-        ctx_pixels=extra,
         frame_offset=1,
     )
     assert torch.isfinite(torch.tensor(stats["total"]))
@@ -134,8 +132,10 @@ def test_t4_step_updates_encoder_only() -> None:
     assert stats["window"] == 3.0
     assert stats["lambda_denominator_tokens"] == float(plan.target_tx_tokens(3))
     assert stats["suffix_tokens"] > 0.0
-    # cache covers the past window frames, not the target
-    assert ar.seen_cache_frames == [(1, 2)]
+    # offset (1) <= ctx (2): the window still holds the GOP's I, so the cache
+    # runs from frame 0 and the true plan is kept
+    assert ar.seen_cache_frames == [(0, 1, 2)]
+    assert ar.plan.i_period == 4
     # only the encoder moved; the frozen decoder is bit-identical
     for name, p in vae.encoder.named_parameters():
         assert not torch.equal(p.detach(), before[name]), name
