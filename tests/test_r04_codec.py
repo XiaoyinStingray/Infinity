@@ -141,6 +141,9 @@ def run_codec(monkeypatch, suffix: bool = True):
     # the stream side uses PrefixPlan (mrtc); the model side uses IPPlan
     plan = ev.gop_plan(grid, iplan.k_tx, i_period=grid.frames)
     monkeypatch.setattr(ev, "_forward_frame", fake_forward)
+    # the toy ladder is not a power-of-2 pyramid, and sum_codes only exists for
+    # the pixel decode (not part of this contract)
+    monkeypatch.setattr(ev.tok_vae, "sum_codes", lambda qs, sch: qs[0][0])
     header = ev.header_for(
         grid, plan, 64, 64, i_period=plan.frames, entropy_ac=True, d_bits=D
     )
@@ -189,6 +192,7 @@ def test_generated_bits_are_identical_on_both_sides(monkeypatch) -> None:
         pytest.skip("torchac not usable here")
     plan, codes, stream, decoded = run_codec(monkeypatch)
     grid, _, temporal, _, _ = make_case()
+    monkeypatch.setattr(ev.tok_vae, "sum_codes", lambda qs, sch: qs[0][0])
     layout = VideoLayout.build(grid, temporal.plan, (1,))
     enc = ev._codec_ac(
         header=ev.header_for(
