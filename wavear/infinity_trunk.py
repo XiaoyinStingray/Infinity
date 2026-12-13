@@ -815,7 +815,7 @@ class TemporalInfinity(nn.Module):
                 with torch.autocast("cuda", dtype=torch.bfloat16):
                     delta = self.resid_adapter.delta(x_cell.to(compute), streams)
             else:
-                weight_dtype = self.resid_adapter.fc1.weight.dtype
+                weight_dtype = self.resid_adapter.proj[0].weight.dtype
                 delta = self.resid_adapter.delta(x_cell.to(weight_dtype), streams)
             updates.append((sl, x_cell + delta.to(x_cell.dtype)))
         return _scatter(x, updates) if updates else x

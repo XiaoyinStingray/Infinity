@@ -183,7 +183,7 @@ def test_res_adapter_none_streams_are_zeros() -> None:
 
 
 def test_res_adapter_input_is_grad_carrying_after_step_zero() -> None:
-    """fc1 must get a gradient at step 1, else the module never learns."""
+    """The first projection must get a gradient at step 1, else M1 never learns."""
     adapter = ResAdapter(dim=8)
     with torch.no_grad():
         adapter.fc2.weight.normal_()
@@ -191,7 +191,7 @@ def test_res_adapter_input_is_grad_carrying_after_step_zero() -> None:
     out = adapter.delta(x, [x * 2, None, None])
     out.sum().backward()
     assert x.grad is not None and float(x.grad.abs().sum()) > 0
-    assert float(adapter.fc1.weight.grad.abs().sum()) > 0
+    assert float(adapter.proj[0].weight.grad.abs().sum()) > 0
 
 
 # ----------------------------------------------------------------------

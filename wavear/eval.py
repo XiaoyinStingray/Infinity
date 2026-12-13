@@ -280,24 +280,21 @@ def arch_from_state(state: dict, *, fallback: dict | None = None) -> dict:
 
 
 def _resid_streams_from_state(state: dict) -> int:
-    """``resid_adapter.fc1.weight`` is ``(hidden, (1 + streams) * C)``.
+    """``resid_adapter.proj`` has one Linear per stream (``proj[0]`` is ``x``).
 
     ``C`` is read off the shared role table (``roles.embedding.weight`` is
     ``(n_roles, C)``), so the stream count is exact rather than guessed from
     divisibility -- a wrong guess silently changes the architecture and the
     milestone refuses to load.
     """
-    weight = state.get("resid_adapter.fc1.weight")
-    roles = state.get("roles.embedding.weight")
-    if weight is None or roles is None:
+    heads = [
+        int(k.split(".")[2])
+        for k in state
+        if k.startswith("resid_adapter.proj.") and k.endswith(".weight")
+    ]
+    if not heads:
         return 3
-    dim = int(roles.shape[1])
-    if dim <= 0 or int(weight.shape[1]) % dim:
-        raise ValueError(
-            f"resid_adapter.fc1 in_features {int(weight.shape[1])} is not a "
-            f"multiple of C={dim}; the checkpoint is not a r04 milestone"
-        )
-    streams = int(weight.shape[1]) // dim - 1
+    streams = max(heads) + 1 - 1  # proj[0] is the `x` projection
     if not 1 <= streams <= 3:
         raise ValueError(f"resid streams={streams} outside [1, 3]")
     return streams

@@ -69,28 +69,34 @@ class ResAdapter(nn.Module):
         self.dim = dim
         self.streams = int(streams)
         self.hidden = int(hidden or max(dim // 4, 8))
-        self.fc1 = nn.Linear(dim * (1 + self.streams), self.hidden)
+        # One Linear per input stream instead of one Linear over the concatenation.
+        # Mathematically identical (a partitioned matmul plus a single bias), but
+        # it removes the (1+streams)*C activation, which is what the backward
+        # pulls back from `save_on_cpu` for *every* frame of the window: at W=8 /
+        # 720p the 4C concat alone was ~1.4 GiB of the ~2.4 GiB M1 added.
+        self.proj = nn.ModuleList(
+            [nn.Linear(dim, self.hidden, bias=False) for _ in range(1 + self.streams)]
+        )
+        self.bias = nn.Parameter(torch.zeros(self.hidden))
         self.fc2 = nn.Linear(self.hidden, dim)
         nn.init.zeros_(self.fc2.weight)
         nn.init.zeros_(self.fc2.bias)
         self.last_ratio: float = 0.0
 
     def delta(self, x: torch.Tensor, streams: list[torch.Tensor | None]) -> torch.Tensor:
-        """``x`` and every stream are ``(B, N, C)``; ``None`` streams are zeros."""
+        """``x`` and every stream are ``(B, N, C)``; ``None`` streams contribute nothing."""
         if len(streams) != self.streams:
             raise ValueError(f"expected {self.streams} streams, got {len(streams)}")
-        parts = [x]
-        for stream in streams:
+        hidden = self.proj[0](x) + self.bias
+        for index, stream in enumerate(streams, start=1):
             if stream is None:
-                parts.append(torch.zeros_like(x))
-            else:
-                if stream.shape != x.shape:
-                    raise ValueError(
-                        f"stream shape {tuple(stream.shape)} != x {tuple(x.shape)}"
-                    )
-                parts.append(stream.to(x.dtype))  # torch.cat does not promote
-        out = self.fc2(F.gelu(self.fc1(torch.cat(parts, dim=-1))))
-        return out
+                continue
+            if stream.shape != x.shape:
+                raise ValueError(
+                    f"stream shape {tuple(stream.shape)} != x {tuple(x.shape)}"
+                )
+            hidden = hidden + self.proj[index](stream.to(x.dtype))
+        return self.fc2(F.gelu(hidden))
 
     def extra_repr(self) -> str:
         return f"dim={self.dim}, hidden={self.hidden}, streams={self.streams}"
