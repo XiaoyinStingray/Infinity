@@ -1,0 +1,12 @@
+#!/bin/bash
+#PBS -N zstable
+#PBS -o /gdata1/zhaojy/exp/ProjectInfinity/logs/zstable.${PBS_JOBID}.out
+#PBS -e /gdata1/zhaojy/exp/ProjectInfinity/logs/zstable.${PBS_JOBID}.err
+#PBS -l nodes=1:gpus=1:q
+#PBS -l walltime=02:00:00
+cd $PBS_O_WORKDIR
+ulimit -c 0 2>/dev/null || true
+startdocker -P /ghome/zhaojy -D /gdata1/zhaojy/ \
+  -u "--shm-size 32G -e HOME=/gdata1/zhaojy -e USER=zhaojy -e LOGNAME=zhaojy" \
+  -c "bash /ghome/zhaojy/tasks/Infinity/wavear/pbs/zs_table.sh" \
+  bit:5000/xiongzw_py310_torch26
