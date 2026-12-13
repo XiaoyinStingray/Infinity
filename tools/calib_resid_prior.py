@@ -40,7 +40,7 @@ from wavear.prior import (  # noqa: E402
 )
 
 _LOGIT_09 = math.log(0.9 / 0.1)
-_LOGIT_995 = math.log(0.995 / 0.005)
+_LOGIT_CAP = math.log(0.9999 / 0.0001)  # s0 <= 26 at |q|=1/sqrt(32)
 
 
 def _entropy(acc: float) -> float:
@@ -112,9 +112,12 @@ def main(argv=None) -> int:
         # being the code-length optimum (which is deliberately *less* confident
         # than the base head and leaves the argmax a coin flip).
         w_p50 = float(torch.quantile(gate, 0.5)) if gate.numel() else 1.0
-        # cap the tx gain: p(w=1) <= 0.995.  The clip already bounds |delta|, but a
-        # cap keeps a mis-calibrated scale from being "confidently wrong" everywhere.
-        gap_cap = _LOGIT_995
+        # Numerical guard only (p(w=1) <= 0.9999).  The real protection is the
+        # sharp gate: tokens whose coarse layers moved get w ~ 0, so the gain
+        # never reaches them.  Capping at 0.995 instead would have thrown away
+        # the exact hits -- static tokens have hit=1.0 exactly, where p->1 costs
+        # 0 bits and p=0.995 costs 0.012 (i.e. no rate win at all).
+        gap_cap = _LOGIT_CAP
         s0[k] = min(float(s0[k]), gap_cap / (2.0 * mag))
         s0_suffix[k] = min(args.suffix_gain * float(s0[k]), args.clip / max(w_p50 * mag, 1e-6))
         table[k] = {
@@ -129,10 +132,9 @@ def main(argv=None) -> int:
             "tokens": int(pairs.shape[0]),
         }
         print(
-            f"[calib] k{k}: acc={acc:.4f} b={b_k:+.3f} w={mean_w:.3f} "
-            f"H={_entropy(acc):.3f} s0_tx={gain:.2f} (analytic {analytic:.2f}) "
-            f"s0_suffix={float(s0_suffix[k]):.2f} "
-            f"p~{_sigmoid(2 * gain * mean_w * mag):.4f}"
+            f"[calib] k{k}: acc={acc:.4f} b={b_k:+.1f} w={mean_w:.3f} "
+            f"H={_entropy(acc):.3f} s0_tx={float(s0[k]):.2f} (fit {gain:.2f}) "
+            f"s0_suffix={float(s0_suffix[k]):.2f}"
         )
         if acc < 0.5:
             print(
