@@ -88,7 +88,7 @@ class ResAdapter(nn.Module):
                     raise ValueError(
                         f"stream shape {tuple(stream.shape)} != x {tuple(x.shape)}"
                     )
-                parts.append(stream)
+                parts.append(stream.to(x.dtype))  # torch.cat does not promote
         out = self.fc2(F.gelu(self.fc1(torch.cat(parts, dim=-1))))
         return out
 

@@ -794,12 +794,21 @@ class TemporalInfinity(nn.Module):
                 continue
             sl = layout.token_slice(cell)
             x_cell = x[:, sl]
-            streams: list[torch.Tensor | None] = [self.embed(item.ref_s)]
+            # `word_embed` is bf16 on the 2B while `x` is fp32 (embed(same) is
+            # bf16 but the fp32 role embeddings promote it), so every stream is
+            # cast to x's dtype: torch.cat does not promote, and a mixed cat is
+            # a hard error deep inside the first forward.
+            def _stream(value):
+                return None if value is None else self.embed(value).to(x_cell.dtype)
+
+            streams: list[torch.Tensor | None] = [_stream(item.ref_s)]
             if self.resid_streams >= 3:
-                streams.append(self.embed(item.ref_l) if item.ref_l is not None else None)
+                streams.append(_stream(item.ref_l))
             if self.resid_streams >= 2:
-                streams.append(self.embed(item.corr) if item.corr is not None else None)
-            updates.append((sl, x_cell + self.resid_adapter.delta(x_cell, streams)))
+                streams.append(_stream(item.corr))
+            weight_dtype = self.resid_adapter.fc1.weight.dtype
+            delta = self.resid_adapter.delta(x_cell.to(weight_dtype), streams)
+            updates.append((sl, x_cell + delta.to(x_cell.dtype)))
         return _scatter(x, updates) if updates else x
 
 
