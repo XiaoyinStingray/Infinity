@@ -4,7 +4,7 @@
 #PBS -N r04dbg
 #PBS -o /gdata1/zhaojy/exp/ProjectInfinity/logs/r04dbg.${PBS_JOBID}.out
 #PBS -e /gdata1/zhaojy/exp/ProjectInfinity/logs/r04dbg.${PBS_JOBID}.err
-#PBS -l nodes=1:gpus=1:q
+#PBS -l nodes=1:gpus=1:e
 #PBS -l walltime=01:00:00
 cd $PBS_O_WORKDIR
 ulimit -c 0 2>/dev/null || true
