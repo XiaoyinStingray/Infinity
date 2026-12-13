@@ -1,5 +1,7 @@
 #!/bin/bash
-# Truncation (=ProGVC) baseline LPIPS for every eval dir of the given root.
+# Truncation (=ProGVC) baseline LPIPS for every eval dir of the two milestone roots.
+# Metrics (full decode) are already written by the sweeps; this only needs the
+# zero-suffix decode, which uses the tokenizer alone.
 set -u
 REPO=/ghome/zhaojy/tasks/InfinityEval
 cd "$REPO" || exit 1
@@ -7,8 +9,6 @@ export PYTHONPATH="$REPO:$(ls -d /gdata1/zhaojy/envs/infinity/venv/lib/*/site-pa
 E=/gdata1/zhaojy/exp/ProjectInfinity/ar/v1_720p_r03
 for r in eval_ckpt250 eval_ckpt500; do
   [ -d "$E/$r" ] || continue
-  echo "=== metrics $r ==="
-  /opt/conda/bin/python -u -m wavear.eval_metrics --root "$E/$r" 2>&1 | tail -20
   echo "=== truncation $r ==="
-  /opt/conda/bin/python -u "$REPO/wavear/pbs/zs_all.py" "$E/$r"
+  /opt/conda/bin/python -u "$REPO/wavear/pbs/zs_all.py" "$E/$r" || echo "FAILED $r"
 done
