@@ -178,6 +178,11 @@ def main(argv=None) -> int:
     parser.add_argument("--tokenizer-ckpt", default=None)
     parser.add_argument("--tokenizer-sha256", default=None)
     parser.add_argument("--clips", default=None, help="comma-separated yuv paths")
+    parser.add_argument("--split-file", default=None,
+                        help="frozen progvc720 split json: calibrate on *val*, never on test")
+    parser.add_argument("--split-key", default="val")
+    parser.add_argument("--limit", type=int, default=16, help="clips to read from the split")
+    parser.add_argument("--ffmpeg", default=None)
     parser.add_argument("--from-cells", default=None,
                         help="comma-separated eval dirs holding cells.pt (no GPU)")
     parser.add_argument("--names", default=None, help="comma-separated labels")
@@ -238,8 +243,11 @@ def main(argv=None) -> int:
             "generated, not GT) -- that is the region the rate argument lives in."
         )
     else:
-        if not (args.model_args and args.tokenizer_ckpt and args.clips):
-            raise SystemExit("need --from-cells, or --model-args + --tokenizer-ckpt + --clips")
+        if not (args.model_args and args.tokenizer_ckpt and (args.clips or args.split_file)):
+            raise SystemExit(
+                "need --from-cells, or --model-args + --tokenizer-ckpt + "
+                "(--clips | --split-file)"
+            )
         from wavear import tok_vae, vae_mem
         from wavear.eval import load_clip
         from wavear.resolution import H_DIV_W_169, register_169, scales_for
@@ -273,17 +281,40 @@ def main(argv=None) -> int:
             i_period=args.i_period if args.i_period is not None else grid.frames,
         )
         schedule = tok_vae.schedule_169(num_scales)
-        clips = [c for c in args.clips.split(",") if c]
-        names = [n for n in (args.names or "").split(",") if n] or [
-            os.path.basename(c) for c in clips
-        ]
+        if args.split_file:
+            # calibration must come from val (AGENTS 7.5 B): fitting the prior on
+            # UVG and then reporting UVG is tuning on test.
+            from wavear.data import decode_clip, frames_to_float, load_split
+
+            split = load_split(args.split_file)
+            clips = [str(c) for c in split[args.split_key]][: int(args.limit)]
+            names = [n for n in (args.names or "").split(",") if n] or [
+                os.path.basename(c) for c in clips
+            ]
+            loader = "split"
+        else:
+            clips = [c for c in args.clips.split(",") if c]
+            names = [n for n in (args.names or "").split(",") if n] or [
+                os.path.basename(c) for c in clips
+            ]
+            loader = "yuv"
+        if len(names) != len(clips):
+            raise SystemExit("--names must match the clip count")
         probe = None
         for name, clip in zip(names, clips):
-            frames, _meta = load_clip(
-                clip, height=args.source_height, width=args.source_width,
-                frames=args.frames, source_fps=args.source_fps or args.fps, fps=args.fps,
-                out_height=args.height, out_width=args.width,
-            )
+            if loader == "split":
+                ffmpeg = args.ffmpeg or "/gdata1/zhaojy/tools/ffmpeg/ffmpeg"
+                raw = decode_clip(
+                    clip, args.frames, 0, ffmpeg=ffmpeg,
+                    height=args.source_height, width=args.source_width,
+                )
+                frames = frames_to_float(raw, "cuda")
+            else:
+                frames, _meta = load_clip(
+                    clip, height=args.source_height, width=args.source_width,
+                    frames=args.frames, source_fps=args.source_fps or args.fps, fps=args.fps,
+                    out_height=args.height, out_width=args.width,
+                )
             with torch.no_grad():
                 codes = tokenizer.encode(frames.cuda(), schedule)
             del frames

@@ -26,6 +26,9 @@ UVG="${UVG:-/gdata1/zhaojy/datasets/test/UVG}"
 PY="${PY:-/opt/conda/bin/python}"
 OUT="${OUT:-$EXP/ar/v1_720p_r04}"
 TOK="${TOK:-$EXP/tokenizer/t3_v1/r07/ckpt_step20000.pth}"
+# calibration clips come from the frozen split's *val* half (never UVG = test)
+SPLIT="${SPLIT:-$EXP/progvc720_split.json}"
+VAL_CLIPS="${VAL_CLIPS:-16}"
 TOK_SHA="${TOK_SHA:-9d82e6f343911a3dc7d820e3f54317eb5ed9fecf351a359a5b7e64a26ec62c52}"
 # ckpt250 on purpose: every r04 gate is written against the *ckpt250* table
 # (Beauty k8 0.0698 / Bosphorus 0.2190 / HoneyBee 0.2644), so using 500 here
@@ -53,15 +56,17 @@ echo "[stage0] r03 ckpt=${R03_CKPT}"
 ls -l "${R03_CKPT}" || echo "[stage0] WARNING: r03 ckpt missing -- set R03_CKPT"
 date
 
-# ---- (1) P0-1 probe --------------------------------------------------------
+# ---- (1) P0-1 probe on VAL (all 13 scales, GT codes) ----------------------
+# The prior's (a_k, b_k, s0_k) are fitted on these numbers, so they must come
+# from the frozen split's *val* half -- fitting on UVG and then reporting UVG is
+# tuning on test (AGENTS 7.5 B).
 if [ ! -f "${OUT}/p0_probe/stats.pt" ]; then
-  echo "=== (1) P0-1 copy-prior probe ==="
+  echo "=== (1) P0-1 copy-prior probe on ${VAL_CLIPS} val clips (all scales) ==="
   "${PY}" -u tools/resid_predictor_probe.py \
     --model-args "${ARGS}" \
     --tokenizer-ckpt "${TOK}" --tokenizer-sha256 "${TOK_SHA}" \
-    --clips "${UVG}/HoneyBee_1920x1080_120fps_420_8bit_YUV.yuv,${UVG}/Beauty_1920x1080_120fps_420_8bit_YUV.yuv,${UVG}/Bosphorus_1920x1080_120fps_420_8bit_YUV.yuv" \
-    --names HoneyBee,Beauty,Bosphorus \
-    --frames 17 --k-tx 8 --source-fps 120 --source-height 1080 --source-width 1920 \
+    --split-file "${SPLIT}" --split-key val --limit "${VAL_CLIPS}" \
+    --frames 17 --k-tx 8 --source-height 720 --source-width 1280 \
     --height 720 --width 1280 --temporal-chunk "${TEMPORAL_CHUNK}" \
     --out "${OUT}/p0_probe" --dump "${OUT}/p0_probe/stats.pt" 2>&1 | tail -40
 else
