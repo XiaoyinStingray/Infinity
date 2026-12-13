@@ -33,6 +33,7 @@ wandb
 *.bin
 data/
 tmp
+.tmp
 output
 *.tsv
 *.mp4
