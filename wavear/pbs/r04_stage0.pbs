@@ -9,6 +9,11 @@
 #   cd /ghome/zhaojy/tasks/Infinity-r04
 #   qsub -q batch wavear/pbs/r04_stage0.pbs
 #
+# CLUSTER 6: a smoke belongs on G121, but its two 3090s are held by other
+# containers (20 GB each), so this is a 1:e eval-class job -- the same
+# resource every r03 eval used.  HOME / TORCH_EXTENSIONS_DIR are explicit
+# (CLUSTER 3.1) so torchac uses the prebuilt cache and LPIPS does not re-download.
+#
 # The probe/job needs the T3 tokenizer encode of a T=17 720p clip (~20 GiB peak),
 # which is why it asks for one 4090D rather than the 4x A800 r03 is using.
 #PBS -N r04stage0
@@ -22,6 +27,6 @@ cd $PBS_O_WORKDIR
 ulimit -c 0 2>/dev/null || true
 
 startdocker -P /ghome/zhaojy -D /gdata1/zhaojy/ \
-  -u "--shm-size 32G -e HOME=/gdata1/zhaojy -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True -e USER=zhaojy -e LOGNAME=zhaojy" \
+  -u "--shm-size 32G -e HOME=/gdata1/zhaojy -e TORCH_EXTENSIONS_DIR=/gdata1/zhaojy/.cache/torch_extensions -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True -e USER=zhaojy -e LOGNAME=zhaojy" \
   -c "env REPO=${REPO:-/ghome/zhaojy/tasks/Infinity-r04} R03_CKPT=${R03_CKPT:-} bash ${REPO:-/ghome/zhaojy/tasks/Infinity-r04}/wavear/pbs/r04_stage0.sh" \
   bit:5000/xiongzw_py310_torch26
