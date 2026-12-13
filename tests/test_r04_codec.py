@@ -141,7 +141,9 @@ def run_codec(monkeypatch, suffix: bool = True):
     # the stream side uses PrefixPlan (mrtc); the model side uses IPPlan
     plan = ev.gop_plan(grid, iplan.k_tx, i_period=grid.frames)
     monkeypatch.setattr(ev, "_forward_frame", fake_forward)
-    header = ev.header_for(grid, plan, 64, 64, i_period=plan.frames, entropy_ac=True)
+    header = ev.header_for(
+        grid, plan, 64, 64, i_period=plan.frames, entropy_ac=True, d_bits=D
+    )
 
     stream = ev.encode_stream_ac(
         codes, plan, header, model=object(), temporal=temporal, vae=StubVae(),
@@ -189,7 +191,9 @@ def test_generated_bits_are_identical_on_both_sides(monkeypatch) -> None:
     grid, _, temporal, _, _ = make_case()
     layout = VideoLayout.build(grid, temporal.plan, (1,))
     enc = ev._codec_ac(
-        header=ev.header_for(grid, plan, 64, 64, i_period=plan.frames, entropy_ac=True),
+        header=ev.header_for(
+            grid, plan, 64, 64, i_period=plan.frames, entropy_ac=True, d_bits=D
+        ),
         plan=plan, grid=grid, model=object(), temporal=temporal, vae=StubVae(),
         text=None, depth=D, direction="encode", gt_bits=codes.bits_by_cell,
         coder=make_coder(),

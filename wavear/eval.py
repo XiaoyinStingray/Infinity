@@ -125,7 +125,7 @@ def encode_stream(codes: ClipCodes, plan: PrefixPlan, header: Header) -> Bitstre
 
 def header_for(
     grid: Grid, plan: PrefixPlan, height: int, width: int, i_period: int | None = None,
-    *, entropy_ac: bool = False,
+    *, entropy_ac: bool = False, d_bits: int = 32,
 ) -> Header:
     return Header(
         frames=grid.frames,
@@ -137,6 +137,7 @@ def header_for(
         mask_id="ben",
         gen_mode=GEN_MODE,
         entropy_ac=entropy_ac,
+        d_bits=int(d_bits),
         i_flags=plan.i_flags,
     )
 
@@ -562,6 +563,12 @@ def _codec_ac(
     if direction not in ("encode", "decode"):
         raise ValueError(f"direction must be encode/decode, got {direction!r}")
     n_bits = header.d_bits
+    if int(depth) != n_bits:
+        # the AC path reshapes logits with the *header's* bit count: a mismatch
+        # would silently mis-frame every cell instead of failing
+        raise ValueError(
+            f"header d_bits={n_bits} but the model has d_vae={depth}"
+        )
     last = grid.num_scales - 1
     cache: dict = {}
     bits_by_cell: dict[Cell, torch.Tensor] = {}
