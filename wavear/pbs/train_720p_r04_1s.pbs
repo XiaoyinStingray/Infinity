@@ -1,0 +1,28 @@
+#!/bin/bash
+# r04 stage-1: 1000 optimizer steps on ONE A800, 120 h walltime (owner: 1:S).
+#
+# 232.6 s/step was measured on r03 (4x A800, one clip per rank), so one card
+# costs the same per step and 1000 steps ~= 67-70 h, inside 120 h with room for a
+# restart.  Samples: 1000 (r03's 250x4 was also 1000) -- same data, 4x the
+# optimizer updates, which is what a small module wants.
+#
+# Never submit this directly: it is chained to the Gate-1 preflight so a bad
+# memory footprint cannot burn the slot:
+#   ssh ghead
+#   cd /ghome/zhaojy/tasks/Infinity
+#   qsub -q batch wavear/pbs/r04_preflight.pbs          # -> <PF>
+#   qsub -q batch -W depend=afterok:<PF> wavear/pbs/train_720p_r04_1s.pbs
+#PBS -N wavear720r04
+#PBS -o /gdata1/zhaojy/exp/ProjectInfinity/logs/wavear720r04_1s.${PBS_JOBID}.out
+#PBS -e /gdata1/zhaojy/exp/ProjectInfinity/logs/wavear720r04_1s.${PBS_JOBID}.err
+#PBS -l nodes=1:gpus=1:S
+#PBS -l walltime=120:00:00
+#PBS -r y
+
+cd $PBS_O_WORKDIR
+ulimit -c 0 2>/dev/null || true
+
+startdocker -P /ghome/zhaojy -D /gdata1/zhaojy/ \
+  -u "--shm-size 64G -e HOME=/gdata1/zhaojy -e TORCH_EXTENSIONS_DIR=/gdata1/zhaojy/.cache/torch_extensions -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True -e USER=zhaojy -e LOGNAME=zhaojy" \
+  -c "env NPROC=1 FRAMES=17 STEPS=${STEPS:-1000} MILESTONES=${MILESTONES:-250,500,1000} VAL_EVERY=${VAL_EVERY:-100} VAL_CLIPS=${VAL_CLIPS:-16} VAL_DECODE_CLIPS=${VAL_DECODE_CLIPS:-0} MAX_MINUTES=${MAX_MINUTES:-6600} REF_JITTER=0.05 RESIDUAL_INPUT=1 RESID_PRIOR=1 PER_TOKEN_GATE=0 RESID_STREAMS=${RESID_STREAMS:-3} LR_RESID=1e-3 PRIOR_LR=0 LAMBDA_TEMPORAL=0.025 WARM_START=${WARM_START:-/gdata1/zhaojy/exp/ProjectInfinity/ar/v1_720p_r04_s/prior0/ckpt_prior.pth} TOKENIZER_SHA=9d82e6f343911a3dc7d820e3f54317eb5ed9fecf351a359a5b7e64a26ec62c52 bash /ghome/zhaojy/tasks/Infinity/wavear/pbs/run_r04.sh" \
+  bit:5000/xiongzw_py310_torch26

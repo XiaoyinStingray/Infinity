@@ -806,8 +806,17 @@ class TemporalInfinity(nn.Module):
                 streams.append(_stream(item.ref_l))
             if self.resid_streams >= 2:
                 streams.append(_stream(item.corr))
-            weight_dtype = self.resid_adapter.fc1.weight.dtype
-            delta = self.resid_adapter.delta(x_cell.to(weight_dtype), streams)
+            # Run M1 in the trunk's compute dtype.  At W=8 / 720p the 4C concat is
+            # 1.4 GiB in fp32 and 0.7 GiB in bf16; r03 already peaked at 79.15 GiB
+            # reserved of 80, so this is what keeps a 1000-step run off the wall.
+            if self.bf16:
+                compute = torch.bfloat16
+                streams = [None if st is None else st.to(compute) for st in streams]
+                with torch.autocast("cuda", dtype=torch.bfloat16):
+                    delta = self.resid_adapter.delta(x_cell.to(compute), streams)
+            else:
+                weight_dtype = self.resid_adapter.fc1.weight.dtype
+                delta = self.resid_adapter.delta(x_cell.to(weight_dtype), streams)
             updates.append((sl, x_cell + delta.to(x_cell.dtype)))
         return _scatter(x, updates) if updates else x
 
