@@ -36,9 +36,11 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from wavear.prior import (  # noqa: E402
     calibrate_gain,
     fit_gain_ce,
-    fit_logistic_1d,
     ref_magnitude,
 )
+
+_LOGIT_09 = math.log(0.9 / 0.1)
+_LOGIT_995 = math.log(0.995 / 0.005)
 
 
 def _entropy(acc: float) -> float:
@@ -80,7 +82,21 @@ def main(argv=None) -> int:
         m = pairs[:, 0]
         hit = pairs[:, 1]
         acc = float(hit.mean())
-        a_k, b_k = fit_logistic_1d(torch.log1p(m), hit, iters=400, lr=0.5)
+        # Two-point anchoring instead of a free logistic fit.
+        # The fit is blind outside val's m range, and the training windows sit
+        # 5x beyond val's p90: a shallow fitted slope then leaves w ~ 0.5 where
+        # the reference is only ~60% right, and s0 turns that into p ~ 0.999
+        # (measured: bpp_ideal 0.97 on step 0, 20x nominal).  Anchoring at
+        # w(p25)=0.9 and w(p90)=0.1 makes the gate a sharp "static vs moving"
+        # switch: 0.90 at HoneyBee's m, 0.09 at Beauty's, ~0 in a training window.
+        lo = float(torch.quantile(m, 0.25))
+        hi = float(torch.quantile(m, 0.90))
+        span = max(hi - lo, 5e-3)
+        b_k = -(2.0 * _LOGIT_09) / span           # logit(0.9) = 2.197
+        a_k = _LOGIT_09 - b_k * lo
+        if b_k > -20.0:                            # never a shallow gate
+            b_k = -20.0
+            a_k = _LOGIT_09 - b_k * lo
         if b_k > 0:
             print(
                 f"[calib] WARNING k{k}: b=+{b_k:.3f} means 'more motion -> more trust'."
@@ -96,7 +112,11 @@ def main(argv=None) -> int:
         # being the code-length optimum (which is deliberately *less* confident
         # than the base head and leaves the argmax a coin flip).
         w_p50 = float(torch.quantile(gate, 0.5)) if gate.numel() else 1.0
-        s0_suffix[k] = min(args.suffix_gain * gain, args.clip / max(w_p50 * mag, 1e-6))
+        # cap the tx gain: p(w=1) <= 0.995.  The clip already bounds |delta|, but a
+        # cap keeps a mis-calibrated scale from being "confidently wrong" everywhere.
+        gap_cap = _LOGIT_995
+        s0[k] = min(float(s0[k]), gap_cap / (2.0 * mag))
+        s0_suffix[k] = min(args.suffix_gain * float(s0[k]), args.clip / max(w_p50 * mag, 1e-6))
         table[k] = {
             "acc": acc,
             "H": _entropy(acc),

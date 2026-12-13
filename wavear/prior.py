@@ -152,12 +152,19 @@ class ResidPrior(nn.Module):
 
     # ------------------------------------------------------------------
     def gate(self, corr: torch.Tensor | None, k: int, shape) -> torch.Tensor:
-        """Per-token confidence ``(B, 1, h, w)``; ``corr=None`` -> ``sigmoid(a[k])``."""
+        """Per-token confidence ``(B, 1, h, w)``; ``corr=None`` -> ``sigmoid(a[k])``.
+
+        The feature is **raw** ``m``, not ``log1p(m)``: the decision this gate has
+        to make is "static (m ~ 0.06) vs moving (m ~ 0.16) vs a training window
+        (m ~ 0.9)", and ``log1p`` maps the first two to 0.058 / 0.146 -- a 0.09
+        gap that a fitted slope of -0.6 cannot separate.  With raw m the same
+        sigmoid (a, b from two anchors on val p25/p90) gives 0.90 / 0.09 / ~0.
+        """
         if corr is None:
             m = torch.zeros(shape, device=self.s0.device, dtype=self.s0.dtype)
         else:
             m = corr.detach().abs().mean(dim=1, keepdim=True) / self.ref_mag
-        return torch.sigmoid(self.a[k] + self.b[k] * torch.log1p(m))
+        return torch.sigmoid(self.a[k] + self.b[k] * m)
 
     def gain(self, k: int, *, suffix: bool = False) -> torch.Tensor:
         """Per-scale gain: the rate-optimal one for tx cells, the distortion one for suffix.
@@ -328,7 +335,7 @@ def fit_gain_ce(
     hit = hit.detach().float().flatten()
     if m_t.numel() == 0:
         return 0.0
-    w = torch.sigmoid(float(a) + float(b) * torch.log1p(m_t))
+    w = torch.sigmoid(float(a) + float(b) * m_t)
     z = 2.0 * ref_mag * w * (2.0 * hit - 1.0)  # (signed) logit margin per unit s0
 
     def ce(s0: float) -> float:
