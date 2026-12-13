@@ -165,11 +165,18 @@ def test_a_raw_stream_is_unchanged_by_the_new_flags() -> None:
 # ----------------------------------------------------------------------
 # torchac (only on the image)
 # ----------------------------------------------------------------------
-def test_torchac_round_trip_and_rate() -> None:
-    pytest.importorskip("torchac")
-    from wavear.protocol import TorchACBitCoder
+def _real_coder_or_skip():
+    """``torchac`` or skip: importing it JIT-compiles, which the laptop cannot."""
+    from wavear.protocol import make_coder
 
-    coder = TorchACBitCoder()
+    try:
+        return make_coder()
+    except ImportError as exc:  # pragma: no cover - depends on the image
+        pytest.skip(str(exc))
+
+
+def test_torchac_round_trip_and_rate() -> None:
+    coder = _real_coder_or_skip()
     n = 3600 * 32  # one finest-scale cell at 720p
     bits, probs = random_case(n, seed=13, lo=0.2, hi=0.98)
     stream = coder.encode(bits, probs)
@@ -183,10 +190,7 @@ def test_torchac_round_trip_and_rate() -> None:
 
 def test_torchac_degrades_with_confidence() -> None:
     """p -> 1 must make the stream collapse: this is the whole rate argument."""
-    pytest.importorskip("torchac")
-    from wavear.protocol import TorchACBitCoder
-
-    coder = TorchACBitCoder()
+    coder = _real_coder_or_skip()
     n = 4000
     ones = torch.ones(n)
     sizes = []

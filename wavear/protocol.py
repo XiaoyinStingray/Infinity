@@ -417,11 +417,13 @@ def make_coder() -> TorchACBitCoder:
     """The one entropy coder.  Raises (with the fix) if the image lacks it."""
     try:
         return TorchACBitCoder()
-    except ImportError as exc:  # pragma: no cover - depends on the image
+    except Exception as exc:  # pragma: no cover - depends on the image
+        # `import torchac` JIT-compiles a C++ extension on first use: a missing
+        # compiler or a missing wheel both land here, and both mean "no coder".
         raise ImportError(
-            "entropy coding needs `torchac` (prebuilt on the cluster image: "
-            "`import torchac` compiles in ~10 s the first time). Use "
-            "--entropy-coder raw to evaluate without it."
+            "entropy coding needs a usable `torchac` (the cluster image has the "
+            "wheel at /gdata1/zhaojy/pylib/wheels and compiles it in ~10 s the "
+            f"first time; the CPU laptop has neither): {exc}"
         ) from exc
 
 
