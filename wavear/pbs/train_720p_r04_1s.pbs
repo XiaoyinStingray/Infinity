@@ -22,7 +22,19 @@
 cd $PBS_O_WORKDIR
 ulimit -c 0 2>/dev/null || true
 
+# Only one formal r04 training may run at a time, whatever shape it got.  The
+# S and Q jobs are both queued so whichever card frees first can start, but two
+# 120 h runs on the same recipe would just burn a second card.  mkdir is atomic;
+# if a job is ever SIGKILLed the lock leaks -- `rmdir` it before resubmitting.
+LOCK=/gdata1/zhaojy/exp/ProjectInfinity/ar/v1_720p_r04/.training_lock
+if ! mkdir "$LOCK" 2>/dev/null; then
+  echo "[guard] another r04 training holds $LOCK -- exiting without doing anything"
+  exit 0
+fi
+trap 'rmdir "$LOCK" 2>/dev/null' EXIT
+echo "[guard] lock taken: $LOCK"
+
 startdocker -P /ghome/zhaojy -D /gdata1/zhaojy/ \
   -u "--shm-size 64G -e HOME=/gdata1/zhaojy -e TORCH_EXTENSIONS_DIR=/gdata1/zhaojy/.cache/torch_extensions -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True -e USER=zhaojy -e LOGNAME=zhaojy" \
-  -c "env NPROC=1 FRAMES=17 STEPS=${STEPS:-1000} MILESTONES=${MILESTONES:-250,500,1000} VAL_EVERY=${VAL_EVERY:-100} VAL_CLIPS=${VAL_CLIPS:-16} VAL_DECODE_CLIPS=${VAL_DECODE_CLIPS:-0} MAX_MINUTES=${MAX_MINUTES:-6600} REF_JITTER=0.05 RESIDUAL_INPUT=1 RESID_PRIOR=1 PER_TOKEN_GATE=0 RESID_STREAMS=${RESID_STREAMS:-3} LR_RESID=1e-3 PRIOR_LR=0 LAMBDA_TEMPORAL=0.025 WARM_START=${WARM_START:-/gdata1/zhaojy/exp/ProjectInfinity/ar/v1_720p_r04_s/prior0/ckpt_prior.pth} TOKENIZER_SHA=9d82e6f343911a3dc7d820e3f54317eb5ed9fecf351a359a5b7e64a26ec62c52 bash /ghome/zhaojy/tasks/Infinity/wavear/pbs/run_r04.sh" \
+  -c "env RUN=${RUN:-r01} NPROC=1 FRAMES=17 STEPS=${STEPS:-1000} MILESTONES=${MILESTONES:-250,500,1000} VAL_EVERY=${VAL_EVERY:-100} VAL_CLIPS=${VAL_CLIPS:-16} VAL_DECODE_CLIPS=${VAL_DECODE_CLIPS:-0} MAX_MINUTES=${MAX_MINUTES:-6600} REF_JITTER=0.05 RESIDUAL_INPUT=1 RESID_PRIOR=1 PER_TOKEN_GATE=0 RESID_STREAMS=${RESID_STREAMS:-3} LR_RESID=1e-3 PRIOR_LR=0 LAMBDA_TEMPORAL=0.025 WARM_START=${WARM_START:-/gdata1/zhaojy/exp/ProjectInfinity/ar/v1_720p_r04_s/prior0/ckpt_prior.pth} TOKENIZER_SHA=9d82e6f343911a3dc7d820e3f54317eb5ed9fecf351a359a5b7e64a26ec62c52 bash /ghome/zhaojy/tasks/Infinity/wavear/pbs/run_r04.sh" \
   bit:5000/xiongzw_py310_torch26
