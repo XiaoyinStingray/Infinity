@@ -19,7 +19,8 @@ def rows(root: str) -> list[tuple]:
         clip, _, k = name.rpartition("_k")
         out.append((clip, int(k), m.get("rate_bpp_ideal"), m.get("nominal_bpp"),
                     m.get("bitstream_bytes"), s.get("lpips"), s.get("t_lpips"),
-                    s.get("psnr")))
+                    s.get("psnr"), m.get("acc_copy_tx"), m.get("p_copy"),
+                    m.get("entropy_coder")))
     return out
 
 
@@ -28,8 +29,8 @@ def main() -> int:
     b = {(c, k): r for c, k, *r in rows(base)}
     g = {(c, k): r for c, k, *r in rows(gate)}
     print("| clip | k_tx | bpp_ideal | nominal_bpp | bytes | base LPIPS | r03 LPIPS | Δ | "
-          "base t-LPIPS | r03 t-LPIPS |")
-    print("|---|---|---|---|---|---|---|---|---|---|")
+          "base t-LPIPS | r03 t-LPIPS | acc_copy_tx | p_copy | coder |")
+    print("|---|---|---|---|---|---|---|---|---|---|---|---|---|")
     for key in sorted(set(b) | set(g)):
         c, k = key
         br, gr = b.get(key), g.get(key)
@@ -41,7 +42,11 @@ def main() -> int:
         bpp = f"{gr[1]:.5f}" if gr else (f"{br[1]:.5f}" if br else "—")
         nom = f"{gr[2]:.5f}" if gr else (f"{br[2]:.5f}" if br else "—")
         byt = f"{gr[0]}" if gr else (f"{br[0]}" if br else "—")
-        print(f"| {c} | {k} | {bpp} | {nom} | {byt} | {bl} | {gl} | {d} | {bt} | {gt} |")
+        acc = f"{gr[7]:.3f}" if gr and len(gr) > 7 and gr[7] is not None else "—"
+        pcop = f"{gr[8]:.3f}" if gr and len(gr) > 8 and gr[8] is not None else "—"
+        cod = gr[9] if gr and len(gr) > 9 and gr[9] else "raw"
+        print(f"| {c} | {k} | {bpp} | {nom} | {byt} | {bl} | {gl} | {d} | {bt} | {gt} | "
+              f"{acc} | {pcop} | {cod} |")
     return 0
 
 
