@@ -7,6 +7,8 @@ export PYTHONPATH="$REPO:$(ls -d /gdata1/zhaojy/envs/infinity/venv/lib/*/site-pa
 E=/gdata1/zhaojy/exp/ProjectInfinity/ar/v1_720p_r03
 for r in eval_ckpt250 eval_ckpt500; do
   [ -d "$E/$r" ] || continue
-  echo "=== $r ==="
-  /opt/conda/bin/python -u /gdata1/zhaojy/tmp/zs_all.py "$E/$r"
+  echo "=== metrics $r ==="
+  /opt/conda/bin/python -u -m wavear.eval_metrics --root "$E/$r" 2>&1 | tail -20
+  echo "=== truncation $r ==="
+  /opt/conda/bin/python -u "$REPO/wavear/pbs/zs_all.py" "$E/$r"
 done
