@@ -27,12 +27,7 @@ from wavear.infinity_trunk import TemporalInfinity
 from wavear.ip import IPPlan
 from wavear.layout import VideoLayout
 from wavear.prior import ref_magnitude
-from wavear.protocol import (
-    RawBitCoder,
-    make_coder,
-    pack_cell_chunks,
-    unpack_cell_chunks,
-)
+from wavear.protocol import make_coder, pack_cell_chunks, unpack_cell_chunks
 from wavear.token import ClipCodes, scale_schedule
 
 D = 4
@@ -219,18 +214,35 @@ def test_generated_bits_are_identical_on_both_sides(monkeypatch) -> None:
         ), f"suffix cell {cell} differs between encode and decode"
 
 
-def test_arithmetic_coding_beats_the_raw_packer(monkeypatch) -> None:
-    import pytest
+def test_stream_bytes_track_the_ideal_plus_per_cell_overhead(monkeypatch) -> None:
+    """The claim that matters for bpp: bytes ~= -log2 p, plus a small constant.
 
-    if not codec_available():
-        pytest.skip("torchac not usable here")
+    Comparing with the raw packer instead would mostly measure the *model* (the
+    toy predicts frame-internally, so the I frame is uniform and raw wins there)
+    -- and at this scale each cell pays 2 B of framing plus a few bytes of
+    stream termination on ~100 bits, a constant that vanishes at 720p (14 KB
+    per cell).
+    """
     plan, codes, stream, decoded = run_codec(monkeypatch)
-    tx_bits = torch.cat([codes.bits_by_cell[c].reshape(-1) for c in ev.tx_cells(plan)])
-    raw = len(RawBitCoder().encode(tx_bits))
-    # per-cell framing costs 2 B/cell and each stream has a few bytes of
-    # termination, so the comparison only means something when the payload is
-    # much larger than the framing (this grid: ~600 bits over 7 cells)
-    assert len(stream.payload) < raw, (len(stream.payload), raw)
+    grid, iplan, temporal, _, text = make_case()
+    q: dict = {}
+    ideal_bits = 0.0
+    for t in range(grid.frames):
+        limit = grid.num_scales if iplan.is_i(t) else iplan.k_tx
+        for k in range(limit):
+            logits, layout = fake_forward(temporal, grid, t, q, text, None, False, D)
+            sl = layout.token_slice((k, t))
+            h, w = grid.scale(k).height, grid.scale(k).width
+            probs = torch.softmax(logits[:, sl].reshape(1, h * w, D, 2), dim=-1)
+            bits = codes.bits_by_cell[(k, t)].long()
+            p_true = probs.gather(-1, bits.unsqueeze(-1)).squeeze(-1)
+            ideal_bits += float(-torch.log2(p_true.clamp_min(1e-12)).sum())
+            q[(k, t)] = codes.q_by_cell[(k, t)]
+    cells = len(ev.tx_cells(plan))
+    overhead = 2 * cells + 4 * cells  # framing + arithmetic-stream termination
+    assert len(stream.payload) <= ideal_bits / 8 + overhead, (
+        len(stream.payload), ideal_bits / 8, cells
+    )
 
 
 def test_payload_framing_matches_the_plan(monkeypatch) -> None:
