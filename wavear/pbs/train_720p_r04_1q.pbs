@@ -9,6 +9,12 @@
 #   ssh ghead
 #   cd /ghome/zhaojy/tasks/Infinity
 #   qsub -q batch wavear/pbs/train_720p_r04_1q.pbs
+#
+# LAMBDA_CALIBRATE=0 on purpose, exactly like r03's formal job: the step-0
+# calibration runs TWO extra backwards with retain_graph=True to set lambda from
+# gradient norms, which peaks at ~78 GiB on an 80 GiB card and then leaves the
+# allocator fragmented -- that is what killed the first attempt, not M1.  lambda
+# is the plan's default (lambda_rec 0.5 / lambda_t 0.025) instead.
 #PBS -N wavear720r04q
 #PBS -o /gdata1/zhaojy/exp/ProjectInfinity/logs/wavear720r04_1q.${PBS_JOBID}.out
 #PBS -e /gdata1/zhaojy/exp/ProjectInfinity/logs/wavear720r04_1q.${PBS_JOBID}.err
@@ -21,5 +27,5 @@ ulimit -c 0 2>/dev/null || true
 
 startdocker -P /ghome/zhaojy -D /gdata1/zhaojy/ \
   -u "--shm-size 64G -e HOME=/gdata1/zhaojy -e TORCH_EXTENSIONS_DIR=/gdata1/zhaojy/.cache/torch_extensions -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True -e USER=zhaojy -e LOGNAME=zhaojy" \
-  -c "env RUN=${RUN:-r01} NPROC=1 FRAMES=17 STEPS=${STEPS:-1000} MILESTONES=${MILESTONES:-250,500,1000} VAL_EVERY=${VAL_EVERY:-100} VAL_CLIPS=${VAL_CLIPS:-16} VAL_DECODE_CLIPS=${VAL_DECODE_CLIPS:-0} MAX_MINUTES=${MAX_MINUTES:-6600} REF_JITTER=${REF_JITTER:-0.05} RESIDUAL_INPUT=1 RESID_PRIOR=1 PER_TOKEN_GATE=0 RESID_STREAMS=${RESID_STREAMS:-3} LR_RESID=${LR_RESID:-1e-3} PRIOR_LR=0 LAMBDA_TEMPORAL=${LAMBDA_TEMPORAL:-0.025} WARM_START=${WARM_START:-/gdata1/zhaojy/exp/ProjectInfinity/ar/v1_720p_r04_s/prior0/ckpt_prior.pth} TOKENIZER_SHA=9d82e6f343911a3dc7d820e3f54317eb5ed9fecf351a359a5b7e64a26ec62c52 bash /ghome/zhaojy/tasks/Infinity/wavear/pbs/run_r04.sh" \
+  -c "env RUN=${RUN:-r01} NPROC=1 LAMBDA_CALIBRATE=0 FRAMES=17 STEPS=${STEPS:-1000} MILESTONES=${MILESTONES:-250,500,1000} VAL_EVERY=${VAL_EVERY:-100} VAL_CLIPS=${VAL_CLIPS:-16} VAL_DECODE_CLIPS=${VAL_DECODE_CLIPS:-0} MAX_MINUTES=${MAX_MINUTES:-6600} REF_JITTER=${REF_JITTER:-0.05} RESIDUAL_INPUT=1 RESID_PRIOR=1 PER_TOKEN_GATE=0 RESID_STREAMS=${RESID_STREAMS:-3} LR_RESID=${LR_RESID:-1e-3} PRIOR_LR=0 LAMBDA_TEMPORAL=${LAMBDA_TEMPORAL:-0.025} WARM_START=${WARM_START:-/gdata1/zhaojy/exp/ProjectInfinity/ar/v1_720p_r04_s/prior0/ckpt_prior.pth} TOKENIZER_SHA=9d82e6f343911a3dc7d820e3f54317eb5ed9fecf351a359a5b7e64a26ec62c52 bash /ghome/zhaojy/tasks/Infinity/wavear/pbs/run_r04.sh" \
   bit:5000/xiongzw_py310_torch26
