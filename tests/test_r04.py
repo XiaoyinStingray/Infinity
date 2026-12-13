@@ -441,3 +441,76 @@ def test_fit_gain_ce_returns_zero_when_the_prior_hurts() -> None:
     m = torch.rand(2000, generator=gen)
     hit = torch.zeros(2000)  # the copy prediction is never right
     assert fit_gain_ce(m, hit, 0.0, 0.0, ref_magnitude(D_BITS)) == 0.0
+
+
+# ----------------------------------------------------------------------
+# checkpoint contract: what killed the first r03 gate must not happen again
+# ----------------------------------------------------------------------
+def test_calibrated_milestone_round_trips_and_is_arch_detectable(tmp_path) -> None:
+    import torch as _t
+
+    from wavear.eval import arch_from_state
+    from wavear.infinity_trunk import load_new_parameters, save_new_parameters
+
+    model, grid, plan, temporal, codes, layout = make(
+        frames=3, residual_input=True, resid_prior=True, per_token_gate=True
+    )
+    with _t.no_grad():
+        temporal.resid_prior.s0.fill_(8.0)
+        temporal.resid_prior.a.fill_(-1.0)
+        temporal.resid_prior.b.fill_(-2.0)
+
+    path = str(tmp_path / "ckpt.pth")
+    save_new_parameters(temporal, path, extra={"prior_suffix": True})
+    blob = _t.load(path, map_location="cpu", weights_only=False)
+    state = blob["state"]
+
+    # the calibration lives in the checkpoint, not only in calib.json (I4)
+    for key in ("resid_prior.s0", "resid_prior.a", "resid_prior.b", "resid_prior.ref_mag"):
+        assert key in state, key
+
+    # eval must rebuild the same architecture from the state keys alone
+    arch = arch_from_state(state)
+    assert arch["residual_input"] is True
+    assert arch["resid_prior"] is True
+    assert arch["per_token_gate"] is True
+
+    # and a fresh module must load it with zero missing / unexpected
+    fresh = TemporalInfinity(
+        FakeModel(), grid=grid, plan=plan, adapter_every=1,
+        residual_input=True, resid_prior=True, per_token_gate=True,
+    )
+    report = load_new_parameters(fresh, path)
+    assert not report.get("missing") and not report.get("unexpected")
+    assert torch.equal(fresh.resid_prior.s0, temporal.resid_prior.s0)
+
+
+def test_warm_start_accepts_an_r03_milestone_without_the_r04_modules(tmp_path) -> None:
+    """r04 starts from an r03 best milestone: the resid_* keys are legitimately absent."""
+    from wavear.infinity_trunk import load_warm_start, save_new_parameters
+
+    model, grid, plan, r03, codes, layout = make(frames=3)
+    path = str(tmp_path / "r03.pth")
+    save_new_parameters(r03, path)
+
+    r04 = TemporalInfinity(
+        FakeModel(), grid=grid, plan=plan, adapter_every=1,
+        residual_input=True, resid_prior=True,
+    )
+    report = load_warm_start(r04, path)
+    assert report["loaded"] > 0
+    assert any(k.startswith("resid_") for k in report["missing_fresh"])
+
+    # anything else missing is still a hard error
+    import torch as _t
+
+    blob = _t.load(path, map_location="cpu", weights_only=False)
+    del blob["state"]["dense.alpha_s"]
+    broken = str(tmp_path / "broken.pth")
+    _t.save(blob, broken)
+    try:
+        load_warm_start(r04, broken)
+    except KeyError:
+        pass
+    else:  # pragma: no cover
+        raise AssertionError("a missing r03 tensor must not be tolerated")
