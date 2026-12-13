@@ -445,7 +445,6 @@ def _decode_stream_impl(
                 )
             cell_logits = cell_logits_of(logits, layout, cell)
             probs = torch.softmax(cell_logits, dim=-1)
-            track_copy(cell, probs, "suffix")
             bits = cell_logits.argmax(dim=-1).squeeze(-1).to(torch.float32)
             top2 = cell_logits.topk(2, dim=-1).values
             # per token: average over the d_bits binary channels
@@ -459,6 +458,8 @@ def _decode_stream_impl(
             }
             bits_by_cell[cell] = bits
             q_by_cell[cell] = bits_to_codes(vae.quantizer, bits, h, w)
+            # acc_ref needs THIS cell's bits, so track after the store
+            track_copy(cell, probs, "suffix")
 
         if hasattr(temporal, "evict_unread"):
             temporal.evict_unread(cache, t)
@@ -684,7 +685,6 @@ def _codec_ac(
                 logits, layout = pass_once(t, capture=(k == last))
             cell_logits = cell_logits_of(logits, layout, cell)
             probs = torch.softmax(cell_logits, dim=-1)
-            track_copy(cell, probs, "suffix")
             bits = cell_logits.argmax(dim=-1).squeeze(-1).to(torch.float32)
             top2 = cell_logits.topk(2, dim=-1).values
             entropy = (-(probs * torch.log2(probs.clamp_min(1e-12))).sum(-1)).mean(-1)
