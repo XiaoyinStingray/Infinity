@@ -983,8 +983,9 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
     # The Δt table is sized by the training GOP, so a 17-frame r03 run records 17
     # rows and an eval built with --i-period 33 would mismatch by 16 rows.
     if arch.get("etime_rows", 0) > 1:
-        # e_time has one row per GOP position, i.e. rows == i_period (r02's
-        # i_period=33 ckpt has 33 rows; r03 trained with i_period=17 -> 17 rows).
+        # ``etime_rows`` is read off b_dt (max_dt + 1 rows, i.e. == i_period);
+        # e_time itself has max_dt = i_period - 1 rows.  r02 trained i_period=33
+        # (33 rows), r03/r04 with 17 (17 rows).
         trained_period = int(arch["etime_rows"])
         if trained_period != args.i_period:
             print(
