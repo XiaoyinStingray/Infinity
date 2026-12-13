@@ -229,32 +229,62 @@ def t35_step(
     prev_codes = sum_codes_from_cells(variant_codes(codes, "prev"))
 
     parts: dict[str, float] = {}
-    real_loss = _variant_loss(
-        vae, real_codes, frames, cfg, perceptual, parts, prefix="real",
-        teacher_target=real_rec_teacher, lambda_teacher=cfg.lambda_teacher,
+    # one decoder graph at a time: building all three losses first would keep
+    # three W-frame activation sets alive (that is what OOM'd a 24 GiB card)
+    total = 0.0
+    terms = (
+        (
+            "real",
+            real_codes,
+            frames,
+            None,
+            real_rec_teacher,
+            cfg.lambda_teacher,
+            cfg.w_real,
+            0,
+        ),
+        (
+            "static",
+            static_codes,
+            frames,
+            rec0.expand(-1, -1, cfg.window - 1, -1, -1),
+            None,
+            0.0,
+            cfg.w_static * cfg.lambda_static,
+            1,
+        ),
+        (
+            "prev",
+            prev_codes,
+            frames,
+            real_rec_teacher[:, :, :-1],
+            None,
+            0.0,
+            cfg.w_prev * cfg.lambda_prev,
+            1,
+        ),
     )
-    static_target = rec0.expand(-1, -1, cfg.window - 1, -1, -1)
-    static_loss = _variant_loss(
-        vae, static_codes, frames, cfg, perceptual, parts, prefix="static",
-        fixed_target=static_target, lambda_teacher=0.0, from_frame=1,
-    )
-    prev_target = real_rec_teacher[:, :, :-1]
-    prev_loss = _variant_loss(
-        vae, prev_codes, frames, cfg, perceptual, parts, prefix="prev",
-        fixed_target=prev_target, lambda_teacher=0.0, from_frame=1,
-    )
-
-    # one graph at a time: 3 x W-frame decoder activations would not fit
-    static_loss = static_loss * (cfg.w_static * cfg.lambda_static)
-    prev_loss = prev_loss * (cfg.w_prev * cfg.lambda_prev)
-    real_loss = real_loss * cfg.w_real
-    for term in (real_loss, static_loss, prev_loss):
-        term.backward()
+    for prefix, summed, gt, fixed, teacher_t, lam_t, weight, from_frame in terms:
+        loss = _variant_loss(
+            vae,
+            summed,
+            gt,
+            cfg,
+            perceptual,
+            parts,
+            prefix=prefix,
+            fixed_target=fixed,
+            teacher_target=teacher_t,
+            lambda_teacher=lam_t,
+            from_frame=from_frame,
+        ) * weight
+        total += float(loss.detach())
+        loss.backward()
+        del loss
     params = [p for p in vae.parameters() if p.requires_grad]
     grad_norm = torch.nn.utils.clip_grad_norm_(params, cfg.grad_clip)
     optimizer.step()
 
-    total = float((real_loss + static_loss + prev_loss).detach())
     out = dict(parts)
     out["total"] = total
     out["grad_norm"] = float(
