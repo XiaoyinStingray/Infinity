@@ -142,6 +142,19 @@ def header_for(
     )
 
 
+def _tx_bits_digest(bits_by_cell: dict, plan: PrefixPlan) -> str:
+    """sha256 over the transmitted bits, in stream order (AC round-trip proof)."""
+    import hashlib
+
+    import numpy as np
+
+    cells = tx_cells(plan)
+    flat = np.concatenate(
+        [bits_by_cell[c].reshape(-1).to(torch.uint8).cpu().numpy() for c in cells]
+    )
+    return hashlib.sha256(np.packbits(flat).tobytes()).hexdigest()[:16]
+
+
 def decode_stream(stream_bytes: bytes, **kwargs):
     """Public entry: decode, always without autograd.
 
@@ -1083,6 +1096,7 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
         return 0
 
     text = prepare_text(model, null_label(model, 1))
+    ac_digest = None
     if ac and not args.decode_only:
         stream = encode_stream_ac(
             codes, plan, header, model=model, temporal=temporal, vae=vae,
@@ -1092,12 +1106,25 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
             f"[eval] AC encode: {len(stream.payload)} payload bytes, "
             f"{header.frames}f k_tx={header.k_tx}"
         )
+        # the encoder's own view of the bits: the decode below must reproduce it
+        # exactly.  It is an assertion, never an input (gt_leak stays 0).
+        ac_digest = _tx_bits_digest(codes.bits_by_cell, plan)
         del codes
         torch.cuda.empty_cache()
     result = decode_stream(
         stream.to_bytes(), model=model, vae=vae, text=text, grid=grid, temporal=temporal,
         temporal_vae=tokenizer.temporal,
     )
+
+    if ac_digest is not None:
+        got = _tx_bits_digest(result.bits_by_cell, plan)
+        ok = got == ac_digest
+        print(f"[eval] AC round-trip: {'OK' if ok else 'MISMATCH'} ({got} vs {ac_digest})")
+        if not ok:
+            raise AssertionError(
+                "arithmetic decoding did not reproduce the encoded bits: the "
+                "encoder's probabilities are not the decoder's (see quantize_prob)"
+            )
 
     os.makedirs(args.out, exist_ok=True)
     with open(os.path.join(args.out, "stream.war2"), "wb") as handle:
@@ -1127,6 +1154,8 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
         "k_tx": args.k_tx,
         "i_period": args.i_period,
         "entropy_coder": args.entropy_coder,
+        # True only when the decoded bits were compared with the encoded ones
+        "ac_verified": ac_digest is not None,
         "height": args.height,
         "width": args.width,
         "frames": args.frames,
