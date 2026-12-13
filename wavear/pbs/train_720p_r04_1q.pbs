@@ -27,6 +27,12 @@ ulimit -c 0 2>/dev/null || true
 # S and Q jobs are both queued so whichever card frees first can start, but two
 # 120 h runs on the same recipe would just burn a second card.  mkdir is atomic;
 # if a job is ever SIGKILLed the lock leaks -- `rmdir` it before resubmitting.
+# Gate 1 leaves its verdict here (3/2/1/0); read it now, at job start, so the
+# submitted env does not have to be rewritten when the gate narrows M1.
+CHOSEN=$(cat /gdata1/zhaojy/exp/ProjectInfinity/ar/v1_720p_r04_preflight/chosen_streams 2>/dev/null       || cat /gdata1/zhaojy/exp/ProjectInfinity/ar/v1_720p_r04_preflight_q/chosen_streams 2>/dev/null       || echo 3)
+if [ "$CHOSEN" = "0" ]; then RESID_ON=0; STREAMS=1; else RESID_ON=1; STREAMS="$CHOSEN"; fi
+echo "[guard] Gate 1 chose RESID_STREAMS=$CHOSEN -> residual_input=$RESID_ON streams=$STREAMS"
+
 LOCK=/gdata1/zhaojy/exp/ProjectInfinity/ar/v1_720p_r04/.training_lock
 if ! mkdir "$LOCK" 2>/dev/null; then
   echo "[guard] another r04 training holds $LOCK -- exiting without doing anything"
@@ -37,5 +43,5 @@ echo "[guard] lock taken: $LOCK"
 
 startdocker -P /ghome/zhaojy -D /gdata1/zhaojy/ \
   -u "--shm-size 64G -e HOME=/gdata1/zhaojy -e TORCH_EXTENSIONS_DIR=/gdata1/zhaojy/.cache/torch_extensions -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True -e USER=zhaojy -e LOGNAME=zhaojy" \
-  -c "env RUN=${RUN:-r01q} NPROC=1 FRAMES=17 STEPS=${STEPS:-1000} MILESTONES=${MILESTONES:-250,500,1000} VAL_EVERY=${VAL_EVERY:-100} VAL_CLIPS=${VAL_CLIPS:-16} VAL_DECODE_CLIPS=${VAL_DECODE_CLIPS:-0} MAX_MINUTES=${MAX_MINUTES:-6600} REF_JITTER=0.05 RESIDUAL_INPUT=1 RESID_PRIOR=1 PER_TOKEN_GATE=0 RESID_STREAMS=${RESID_STREAMS:-3} LR_RESID=1e-3 PRIOR_LR=0 LAMBDA_TEMPORAL=0.025 WARM_START=${WARM_START:-/gdata1/zhaojy/exp/ProjectInfinity/ar/v1_720p_r04_s/prior0/ckpt_prior.pth} TOKENIZER_SHA=9d82e6f343911a3dc7d820e3f54317eb5ed9fecf351a359a5b7e64a26ec62c52 bash /ghome/zhaojy/tasks/Infinity/wavear/pbs/run_r04.sh" \
+  -c "env RUN=${RUN:-r01q} NPROC=1 FRAMES=17 STEPS=${STEPS:-1000} MILESTONES=${MILESTONES:-250,500,1000} VAL_EVERY=${VAL_EVERY:-100} VAL_CLIPS=${VAL_CLIPS:-16} VAL_DECODE_CLIPS=${VAL_DECODE_CLIPS:-0} MAX_MINUTES=${MAX_MINUTES:-6600} REF_JITTER=0.05 RESIDUAL_INPUT=$RESID_ON RESID_PRIOR=1 PER_TOKEN_GATE=0 RESID_STREAMS=$STREAMS LR_RESID=1e-3 PRIOR_LR=0 LAMBDA_TEMPORAL=0.025 WARM_START=${WARM_START:-/gdata1/zhaojy/exp/ProjectInfinity/ar/v1_720p_r04_s/prior0/ckpt_prior.pth} TOKENIZER_SHA=9d82e6f343911a3dc7d820e3f54317eb5ed9fecf351a359a5b7e64a26ec62c52 bash /ghome/zhaojy/tasks/Infinity/wavear/pbs/run_r04.sh" \
   bit:5000/xiongzw_py310_torch26
