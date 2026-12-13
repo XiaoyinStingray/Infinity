@@ -465,17 +465,24 @@ def load_t4_window(
 # ----------------------------------------------------------------------
 # eval (bits only)
 # ----------------------------------------------------------------------
-def _header_and_stream(codes: ClipCodes, plan: PrefixPlan, grid: Grid, height: int, width: int):
+def _header_and_stream(
+    codes: ClipCodes,
+    plan: PrefixPlan,
+    grid: Grid,
+    height: int,
+    width: int,
+    i_period: int,
+):
+    """Declare the GOP of the **checkpoint** (33), not of the eval clip.
+
+    ``i_period_of(plan)`` scans the clip's own I flags: on an 8-frame eval clip
+    where only frame 0 is an I it returns 8, which then disagrees with the
+    module's plan (built for the 33-frame ckpt) and ``decode_stream`` refuses.
+    """
     from .eval import encode_stream, header_for
 
-    header = header_for(grid, plan, height, width, i_period=plan_i_period(plan))
+    header = header_for(grid, plan, height, width, i_period=i_period)
     return header, encode_stream(codes, plan, header)
-
-
-def plan_i_period(plan: PrefixPlan) -> int:
-    from .eval import i_period_of
-
-    return i_period_of(plan)
 
 
 @torch.no_grad()
@@ -498,7 +505,9 @@ def rollout_clip(
     temporal.plan = IPPlan(
         frames=grid.frames, num_scales=grid.num_scales, k_tx=k_tx, i_period=i_period
     )
-    header, stream = _header_and_stream(codes, plan, grid, height, width)
+    header, stream = _header_and_stream(
+        codes, plan, grid, height, width, i_period
+    )
     result = decode_stream(
         stream.to_bytes(),
         model=temporal.model,
