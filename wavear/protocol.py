@@ -394,15 +394,26 @@ class TorchACBitCoder:
         self.prob_bits = int(prob_bits)
 
     def _cdf(self, probabilities: torch.Tensor) -> torch.Tensor:
-        # torchac reads (N, Lp) as uint16 through an int16 view and hardcodes
-        # the last interval to 0x10000, so a binary CDF is exactly [0, p0]:
-        # sym 0 -> [0, p0), sym 1 -> [p0, 0x10000).  Storing p1, or a (2, N)
-        # shape, is either a shape error or a wrong stream.
+        # torchac stores C+1 CDF endpoints per symbol row (the classic
+        # cumulative array plus the terminal), reads them as uint16 through an
+        # int16 view, and *hardcodes* the last interval to 0x10000.  For a
+        # binary alphabet that is exactly [0, p0, terminal]: symbol 0 is
+        # [0, p0) and symbol 1 is [p0, 0x10000).  Two columns silently reads
+        # past the row (max_symbol becomes 0, symbol 1 is no longer "last"),
+        # which decodes to all zeros -- hence the explicit third column.
         probs = probabilities.detach().float().reshape(-1, 2).cpu()
         p1 = quantize_prob(probs[:, 1], self.prob_bits)
         p0 = PROB_ONE - p1
-        cdf = torch.stack([torch.zeros_like(p0), p0], dim=-1)  # (N, 2)
-        return cdf.to(torch.int16)
+        n = p0.shape[0]
+        cdf = torch.stack(
+            [
+                torch.zeros(n, dtype=torch.int32),
+                p0.to(torch.int32),
+                torch.full((n,), PROB_ONE - 1, dtype=torch.int32),
+            ],
+            dim=-1,
+        )  # (N, 3)
+        return cdf.to(torch.int16)  # uint16 bit pattern, by design
 
     def encode(self, symbols: torch.Tensor, probabilities: torch.Tensor) -> bytes:
         sym = symbols.detach().reshape(-1).cpu().to(torch.int16)
