@@ -394,20 +394,22 @@ class TorchACBitCoder:
         self.prob_bits = int(prob_bits)
 
     def _cdf(self, probabilities: torch.Tensor) -> torch.Tensor:
-        probs = probabilities.detach().float().reshape(-1, 2)
+        # torchac reads (N, Lp) as uint16 through an int16 view and hardcodes
+        # the last interval to 0x10000, so a binary CDF is exactly [0, p0]:
+        # sym 0 -> [0, p0), sym 1 -> [p0, 0x10000).  Storing p1, or a (2, N)
+        # shape, is either a shape error or a wrong stream.
+        probs = probabilities.detach().float().reshape(-1, 2).cpu()
         p1 = quantize_prob(probs[:, 1], self.prob_bits)
         p0 = PROB_ONE - p1
-        cdf = torch.stack([p0, torch.full_like(p0, PROB_ONE)], dim=0)  # (2, N)
-        return cdf.unsqueeze(1).to(torch.int16)  # torchac wants (C, B, N)
+        cdf = torch.stack([torch.zeros_like(p0), p0], dim=-1)  # (N, 2)
+        return cdf.to(torch.int16)
 
     def encode(self, symbols: torch.Tensor, probabilities: torch.Tensor) -> bytes:
-        sym = symbols.reshape(1, -1).to(torch.int16)
+        sym = symbols.detach().reshape(-1).cpu().to(torch.int16)
         return self._ac.encode_int16_normalized_cdf(self._cdf(probabilities), sym)
 
     def decode(self, stream: bytes, probabilities: torch.Tensor) -> torch.Tensor:
-        count = probabilities.reshape(-1, 2).shape[0]
-        shell = torch.zeros(1, count, dtype=torch.int16)
-        out = self._ac.decode_int16_normalized_cdf(self._cdf(probabilities), shell)
+        out = self._ac.decode_int16_normalized_cdf(self._cdf(probabilities), stream)
         return out.reshape(-1).to(torch.bool)
 
 
