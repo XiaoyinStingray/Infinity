@@ -102,6 +102,17 @@ def main(argv=None) -> int:
     from wavear.tokenizer import load_tokenizer
 
     register_169()
+    # T=17 at 720p: the 3D VAE's group_norm allocates one full-resolution fp32
+    # buffer (~7.5 GiB) and the final upsample another ~4 GiB.  eval.main applies
+    # these exact patches; a probe that skipped them would OOM on a 24 GiB card
+    # and look like "the probe is wrong".
+    from wavear import vae_mem
+
+    _gn = vae_mem.patch()
+    _up = vae_mem.patch_upsample()
+    if _gn or _up:
+        print(f"[probe] chunked group_norm={_gn} upsample={_up}")
+    vae_mem.patch_conv_inplace()
     model_args = json.loads(open(args.model_args).read())
     pn = model_args.get("pn", "1M")
     num_scales = len(scales_for(pn, H_DIV_W_169))

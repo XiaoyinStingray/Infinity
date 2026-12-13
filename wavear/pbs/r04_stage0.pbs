@@ -1,0 +1,27 @@
+#!/bin/bash
+# r04 stage 0: probe -> calibrate -> zero-training eval.  ONE GPU, ~4 h.
+# It does NOT touch the r03 training tree: run it from a worktree of the r04
+# branch, e.g. on the cluster
+#
+#   cd /ghome/zhaojy/tasks/Infinity
+#   git fetch ../repos/Infinity.git r04/diff-ref     # or: git fetch cluster r04/diff-ref
+#   git worktree add ../Infinity-r04 FETCH_HEAD
+#   cd /ghome/zhaojy/tasks/Infinity-r04
+#   qsub -q batch wavear/pbs/r04_stage0.pbs
+#
+# The probe/job needs the T3 tokenizer encode of a T=17 720p clip (~20 GiB peak),
+# which is why it asks for one 4090D rather than the 4x A800 r03 is using.
+#PBS -N r04stage0
+#PBS -o /gdata1/zhaojy/exp/ProjectInfinity/logs/r04stage0.${PBS_JOBID}.out
+#PBS -e /gdata1/zhaojy/exp/ProjectInfinity/logs/r04stage0.${PBS_JOBID}.err
+#PBS -l nodes=1:gpus=1:e
+#PBS -l walltime=06:00:00
+#PBS -r y
+
+cd $PBS_O_WORKDIR
+ulimit -c 0 2>/dev/null || true
+
+startdocker -P /ghome/zhaojy -D /gdata1/zhaojy/ \
+  -u "--shm-size 32G -e HOME=/gdata1/zhaojy -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True -e USER=zhaojy -e LOGNAME=zhaojy" \
+  -c "env REPO=${REPO:-/ghome/zhaojy/tasks/Infinity-r04} R03_CKPT=${R03_CKPT:-} bash ${REPO:-/ghome/zhaojy/tasks/Infinity-r04}/wavear/pbs/r04_stage0.sh" \
+  bit:5000/xiongzw_py310_torch26
