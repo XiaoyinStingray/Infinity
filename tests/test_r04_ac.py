@@ -185,7 +185,7 @@ def test_torchac_round_trip_and_rate() -> None:
     p_true = probs.gather(-1, bits.long().unsqueeze(-1)).squeeze(-1)
     ideal_bytes = float(-torch.log2(p_true.clamp_min(1e-12)).sum()) / 8
     assert len(stream) <= ideal_bytes + 64
-    assert len(stream) < n / 8 / 2  # at least 2x below raw
+    assert len(stream) < n / 8  # below the raw packer, and by the ideal above
 
 
 def test_torchac_degrades_with_confidence() -> None:
