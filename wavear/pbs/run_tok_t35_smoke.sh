@@ -25,7 +25,7 @@ echo "=== [t35-smoke] T=1 bit-identity (candidate step3 vs T3-20k, 2 clips)"
 
 echo "=== [t35-smoke] summary"
 tail -3 "${OUT}/metrics.jsonl" 2>/dev/null || echo "(no metrics)"
-python3 - <<PY 2>/dev/null || true
+"${PY}" - <<PY 2>/dev/null || true
 import json
 p = "${EVAL_OUT}"
 d = json.load(open(p))
