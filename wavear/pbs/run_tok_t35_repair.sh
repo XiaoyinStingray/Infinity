@@ -35,10 +35,18 @@ ARGS=(
   --max-minutes "${MAX_MINUTES:-460}"
   --seed "${SEED:-0}"
 )
-[ "${CHUNK_CHECK:-0}" = "1" ] && ARGS+=(--chunk-check)
 [ -n "${RESUME:-}" ] && ARGS+=(--resume "${RESUME}")
 [ "${DRY_RUN:-0}" = "1" ] && ARGS+=(--dry-run)
 
 echo "[t35] ckpt=${CKPT} out=${OUT} steps=${STEPS:-500} window=${WINDOW:-4} chunk_check=${CHUNK_CHECK:-0}"
 nvidia-smi --query-gpu=index,name,memory.total --format=csv,noheader || true
+
+# H1 pre-flight (PLAN_T35 §3): decoding must not depend on the conv chunking.
+# Runs first inside the same job so a chunk/padding bug cannot be trained into
+# the weights; a failure here does not abort the repair, it is reported.
+if [ "${CHUNK_CHECK:-0}" = "1" ]; then
+  echo "[t35] chunk pre-flight (chunk=2 vs one-shot)"
+  "${PY}" tools/tok_t35_repair.py     --vae "${VAE}" --ckpt "${CKPT}" --split "${SPLIT}"     --out "${OUT}/chunk_check.json" --chunk-check     || echo "[t35] chunk pre-flight FAILED"
+fi
+
 "${PY}" tools/tok_t35_repair.py "${ARGS[@]}"

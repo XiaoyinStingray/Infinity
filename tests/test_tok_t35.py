@@ -128,3 +128,35 @@ def test_step_requires_lpips_unless_disabled() -> None:
     opt = torch.optim.AdamW([p for p in vae.parameters() if p.requires_grad], lr=1e-4)
     with pytest.raises(ValueError):
         t35_step(vae, teacher, rand_frames(1, 2, 16), TINY_SCHEDULE, cfg, opt, perceptual=None)
+
+
+class _ShapeCheckedPerceptual:
+    """Stands in for LPIPS on CPU: asserts the two operands line up."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple] = []
+
+    def __call__(self, a, b):
+        assert a.shape == b.shape, f"{tuple(a.shape)} vs {tuple(b.shape)}"
+        self.calls.append(tuple(a.shape))
+        return (a - b).abs().mean()
+
+
+def test_step_with_perceptual_matches_variant_targets() -> None:
+    """static/prev targets must have exactly the shape of the rec slice."""
+    vae = _vae()
+    teacher = frozen_teacher(vae)
+    freeze_decoder_past_only(vae.decoder)
+    frames = rand_frames(1, 4, 16)
+    cfg = T35Config(
+        steps=2, window=4, amp="fp32", perc=0.1, lambda_teacher=0.75,
+        lambda_static=1.0, lambda_prev=0.5,
+    )
+    opt = torch.optim.AdamW([p for p in vae.parameters() if p.requires_grad], lr=1e-4)
+    fake = _ShapeCheckedPerceptual()
+    stats = t35_step(vae, teacher, frames, TINY_SCHEDULE, cfg, opt, perceptual=fake)
+    for key in ("real/lpips", "real/teacher", "static/lpips", "prev/lpips"):
+        assert key in stats and torch.isfinite(torch.tensor(stats[key])), key
+    # real = W frames, static/prev = W-1 frames
+    assert (1, 3, 4, 16, 16) in fake.calls
+    assert (1, 3, 3, 16, 16) in fake.calls
