@@ -121,11 +121,9 @@ def fake_forward(temporal, grid, frame, codes, text, cache, capture, depth):
     return torch.stack([-margins, margins], dim=-1).reshape(1, layout.num_tokens, 2 * depth), layout
 
 
-def make_case(frames: int = 3, scales: int = 3, k_tx: int = 1):
-    grid = Grid(
-        scales=tuple(Scale(i, i + 1, i + 1) for i in range(scales)), frames=frames
-    )
-    plan = IPPlan(frames=frames, num_scales=scales, k_tx=k_tx, i_period=frames)
+def make_case(frames: int = 5, sizes: tuple[int, ...] = (1, 4, 8), k_tx: int = 2):
+    grid = Grid(scales=tuple(Scale(i, s, s) for i, s in enumerate(sizes)), frames=frames)
+    plan = IPPlan(frames=frames, num_scales=len(sizes), k_tx=k_tx, i_period=frames)
     model = FakeModel()
     temporal = TemporalInfinity(
         model, grid=grid, plan=plan, adapter_layers=(0,), resid_prior=True
@@ -217,6 +215,9 @@ def test_arithmetic_coding_beats_the_raw_packer(monkeypatch) -> None:
     plan, codes, stream, decoded = run_codec(monkeypatch)
     tx_bits = torch.cat([codes.bits_by_cell[c].reshape(-1) for c in ev.tx_cells(plan)])
     raw = len(RawBitCoder().encode(tx_bits))
+    # per-cell framing costs 2 B/cell and each stream has a few bytes of
+    # termination, so the comparison only means something when the payload is
+    # much larger than the framing (this grid: ~600 bits over 7 cells)
     assert len(stream.payload) < raw, (len(stream.payload), raw)
 
 
