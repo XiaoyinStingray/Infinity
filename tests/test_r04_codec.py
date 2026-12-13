@@ -94,12 +94,20 @@ def fake_forward(temporal, grid, frame, codes, text, cache, capture, depth):
     """
     plan = temporal.plan
     layout = VideoLayout.build(grid, plan, (frame,))
+    # like the real _forward_frame: cells not decoded yet are zero placeholders
+    # (the block-causal mask keeps them out of every cell <= current scale)
+    q = dict(codes)
+    for k in range(grid.num_scales):
+        cell = (k, frame)
+        if cell not in q:
+            h, w = grid.scale(k).height, grid.scale(k).width
+            q[cell] = torch.zeros(1, depth, h, w)
     margins = torch.zeros(1, layout.num_tokens, depth)
     for k in range(grid.num_scales):
         cell = (k, frame)
         sl = layout.token_slice(cell)
         h, w = grid.scale(k).height, grid.scale(k).width
-        coarse = codesum_at(codes, grid, cell, same_frame_cells(grid, cell))
+        coarse = codesum_at(q, grid, cell, same_frame_cells(grid, cell))
         if coarse is None:
             values = torch.full((1, h * w, depth), 0.5)
         else:
