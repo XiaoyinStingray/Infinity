@@ -192,3 +192,80 @@ def test_config_guards() -> None:
     cfg = T4Config(steps=8)
     assert cfg.window == cfg.ctx + 1
     assert cfg.milestones() == (2, 4, 8)
+
+
+# ----------------------------------------------------------------------
+# build_temporal wiring (the two Gate-0 crashes, regression-tested on CPU)
+# ----------------------------------------------------------------------
+class _FakeVae(torch.nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.encoder = torch.nn.Linear(1, 1)
+        self.decoder = torch.nn.Linear(1, 1)
+
+
+class _FakeTemporal(torch.nn.Module):
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__()
+        self.moved_to: list[torch.device] = []
+        self.model = torch.nn.Linear(1, 1)
+
+    def to(self, device):  # noqa: D102 - record only
+        self.moved_to.append(torch.device(device))
+        return self
+
+
+def test_build_temporal_moves_wrapper_to_vae_device(monkeypatch, tmp_path) -> None:
+    import wavear.tok_t4 as t4
+
+    vae = _FakeVae()
+    args_path = tmp_path / "model_args.json"
+    args_path.write_text(
+        '{"model_path": "unused", "model_type": "infinity_layer12_po2",'
+        ' "pn": "1M", "bf16": 1, "vae_type": 32}',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(t4, "build_random_infinity", lambda *a, **k: torch.nn.Linear(1, 1))
+    monkeypatch.setattr(t4, "TemporalInfinity", _FakeTemporal)
+    monkeypatch.setattr(
+        t4, "load_new_parameters", lambda *a, **k: (_ for _ in ()).throw(AssertionError("loaded"))
+    )
+    temporal = t4.build_temporal(
+        vae, str(args_path), None, grid=tiny_grid(4), i_period=4,
+        random_init=True, encoder_trainable=True,
+    )
+    device = next(vae.parameters()).device
+    assert temporal.moved_to and temporal.moved_to[0] == device
+    assert vae.encoder.weight.requires_grad
+    assert not vae.decoder.weight.requires_grad
+
+
+def test_build_temporal_random_init_ignores_the_ckpt_path(monkeypatch, tmp_path) -> None:
+    import wavear.tok_t4 as t4
+
+    vae = _FakeVae()
+    args_path = tmp_path / "model_args.json"
+    args_path.write_text(
+        '{"model_path": "unused", "model_type": "infinity_layer12_po2",'
+        ' "pn": "1M", "bf16": 1, "vae_type": 32}',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(t4, "build_random_infinity", lambda *a, **k: torch.nn.Linear(1, 1))
+    monkeypatch.setattr(t4, "TemporalInfinity", _FakeTemporal)
+    called = {"load": 0}
+
+    def _boom(*a, **k):
+        called["load"] += 1
+        raise FileNotFoundError("/gdata1/.../ar/v1_720p_r03/r01/ckpt_step1000.pth")
+
+    monkeypatch.setattr(t4, "load_new_parameters", _boom)
+    temporal = t4.build_temporal(
+        vae,
+        str(args_path),
+        "/gdata1/.../ar/v1_720p_r03/r01/ckpt_step1000.pth",
+        grid=tiny_grid(4),
+        i_period=4,
+        random_init=True,
+    )
+    assert called["load"] == 0
+    assert temporal.ar_report == {"random_init": True}

@@ -677,6 +677,7 @@ def build_temporal(
     base_only: bool = False,
     model_type: str | None = None,
     pn: str | None = None,
+    use_flex_attn: bool | None = None,
     grid: Grid,
     i_period: int,
     geometry: str = "ben",
@@ -691,13 +692,17 @@ def build_temporal(
 ) -> TemporalInfinity:
     """Frozen AR v0 on the T3 tokenizer (r03 recipe, PLAN_r03 §2)."""
     model_args = json.loads(Path(model_args_path).read_text(encoding="utf-8"))
+    device = next(vae.parameters()).device
+    on_cuda = torch.device(device).type == "cuda"
     if random_init:
         # Gate-0 only (AGENTS 7.1): same module tree, random small trunk
         model = build_random_infinity(
             vae,
             model_type=model_type or "infinity_layer12_po2",
             pn=pn or model_args.get("pn", "1M"),
-            bf16=True,
+            device=str(device),
+            bf16=on_cuda,
+            use_flex_attn=True if use_flex_attn is None else bool(use_flex_attn),
         )
     else:
         if not ar_ckpt and not base_only:
@@ -726,7 +731,6 @@ def build_temporal(
     )
     # the wrapper owns new modules (adapters / e_time / dense); they are built on
     # CPU, so it must follow the trunk to the device before any forward
-    device = next(vae.parameters()).device
     temporal = temporal.to(device)
     if base_only:
         # memory probe only: real 2B trunk, r03 adapters stay at their init
