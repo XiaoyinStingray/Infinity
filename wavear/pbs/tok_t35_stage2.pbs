@@ -1,0 +1,24 @@
+#!/bin/bash
+# T3.5 stage 2: gates on ckpt_step1000, then continue training (1x A800 1:Q, 12h).
+# Submitted with a PBS dependency on the first repair job:
+#   qsub -W depend=afterok:<jobid> -v CKPT=.../ckpt_step1000.pth -q batch wavear/pbs/tok_t35_stage2.pbs
+#PBS -N tokt35s2
+#PBS -o /gdata1/zhaojy/exp/ProjectInfinity/logs/tokt35s2.${PBS_JOBID}.out
+#PBS -e /gdata1/zhaojy/exp/ProjectInfinity/logs/tokt35s2.${PBS_JOBID}.err
+#PBS -l nodes=1:gpus=1:Q
+#PBS -l walltime=12:00:00
+#PBS -r y
+
+cd $PBS_O_WORKDIR
+ulimit -c 0 2>/dev/null || true
+mkdir -p /gdata1/zhaojy/exp/ProjectInfinity/logs
+
+EXTRA_ENV=""
+for v in CKPT GATES OUT STEPS2 W_STATIC2 W_PREV2 COUNT FRAMES MAX_MINUTES GATE_EVERY; do
+  if [ -n "${!v:-}" ]; then EXTRA_ENV="${EXTRA_ENV} -e ${v}=${!v}"; fi
+done
+
+startdocker -P /ghome/zhaojy -D /gdata1/zhaojy/ \
+  -u "--shm-size 32G -e HOME=/gdata1/zhaojy -e USER=zhaojy -e LOGNAME=zhaojy -e TORCH_EXTENSIONS_DIR=/gdata1/zhaojy/.cache/torch_extensions ${EXTRA_ENV}" \
+  -c "bash $PBS_O_WORKDIR/wavear/pbs/run_tok_t35_stage2.sh" \
+  bit:5000/xiongzw_py310_torch26
