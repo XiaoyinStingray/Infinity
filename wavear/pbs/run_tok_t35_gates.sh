@@ -25,6 +25,11 @@ run() {
     --out "${OUT}/${mode}.json" || echo "[gates] ${mode} FAILED"
 }
 
+# H1 pre-flight lives here too: it needs the same 17-frame decode budget, and
+# running it next to the gates costs no extra queue slot.
+echo "=== [gates] chunk pre-flight"
+"${PY}" tools/tok_t35_repair.py --vae "${VAE}" --ckpt "${CKPT}" --split "${SPLIT}"   --out "${OUT}/chunk_check.json" --chunk-check || echo "[gates] chunk pre-flight FAILED"
+
 run t1
 run static
 run val
@@ -39,4 +44,8 @@ for mode in ("t1", "static", "val"):
         continue
     d = json.loads(p.read_text())
     print(mode, json.dumps(d.get("summary", d), sort_keys=True))
+chunk = pathlib.Path("${OUT}") / "chunk_check.json"
+if chunk.exists():
+    d = json.loads(chunk.read_text())
+    print("chunk", "max_abs_diff", d.get("max_abs_diff"))
 PY
