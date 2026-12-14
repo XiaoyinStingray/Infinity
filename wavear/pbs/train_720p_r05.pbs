@@ -1,7 +1,8 @@
 #!/bin/bash
 # r05 full run: ONE job on FOUR cards, three train stages with the pixel
-# evaluation inserted between them (owner 2026-12-14).  Continues the 1-card
-# 50-step trend job (ckpt50), so there is ONE lineage and no duplicated work.
+# evaluation inserted between them (owner 2026-12-14).  Starts from r03 ckpt250
+# (owner: "50 steps really is not necessary; from scratch"), so the 1-card probe
+# is a throwaway read and this run has its own lineage.
 #
 #   stage 2  50 -> 250    then pixel eval (3 UVG clips x k8 + 2 val, ~1.5 h)
 #   stage 3 250 -> 500    then pixel eval
@@ -24,5 +25,5 @@ ulimit -c 0 2>/dev/null || true
 
 startdocker -P /ghome/zhaojy -D /gdata1/zhaojy/ \
   -u "--shm-size 64G -e HOME=/gdata1/zhaojy -e TORCH_EXTENSIONS_DIR=/gdata1/zhaojy/.cache/torch_extensions -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True -e USER=zhaojy -e LOGNAME=zhaojy" \
-  -c "env NPROC=4 FRAMES=17 RUN=r01 MAX_MINUTES=6000 STAGE_LIST=250,500,1000 START_STEP0=50 KTX=8 VAL_CLIPS=2 WARM_START=/gdata1/zhaojy/exp/ProjectInfinity/ar/v1_720p_r05/r01/ckpt_step50.pth TOKENIZER_SHA=9d82e6f343911a3dc7d820e3f54317eb5ed9fecf351a359a5b7e64a26ec62c52 bash /ghome/zhaojy/tasks/Infinity/wavear/pbs/r05_stages.sh" \
+  -c "env NPROC=4 FRAMES=17 RUN=r01 MAX_MINUTES=6000 STAGE_LIST=250,500,1000 START_STEP0=0 KTX=8 VAL_CLIPS=2 WARM_START=/gdata1/zhaojy/exp/ProjectInfinity/ar/v1_720p_r03/r01/ckpt_step250.pth TOKENIZER_SHA=9d82e6f343911a3dc7d820e3f54317eb5ed9fecf351a359a5b7e64a26ec62c52 bash /ghome/zhaojy/tasks/Infinity/wavear/pbs/r05_stages.sh" \
   bit:5000/xiongzw_py310_torch26
