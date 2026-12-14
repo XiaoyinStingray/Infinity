@@ -1,0 +1,9 @@
+#!/bin/bash
+# HEVC-B class B, k8/k10, r03 ckpt250.
+#PBS -N hvcb_r03
+#PBS -o /gdata1/zhaojy/exp/ProjectInfinity/logs/hvcb_r03.${PBS_JOBID}.out
+#PBS -e /gdata1/zhaojy/exp/ProjectInfinity/logs/hvcb_r03.${PBS_JOBID}.err
+#PBS -l nodes=1:gpus=1:e
+#PBS -l walltime=04:00:00
+cd $PBS_O_WORKDIR
+startdocker -P /ghome/zhaojy -D /gdata1/zhaojy/   -u "--shm-size 32G -e HOME=/gdata1/zhaojy -e USER=zhaojy -e LOGNAME=zhaojy"   -c "env CKPT=/gdata1/zhaojy/exp/ProjectInfinity/ar/v1_720p_r03/r01/ckpt_step250.pth OUT=/gdata1/zhaojy/exp/ProjectInfinity/ar/v1_720p_r03/eval_hevcb TOK_CKPT=/gdata1/zhaojy/exp/ProjectInfinity/tokenizer/t3_v1/r07/ckpt_step20000.pth TOK_SHA=9d82e6f343911a3dc7d820e3f54317eb5ed9fecf351a359a5b7e64a26ec62c52 bash /ghome/zhaojy/tasks/Infinity/wavear/pbs/hevc_b_sweep.sh"   bit:5000/xiongzw_py310_torch26

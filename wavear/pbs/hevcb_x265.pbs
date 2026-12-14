@@ -1,0 +1,11 @@
+#!/bin/bash
+#PBS -N hvcb_x265
+#PBS -o /gdata1/zhaojy/exp/ProjectInfinity/logs/hvcb_x265.${PBS_JOBID}.out
+#PBS -e /gdata1/zhaojy/exp/ProjectInfinity/logs/hvcb_x265.${PBS_JOBID}.err
+#PBS -l nodes=1:gpus=1:e
+#PBS -l walltime=01:00:00
+cd $PBS_O_WORKDIR
+startdocker -P /ghome/zhaojy -D /gdata1/zhaojy/ \
+  -u "--shm-size 32G -e HOME=/gdata1/zhaojy -e USER=zhaojy -e LOGNAME=zhaojy" \
+  -c "bash /ghome/zhaojy/tasks/Infinity/wavear/pbs/hevc_b_x265.sh" \
+  bit:5000/xiongzw_py310_torch26
