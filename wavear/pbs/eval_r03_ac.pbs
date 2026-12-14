@@ -1,0 +1,15 @@
+#!/bin/bash
+# r04 ckpt250 with the REAL entropy coder (arithmetic coding with the model's
+# probabilities), so bitstream_bytes is a rate and can be compared with x265 at
+# matched bpp.  Same clips / k_tx as the raw run.
+#PBS -N r03ac
+#PBS -o /gdata1/zhaojy/exp/ProjectInfinity/logs/r03ac.${PBS_JOBID}.out
+#PBS -e /gdata1/zhaojy/exp/ProjectInfinity/logs/r03ac.${PBS_JOBID}.err
+#PBS -l nodes=1:gpus=1:e
+#PBS -l walltime=03:00:00
+cd $PBS_O_WORKDIR
+ulimit -c 0 2>/dev/null || true
+startdocker -P /ghome/zhaojy -D /gdata1/zhaojy/ \
+  -u "--shm-size 32G -e HOME=/gdata1/zhaojy -e USER=zhaojy -e LOGNAME=zhaojy" \
+  -c "env REPO=/ghome/zhaojy/tasks/Infinity STEP=250 OUT=/gdata1/zhaojy/exp/ProjectInfinity/ar/v1_720p_r04/eval_ckpt250_ac EXTRA_ARGS="--entropy-coder ac" bash /ghome/zhaojy/tasks/Infinity/wavear/pbs/eval_r04_gate.sh" \
+  bit:5000/xiongzw_py310_torch26
