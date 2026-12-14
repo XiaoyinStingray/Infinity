@@ -7,7 +7,7 @@ from wavear.eval_metrics import _PerceptualBundle
 FF = "/gdata1/zhaojy/tools/ffmpeg/ffmpeg"
 B = "/gdata1/zhaojy/datasets/test/HEVC/B"
 W, H, T = 1280, 720, 17
-CRFS = [24, 28, 32]
+CRFS = [36, 40, 44]
 WORK = "/gdata1/zhaojy/tmp/hevcb"
 os.makedirs(WORK, exist_ok=True)
 per = _PerceptualBundle(device="cuda")
