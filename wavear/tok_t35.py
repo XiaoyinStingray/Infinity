@@ -484,7 +484,7 @@ def main(argv: Iterable[str] | None = None) -> int:
         gate_every=args.gate_every,
         gate_clips=args.gate_clips,
         milestones_override=(
-            tuple(int(x) for x in args.milestones.split(",") if x.strip())
+            tuple(int(x) for x in args.milestones.replace("+", ",").split(",") if x.strip())
             if args.milestones
             else None
         ),
