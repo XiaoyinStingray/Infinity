@@ -154,6 +154,22 @@ def frozen_teacher(vae: nn.Module) -> nn.Module:
     return teacher
 
 
+def load_teacher(vae_path: str, ckpt: str, *, chunk: int, device: str) -> nn.Module:
+    """Teacher from its **own** package (never the model being repaired).
+
+    ``frozen_teacher(vae)`` is only correct for a fresh run: on a resume the
+    loaded model is already repaired, so a deepcopy would make the teacher term
+    ``LPIPS(x, x) = 0`` and silently drop the real-domain anchor (this happened
+    on the 1000 -> 1500 continuation).
+    """
+    from .tokenizer import load_tokenizer
+
+    tok = load_tokenizer(vae_path, ckpt=ckpt, chunk=chunk, device=device, amp="bf16")
+    tok.vae.eval()
+    tok.vae.requires_grad_(False)
+    return tok.vae
+
+
 # ----------------------------------------------------------------------
 # variants
 # ----------------------------------------------------------------------
@@ -400,6 +416,9 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="T3.5 decoder-only repair")
     p.add_argument("--vae", required=True)
     p.add_argument("--ckpt", required=True, help="T3-20k package (frozen encoder)")
+    p.add_argument("--teacher-ckpt", default=None,
+                   help="frozen teacher package (default: --ckpt; a resume MUST "
+                        "pass the original T3 package explicitly)")
     p.add_argument("--split", required=True)
     p.add_argument("--out", required=True)
     p.add_argument("--steps", type=int, default=500)
@@ -475,7 +494,23 @@ def main(argv: Iterable[str] | None = None) -> int:
 
     tok = load_tokenizer(args.vae, ckpt=args.ckpt, chunk=args.temporal_chunk, device=device, amp="bf16")
     vae = tok.vae
-    teacher = frozen_teacher(vae)  # before the hooks
+    import os as _os
+
+    teacher_ckpt = args.teacher_ckpt or args.ckpt
+    same_package = _os.path.realpath(teacher_ckpt) == _os.path.realpath(args.ckpt)
+    if args.resume and same_package and args.teacher_ckpt is not None:
+        raise SystemExit(
+            "a resume needs --teacher-ckpt pointing at the ORIGINAL T3 package: "
+            "the resumed model is already repaired, so using it as the teacher "
+            "makes the term LPIPS(x, x) = 0"
+        )
+    if args.resume and args.teacher_ckpt is None:
+        raise SystemExit("a resume needs --teacher-ckpt (see above)")
+    teacher = (
+        frozen_teacher(vae)
+        if teacher_ckpt == args.ckpt
+        else load_teacher(args.vae, teacher_ckpt, chunk=args.temporal_chunk, device=device)
+    )  # before the hooks
     report = freeze_decoder_past_only(vae.decoder)
     set_temporal_chunk(vae, args.temporal_chunk)
 

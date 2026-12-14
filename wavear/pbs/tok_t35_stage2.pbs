@@ -14,7 +14,7 @@ ulimit -c 0 2>/dev/null || true
 mkdir -p /gdata1/zhaojy/exp/ProjectInfinity/logs
 
 EXTRA_ENV=""
-for v in CKPT GATES OUT STEPS2 W_STATIC2 W_PREV2 COUNT FRAMES MAX_MINUTES GATE_EVERY; do
+for v in CKPT TEACHER_CKPT GATES OUT STEPS2 W_STATIC2 W_PREV2 COUNT FRAMES MAX_MINUTES GATE_EVERY; do
   if [ -n "${!v:-}" ]; then EXTRA_ENV="${EXTRA_ENV} -e ${v}=${!v}"; fi
 done
 

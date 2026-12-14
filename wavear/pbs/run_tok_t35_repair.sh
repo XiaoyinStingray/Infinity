@@ -14,7 +14,7 @@ mkdir -p "${OUT}"
 
 ARGS=(
   --vae "${VAE}"
-  --ckpt "${CKPT}"
+  --ckpt "${CKPT}"   --teacher-ckpt "${TEACHER_CKPT:-${CKPT}}"
   --split "${SPLIT}"
   --out "${OUT}"
   --steps "${STEPS:-500}"
