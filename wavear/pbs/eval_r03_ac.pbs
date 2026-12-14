@@ -6,7 +6,7 @@
 #PBS -N r03ac
 #PBS -o /gdata1/zhaojy/exp/ProjectInfinity/logs/r03ac.${PBS_JOBID}.out
 #PBS -e /gdata1/zhaojy/exp/ProjectInfinity/logs/r03ac.${PBS_JOBID}.err
-#PBS -l nodes=1:gpus=1:e
+#PBS -l nodes=1:gpus=1:Q
 #PBS -l walltime=03:00:00
 cd $PBS_O_WORKDIR
 ulimit -c 0 2>/dev/null || true
