@@ -7,7 +7,7 @@ from wavear.eval_metrics import _PerceptualBundle
 FF = "/gdata1/zhaojy/tools/ffmpeg/ffmpeg"
 B = "/gdata1/zhaojy/datasets/test/HEVC/B"
 W, H, T = 1280, 720, 17
-CRFS = [36, 40, 44]
+CRFS = [28, 32, 36]
 WORK = "/gdata1/zhaojy/tmp/hevcb"
 os.makedirs(WORK, exist_ok=True)
 per = _PerceptualBundle(device="cuda")
@@ -19,8 +19,8 @@ def yuv_to_rgb_t(path):
     a = np.frombuffer(raw, np.uint8).reshape(T, H, W, 3).copy()
     return torch.from_numpy(a).permute(0, 3, 1, 2).float() / 255.0
 
-print("| clip | crf | bpp | PSNR | LPIPS | t-LPIPS |")
-print("|---|---|---|---|---|---|")
+print("| clip | crf | bpp | PSNR | LPIPS | t-LPIPS | DISTS |")
+print("|---|---|---|---|---|---|---|")
 for f in sorted(os.listdir(B)):
     if not f.endswith(".yuv"):
         continue
@@ -47,7 +47,9 @@ for f in sorted(os.listdir(B)):
         bpp = os.path.getsize(hevc) * 8 / (W * H * T)
         rec = (yuv_to_rgb_t(dec).permute(1, 0, 2, 3).unsqueeze(0).cuda() * 2 - 1)
         psnr = float(10 * torch.log10(4.0 / ((rec - gt) ** 2).mean()))
-        print("| %s | %d | %.5f | %.2f | %.4f | %.4f |" % (
-            clip, crf, bpp, psnr, float(per.lpips(rec, gt).mean()), float(per.t_lpips(rec, gt).mean())),
-            flush=True)
+        ds = per.dists_score(rec, gt)
+        ds = float(ds.mean()) if ds is not None else float("nan")
+        print("| %s | %d | %.5f | %.2f | %.4f | %.4f | %.4f |" % (
+            clip, crf, bpp, psnr, float(per.lpips(rec, gt).mean()),
+            float(per.t_lpips(rec, gt).mean()), ds), flush=True)
         os.remove(hevc); os.remove(dec)
