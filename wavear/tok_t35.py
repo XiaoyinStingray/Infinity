@@ -353,16 +353,26 @@ def static_gate(vae, frames: torch.Tensor, schedule, *, perceptual) -> dict[str,
     }
 
 
-def chunk_check(vae_path: str, ckpt: str, frames: torch.Tensor, schedule, *, perceptual) -> dict:
+def chunk_check(
+    vae_path: str,
+    ckpt: str,
+    frames: torch.Tensor,
+    schedule,
+    *,
+    perceptual,
+    chunks: tuple[int, ...] = (2, 4),
+) -> dict:
     """H1 pre-flight: decoding must not depend on ``temporal_chunk``.
 
-    Two freshly built models (chunk 2 and one-shot), same duplicated codes.
+    Two freshly built models, same duplicated codes.  Do **not** use a chunk
+    equal to the clip length: a 3D conv over that many slices asks cuDNN for a
+    ~200 GiB workspace (the reason T3 pins ``temporal_chunk=2``).
     """
     from .tokenizer import load_tokenizer
 
     results = {}
     recs = {}
-    for chunk in (2, 17):
+    for chunk in chunks:
         tok = load_tokenizer(vae_path, ckpt=ckpt, chunk=chunk, device="cuda", amp="bf16")
         tok.vae.eval()
         gate = static_gate(tok.vae, frames, schedule, perceptual=perceptual)
@@ -373,8 +383,14 @@ def chunk_check(vae_path: str, ckpt: str, frames: torch.Tensor, schedule, *, per
         )
         del tok
         torch.cuda.empty_cache()
-    diff = float((recs[2] - recs[17]).abs().max())
-    return {"chunk2": results["2"], "chunk17": results["17"], "max_abs_diff": diff}
+    first, second = chunks[0], chunks[1]
+    diff = float((recs[first] - recs[second]).abs().max())
+    return {
+        f"chunk{first}": results[str(first)],
+        f"chunk{second}": results[str(second)],
+        "chunks": list(chunks),
+        "max_abs_diff": diff,
+    }
 
 
 # ----------------------------------------------------------------------
