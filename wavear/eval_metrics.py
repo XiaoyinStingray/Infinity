@@ -25,6 +25,7 @@ import sys
 # torch-free venv has the package *and* the pre-downloaded weights.  Do this at
 # import time: by the time Lpips() runs, something may already have imported the
 # image's copy, in which case a later sys.path insert cannot help.
+_VENV_ROOT = None
 for _site in glob.glob("/gdata1/zhaojy/envs/infinity/venv/lib/*/site-packages"):
     if os.path.isdir(os.path.join(_site, "lpips", "weights")):
         sys.path.insert(0, _site)
@@ -41,19 +42,7 @@ for _site in glob.glob("/gdata1/zhaojy/envs/infinity/venv/lib/*/site-packages"):
         # DISTS_pytorch loads weights from ``sys.prefix/weights.pt``; with the
         # container's python that is /opt/conda/weights.pt (absent).  The venv
         # ships the file next to its own prefix -- link it in.
-        try:
-            import shutil as _shutil
-
-            _venv_root = os.path.dirname(os.path.dirname(os.path.dirname(_site)))
-            _src = os.path.join(_venv_root, "weights.pt")
-            _dst = os.path.join(sys.prefix, "weights.pt")
-            if os.path.isfile(_src) and not os.path.exists(_dst):
-                try:
-                    os.symlink(_src, _dst)
-                except OSError:
-                    _shutil.copy2(_src, _dst)
-        except Exception:  # pragma: no cover
-            pass
+        _VENV_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(_site)))
         break
 
 import torch
@@ -70,7 +59,17 @@ class _PerceptualBundle:
         self.perceptual = Perceptual(device=device)
         self.dists = None
         try:
-            self.dists = Dists(device=device)
+            # DISTS_pytorch loads ``<sys.prefix>/weights.pt``; with the image's
+            # python that is /opt/conda/weights.pt (absent).  The venv ships the
+            # file at its own prefix, so point sys.prefix there just for the
+            # construction and restore it immediately.
+            _old_prefix = sys.prefix
+            if _VENV_ROOT and os.path.isfile(os.path.join(_VENV_ROOT, "weights.pt")):
+                sys.prefix = _VENV_ROOT
+            try:
+                self.dists = Dists(device=device)
+            finally:
+                sys.prefix = _old_prefix
         except Exception as exc:  # ImportError, or a missing weight file
             # Any DISTS failure must not take LPIPS down with it: the outer
             # handler would report "LPIPS unavailable" for a DISTS problem.
