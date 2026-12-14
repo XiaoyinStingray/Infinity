@@ -193,3 +193,60 @@ def test_static_gate_shapes_with_fake_perceptual() -> None:
     seen = {shape[2] for shape in fake.calls}
     assert seen <= {1, 4, 5}, seen
     assert 1 in seen and 4 in seen
+
+
+# ----------------------------------------------------------------------
+# temporal-kernel DC renormalisation (zero-training candidate)
+# ----------------------------------------------------------------------
+def _load_renorm():
+    import importlib.util
+    import pathlib
+
+    root = pathlib.Path(__file__).resolve().parents[1]
+    spec = importlib.util.spec_from_file_location(
+        "tok_kernel_renorm", root / "tools" / "tok_kernel_renorm.py"
+    )
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)  # type: ignore[union-attr]
+    return mod
+
+
+def test_renorm_makes_past_taps_zero_sum_and_keeps_t1() -> None:
+    mod = _load_renorm()
+    vae = _vae()
+    frames = rand_frames(1, 2, 16)
+    with torch.no_grad():
+        codes, _ = encode_clip(vae, frames, TINY_SCHEDULE, temporal=True)
+        rec_before = single_frame_rec(vae, codes, 0).clone()
+
+    cur_before = {}
+    for name, conv in vae.decoder.named_modules():
+        if isinstance(conv, torch.nn.Conv3d) and conv.weight.shape[2] >= 2:
+            cur_before[name] = conv.weight.detach()[..., -1, :, :].clone()
+
+    touched = mod.project(vae.decoder, 1.0)
+    assert touched == len(cur_before)
+    for name, conv in vae.decoder.named_modules():
+        if not isinstance(conv, torch.nn.Conv3d) or conv.weight.shape[2] < 2:
+            continue
+        past_sum = conv.weight.detach()[..., :-1, :, :].sum(dim=2)
+        assert past_sum.abs().max().item() < 1e-7, name
+        assert torch.equal(conv.weight.detach()[..., -1, :, :], cur_before[name]), name
+
+    with torch.no_grad():
+        rec_after = single_frame_rec(vae, codes, 0)
+    assert torch.equal(rec_after, rec_before)
+
+
+def test_renorm_alpha_zero_is_a_noop() -> None:
+    mod = _load_renorm()
+    vae = _vae()
+    before = {
+        name: conv.weight.detach().clone()
+        for name, conv in vae.decoder.named_modules()
+        if isinstance(conv, torch.nn.Conv3d)
+    }
+    mod.project(vae.decoder, 0.0)
+    for name, conv in vae.decoder.named_modules():
+        if isinstance(conv, torch.nn.Conv3d):
+            assert torch.equal(conv.weight.detach(), before[name]), name
