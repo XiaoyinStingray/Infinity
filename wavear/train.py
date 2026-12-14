@@ -315,7 +315,8 @@ def step_metrics(
     return out
 
 
-def r04_stats(module, logits, *, bits_by_cell, layout, plan, k_tx) -> dict:
+def r04_stats(module, logits, *, bits_by_cell, layout, plan, k_tx,
+              training_targets=None) -> dict:
     """PLAN_r04 §5 log keys that tell "rate" from "quality" apart.
 
     * ``acc_copy_{tx,suffix}`` / ``acc_copy_k*`` -- does the model's argmax agree
@@ -350,6 +351,20 @@ def r04_stats(module, logits, *, bits_by_cell, layout, plan, k_tx) -> dict:
         for k, (total, count) in sorted(per_k.items()):
             out[f"acc_copy_k{k}"] = total / max(count, 1)
         out.update(getattr(core, "last_ref_stats", {}) or {})
+        if training_targets is not None:
+            probs = torch.softmax(
+                logits.detach().reshape(*logits.shape[:2], -1, 2), dim=-1
+            )[..., 1]
+            for k in sorted({cell[0] for cell in layout.ranges}):
+                cells = [c for c in layout.ranges if c[0] == k]
+                if not cells:
+                    continue
+                sl = torch.cat([torch.arange(layout.token_slice(c).start,
+                                             layout.token_slice(c).stop)
+                                for c in cells])
+                tgt = torch.cat([training_targets[c] for c in cells], dim=1)
+                out[f"flip_k{k}"] = float(tgt.mean())
+                out[f"p_d_k{k}"] = float(probs.index_select(1, sl).mean())
         gates = [
             adapter.last_g
             for adapter in getattr(core, "adapters", {}).values()
@@ -931,6 +946,7 @@ def run(
                 layout=layout,
                 plan=plan,
                 k_tx=k_tx,
+                training_targets=targets if cfg.residual_bits else None,
             )
         )
         if val_fn is not None and cfg.val_every and (step + 1) % cfg.val_every == 0:
@@ -1463,9 +1479,15 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
         # that DDP never re-syncs (it all-reduces gradients, not parameters).
         flip_rates = {}
         if is_main:
-            flip_rates = init_p_bias(
-                module, codes, clips=args.p_bias_init_clips, grid=grid, plan=plan
-            )
+            # the marginal must be measured on *real* clips: a static window would
+            # push every flip rate towards 0 and quietly kill the static table
+            _sw, args.static_win = args.static_win, 0.0
+            try:
+                flip_rates = init_p_bias(
+                    module, codes, clips=args.p_bias_init_clips, grid=grid, plan=plan
+                )
+            finally:
+                args.static_win = _sw
             print("[train] p_bias from train flip rates: "
                   + json.dumps({k: round(v, 4) for k, v in flip_rates.items()}))
         if args.ddp:

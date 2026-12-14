@@ -344,7 +344,9 @@ class TemporalInfinity(nn.Module):
         # ---- r04 differential reference (PLAN_r04 §3.1) ---------------------
         # M1 only: r05 deleted the logits-side prior, because the P-frame target
         # itself became a residual bit (PLAN_r05 §2).
-        self.wants_refs = bool(residual_input)
+        # r05 needs the previous *code* for the p(d) relabel even without M1, so
+        # building the reference streams is driven by either flag.
+        self.wants_refs = bool(residual_input or residual_bits)
         #: how many reference streams M1 consumes.  3 = [ref_s, ref_l, corr],
         #: 2 = [ref_s, corr], 1 = [ref_s].  The concat is the memory cost
         #: (~590 MB per stream at W=8 / 720p / bf16) and r03 already peaked at
@@ -582,17 +584,29 @@ class TemporalInfinity(nn.Module):
                         ref_s = frame_q.get((k, t_short))
                         if t_long is not None and t_long != t_short:
                             ref_l = frame_q.get((k, t_long))
-                        if k > 0 and same is not None:
-                            # Coarse-layer change built with the *same* resample
-                            # procedure as `same`, so identical codes cancel
-                            # bit for bit (a `short - same - ref_s` difference
-                            # would carry the trilinear round-trip error).
+                        # r05 §4.4: corr uses only the *transmitted* scales,
+                        # k' < min(k, k_tx).  For a tx cell that is its own
+                        # decoded prefix (k' < k); for a suffix cell it is the
+                        # whole tx prefix, so the generated coarser cells never
+                        # feed back into corr (otherwise corr -> 0 by self-copy)
+                        # and the decoder can compute the same value when it gets
+                        # there (no zero placeholders leak into the sum).
+                        k_corr = min(k, self.plan.k_tx)
+                        if k_corr > 0:
                             coarse = codesum_at(
                                 frame_q, self.grid, cell,
-                                ref_frame_cells(self.grid, k - 1, t_short),
+                                ref_frame_cells(self.grid, k_corr - 1, t_short),
                             )
-                            if coarse is not None:
-                                corr = coarse - same
+                            current = (
+                                same
+                                if k_corr == k
+                                else codesum_at(
+                                    frame_q, self.grid, cell,
+                                    tuple((kk, t) for kk in range(k_corr)),
+                                )
+                            )
+                            if coarse is not None and current is not None:
+                                corr = coarse - current
                 inputs[cell] = CellInput(
                     same=same,
                     short=short,
@@ -809,14 +823,23 @@ class TemporalInfinity(nn.Module):
             )
         logits = self._logits(h, text.cond_BD, p_frame)
         if p_frame and self.p_bias is not None:
-            logits = self._apply_p_bias(logits, layout)
+            logits = self._apply_p_bias(logits, layout, cell_inputs)
         return logits, h, layout
 
-    def _apply_p_bias(self, logits: torch.Tensor, layout: VideoLayout) -> torch.Tensor:
-        """r05 per-scale output bias on P cells: ``logit1 += c/2, logit0 -= c/2``.
+    def _apply_p_bias(
+        self, logits: torch.Tensor, layout: VideoLayout, cell_inputs=None
+    ) -> torch.Tensor:
+        """r05: turn the head's ``p(b)`` into ``p(d)``, then add the static table.
 
-        ``c = 0`` is a bit-identical no-op, so a warm start from r03 behaves as
-        r03 until the bias is initialised from the train flip rates.
+        ``d = b XOR b_prev``, so ``p(d=1) = p(b=1)`` when ``b_prev = 0`` and
+        ``p(d=1) = 1 - p(b=1)`` when ``b_prev = 1``; in logit space that is exactly
+        **swapping the two class logits** where ``b_prev = 1`` (parameter-free).
+        Without it the head -- which was trained on absolute bits -- would be read
+        as ``p(d)`` and step 0 would sit near 1 bit/bit instead of r03's 0.70,
+        which a 50-step gate cannot recover from and would misread as failure.
+
+        ``p_bias[k]`` is then added as ``logit1 += c/2, logit0 -= c/2`` (c = 0 at
+        init is a bit-identical no-op).
         """
         from .model import _scatter
 
@@ -829,8 +852,19 @@ class TemporalInfinity(nn.Module):
             chunk = logits[:, sl]
             shape = chunk.shape
             pairs = chunk.reshape(shape[0], shape[1], -1, 2)
+            l0, l1 = pairs[..., 0], pairs[..., 1]
+            flip = None
+            if cell_inputs is not None:
+                item = cell_inputs.get(cell)
+                if item is not None and item.ref_s is not None:
+                    flip = (item.ref_s > 0).flatten(2).transpose(1, 2)  # (B,N,d)
+            if flip is not None:
+                d1 = torch.where(flip, l0, l1)
+                d0 = torch.where(flip, l1, l0)
+            else:
+                d0, d1 = l0, l1
             half = (self.p_bias[k] / 2.0).to(pairs.dtype)
-            out = torch.stack([pairs[..., 0] - half, pairs[..., 1] + half], dim=-1)
+            out = torch.stack([d0 - half, d1 + half], dim=-1)
             updates.append((sl, out.reshape(shape)))
         return _scatter(logits, updates) if updates else logits
 

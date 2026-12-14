@@ -318,3 +318,57 @@ def test_payload_roundtrip_is_bit_exact() -> None:
         b = d if t == 0 else undelta_bits(d, codes.bits_by_cell[(k, t - 1)])
         assert torch.equal(b, codes.bits_by_cell[cell]), f"{cell} did not round-trip"
     assert cursor == sent.numel()
+
+
+def test_p_d_is_p_b_with_the_logits_swapped_where_b_prev_is_one() -> None:
+    """P0-2: d = b XOR b_prev must be a *parameter-free* relabel at step 0.
+
+    With b_prev = 0 the delta head must reproduce the absolute head exactly; with
+    b_prev = 1 it must swap the two class logits (p(d) = 1 - p(b)).  Anything else
+    makes step 0 ~1 bit/bit instead of r03's 0.70 and the 50-step gate unreadable.
+    """
+    _m, grid, plan, temporal, codes, layout = make(frames=3, residual_bits=True)
+    gen = torch.Generator().manual_seed(0)
+    logits = torch.randn(1, layout.num_tokens, 2 * D, generator=gen)
+    inputs = inputs_of(temporal, codes, layout)
+    out = temporal._apply_p_bias(logits, layout, inputs)
+
+    for cell in layout.ranges:
+        k, t = cell
+        if plan.is_i(t):
+            assert torch.equal(out[:, layout.token_slice(cell)], logits[:, layout.token_slice(cell)])
+            continue
+        sl = layout.token_slice(cell)
+        n = grid.scale(k).tokens
+        base = logits[:, sl].reshape(1, n, D, 2)
+        got = out[:, sl].reshape(1, n, D, 2)
+        prev = (inputs[cell].ref_s > 0).flatten(2).transpose(1, 2)   # (1,n,D)
+        want1 = torch.where(prev, base[..., 0], base[..., 1])
+        want0 = torch.where(prev, base[..., 1], base[..., 0])
+        assert torch.allclose(got[..., 1], want1, atol=1e-6), cell
+        assert torch.allclose(got[..., 0], want0, atol=1e-6), cell
+
+
+def test_corr_uses_only_the_transmitted_prefix() -> None:
+    """P0-1: corr must be computable by the decoder at the moment it needs it.
+
+    For a tx cell that is k' < k (its own decoded prefix); for a suffix cell it is
+    the whole tx prefix.  Using k' < k_tx everywhere would mix zero placeholders
+    into a tx cell's sum and desync AC by one bin.
+    """
+    _m, grid, plan, temporal, codes, layout = make(frames=3, residual_input=True)
+    inputs = inputs_of(temporal, codes, layout)
+    # duplicate a frame so corr must be exactly zero at every cell
+    for k in range(grid.num_scales):
+        codes.q_by_cell[(k, 1)] = codes.q_by_cell[(k, 0)].clone()
+    inputs0 = inputs_of(temporal, codes, layout)
+    # only t=1 is a duplicate of its reference frame; t=2 legitimately differs
+    for cell in layout.ranges:
+        k, t = cell
+        if plan.is_i(t) or t != 1:
+            continue
+        k_corr = min(k, plan.k_tx)
+        if k_corr == 0:
+            assert inputs0[cell].corr is None
+            continue
+        assert torch.count_nonzero(inputs0[cell].corr) == 0, f"{cell} corr != 0"
