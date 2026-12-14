@@ -38,6 +38,22 @@ for _site in glob.glob("/gdata1/zhaojy/envs/infinity/venv/lib/*/site-packages"):
             import lpips as _lpips_venv  # noqa: F401
         except Exception:  # pragma: no cover - reported when metrics run
             pass
+        # DISTS_pytorch loads weights from ``sys.prefix/weights.pt``; with the
+        # container's python that is /opt/conda/weights.pt (absent).  The venv
+        # ships the file next to its own prefix -- link it in.
+        try:
+            import shutil as _shutil
+
+            _venv_root = os.path.dirname(os.path.dirname(os.path.dirname(_site)))
+            _src = os.path.join(_venv_root, "weights.pt")
+            _dst = os.path.join(sys.prefix, "weights.pt")
+            if os.path.isfile(_src) and not os.path.exists(_dst):
+                try:
+                    os.symlink(_src, _dst)
+                except OSError:
+                    _shutil.copy2(_src, _dst)
+        except Exception:  # pragma: no cover
+            pass
         break
 
 import torch
