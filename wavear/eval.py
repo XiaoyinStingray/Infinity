@@ -290,6 +290,9 @@ def arch_from_state(state: dict, *, fallback: dict | None = None) -> dict:
         # that stopped the first r03 gate from loading a r02 architecture.
         "residual_input": any(k.startswith("resid_adapter.") for k in keys),
         "residual_bits": "p_bias" in keys,
+        # r05 g_phi is part of the r05 architecture; a milestone without it is an
+        # older one and the swap-only behaviour must not be rebuilt silently
+        "flip_correction": any(k.startswith("flip_correction.") for k in keys),
         "per_token_gate": any(k.endswith(".g_mlp.0.weight") for k in keys),
         # M1's first layer shape encodes how many reference streams it consumed
         "resid_streams": _resid_streams_from_state(state),

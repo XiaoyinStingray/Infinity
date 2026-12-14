@@ -45,7 +45,7 @@ from .ip import IPPlan
 from .layout import VideoLayout, tile_rope_cache
 from .lora import build_lora, lora_enabled
 from .model import AdapterStep, CellInput, assemble_input, run_blocks
-from .prior import ResAdapter
+from .prior import FlipCorrection, ResAdapter
 from .slots import ref_slots
 from .temporal import DenseTemporal, RefRoles, TemporalAdapter
 from .token import ClipCodes, codesum_at, ref_frame_cells, same_frame_cells
@@ -364,8 +364,12 @@ class TemporalInfinity(nn.Module):
         self.residual_bits = bool(residual_bits)
         if residual_bits:
             self.p_bias = nn.Parameter(torch.zeros(grid.num_scales, int(model.d_vae)))
+            # r05 g_phi: the only path with a *direct* gradient to "does this bit
+            # flip"; the swap alone leaves the head learning p(b) again.
+            self.flip_correction = FlipCorrection(dim) if residual_bits else None
         else:
             self.p_bias = None
+            self.flip_correction = None
         #: r04 §3.5: flip reference bits so "the reference may be wrong" is trained
         self.ref_jitter = float(ref_jitter)
         #: r04 monitoring: ||corr|| / ||ref_s|| (one sync per forward, not per cell)
@@ -823,11 +827,11 @@ class TemporalInfinity(nn.Module):
             )
         logits = self._logits(h, text.cond_BD, p_frame)
         if p_frame and self.p_bias is not None:
-            logits = self._apply_p_bias(logits, layout, cell_inputs)
+            logits = self._apply_p_bias(logits, layout, cell_inputs, h)
         return logits, h, layout
 
     def _apply_p_bias(
-        self, logits: torch.Tensor, layout: VideoLayout, cell_inputs=None
+        self, logits: torch.Tensor, layout: VideoLayout, cell_inputs=None, h=None
     ) -> torch.Tensor:
         """r05: turn the head's ``p(b)`` into ``p(d)``, then add the static table.
 
@@ -858,13 +862,30 @@ class TemporalInfinity(nn.Module):
                 item = cell_inputs.get(cell)
                 if item is not None and item.ref_s is not None:
                     flip = (item.ref_s > 0).flatten(2).transpose(1, 2)  # (B,N,d)
-            if flip is not None:
-                d1 = torch.where(flip, l0, l1)
-                d0 = torch.where(flip, l1, l0)
-            else:
-                d0, d1 = l0, l1
-            half = (self.p_bias[k] / 2.0).to(pairs.dtype)
-            out = torch.stack([d0 - half, d1 + half], dim=-1)
+            if flip is None:
+                # silent fallback would read the head as p(b) and quietly undo
+                # r05 (PLAN_r05 P2).  A P cell always has a previous code.
+                raise RuntimeError(
+                    f"{cell}: residual_bits needs b_prev (cell_inputs/ref_s); "
+                    "got none -- the caller dropped the reference streams"
+                )
+            d1 = torch.where(flip, l0, l1)
+            d0 = torch.where(flip, l1, l0)
+            offset = self.p_bias[k].to(pairs.dtype) / 2.0          # (d_bits,)
+            if self.flip_correction is not None:
+                # g_phi(h_cell, embed(ref_s)) -> (B, N, 1), broadcast over bits
+                if h is None:
+                    raise RuntimeError("flip_correction needs the hidden state `h`")
+                h_cell = h[:, sl]
+                item = cell_inputs[cell] if cell_inputs is not None else None
+                ref = (
+                    self.embed(item.ref_s).to(h_cell.dtype)
+                    if item is not None and item.ref_s is not None
+                    else torch.zeros_like(h_cell)
+                )
+                g = self.flip_correction(h_cell.to(h_cell.dtype), ref)
+                offset = offset + (g.to(pairs.dtype) / 2.0)
+            out = torch.stack([d0 - offset, d1 + offset], dim=-1)
             updates.append((sl, out.reshape(shape)))
         return _scatter(logits, updates) if updates else logits
 

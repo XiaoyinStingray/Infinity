@@ -78,3 +78,47 @@ class ResAdapter(nn.Module):
 
     def extra_repr(self) -> str:
         return f"dim={self.dim}, hidden={self.hidden}, streams={self.streams}"
+
+
+class FlipCorrection(nn.Module):
+    """r05 ``g_phi``: the *content-dependent* flip log-odds correction.
+
+    The parameter-free swap in ``TemporalInfinity._apply_p_bias`` makes
+    ``p(d) = p(b XOR b_prev)`` exactly, which is well calibrated but also means
+    ``CE(d) = -log p(b)`` pointwise: the head's gradient there is identical to
+    r03's, so it learns nothing about *whether a bit flips*.  This module is the
+    only path with a direct gradient to that question: it reads the cell's hidden
+    (which carries ``ref_s``/``corr`` through M1) plus the reference embedding and
+    outputs one log-odds offset per token.
+
+    Last layer zero-initialised, so step 0 is bit-identical to the swap alone
+    (I1) and the correction opens up within a few steps instead of waiting for a
+    gradient to crawl through 32 frozen blocks.
+    """
+
+    def __init__(self, dim: int, hidden: int | None = None) -> None:
+        super().__init__()
+        if dim < 1:
+            raise ValueError(f"dim must be >= 1, got {dim}")
+        self.dim = dim
+        self.hidden = int(hidden or max(dim // 4, 8))
+        self.fc1 = nn.Linear(2 * dim, self.hidden)
+        self.fc2 = nn.Linear(self.hidden, 1)
+        nn.init.zeros_(self.fc2.weight)
+        nn.init.zeros_(self.fc2.bias)
+        self.last_absmean: float = 0.0
+
+    def forward(self, hidden: torch.Tensor, ref: torch.Tensor) -> torch.Tensor:
+        """``(B, N, C)`` hidden + ``(B, N, C)`` reference -> ``(B, N, 1)``."""
+        if hidden.shape != ref.shape:
+            raise ValueError(
+                f"hidden {tuple(hidden.shape)} vs ref {tuple(ref.shape)}"
+            )
+        out = self.fc2(F.gelu(self.fc1(torch.cat([hidden, ref], dim=-1))))
+        if self.training:
+            with torch.no_grad():
+                self.last_absmean = float(out.detach().abs().mean())
+        return out
+
+    def extra_repr(self) -> str:
+        return f"dim={self.dim}, hidden={self.hidden}"

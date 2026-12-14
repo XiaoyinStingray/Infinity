@@ -190,27 +190,35 @@ def test_rec_loss_uses_xor() -> None:
 # ----------------------------------------------------------------------
 # G5 / §4.2: the head bias is a per-scale no-op at zero and P-only
 # ----------------------------------------------------------------------
-def test_head_bias_starts_at_zero_and_is_a_no_op() -> None:
-    _m, grid, plan, temporal, _c, layout = make(frames=3, residual_bits=True)
+def test_g_and_bias_are_zero_at_init_so_only_the_swap_moves() -> None:
+    """I1: with g=0 (zero-init) and c=0 the output is the pure p(d) relabel."""
+    _m, grid, plan, temporal, codes, layout = make(frames=3, residual_bits=True)
     with torch.no_grad():
         assert torch.count_nonzero(temporal.p_bias) == 0
+        assert torch.count_nonzero(temporal.flip_correction.fc2.weight) == 0
     logits = torch.zeros(1, layout.num_tokens, 2 * D)
-    assert torch.equal(temporal._apply_p_bias(logits, layout), logits)
+    h = torch.zeros(1, layout.num_tokens, 8)
+    out = temporal._apply_p_bias(logits, layout, inputs_of(temporal, codes, layout), h)
+    # zeros are symmetric, so the relabel is a no-op on them
+    assert torch.equal(out, logits)
 
 
 def test_head_bias_shifts_p_cells_only() -> None:
-    _m, grid, plan, temporal, _c, layout = make(frames=3, residual_bits=True)
+    _m, grid, plan, temporal, codes, layout = make(frames=3, residual_bits=True)
     with torch.no_grad():
         temporal.p_bias.fill_(2.0)
     logits = torch.zeros(1, layout.num_tokens, 2 * D)
-    out = temporal._apply_p_bias(logits, layout)
+    h = torch.zeros(1, layout.num_tokens, 8)
+    inputs = inputs_of(temporal, codes, layout)
+    out = temporal._apply_p_bias(logits, layout, inputs, h)
     for cell in layout.ranges:
         sl = layout.token_slice(cell)
         if plan.is_i(cell[1]):
             assert torch.equal(out[:, sl], logits[:, sl]), f"{cell} must not move"
         else:
             pairs = out[:, sl].reshape(1, -1, D, 2)
-            assert torch.allclose(pairs[..., 1], torch.ones_like(pairs[..., 1]))
+            gap = pairs[..., 1] - pairs[..., 0]
+            assert torch.allclose(gap, torch.full_like(gap, 2.0), atol=1e-6)
 
 
 # ----------------------------------------------------------------------
@@ -331,7 +339,8 @@ def test_p_d_is_p_b_with_the_logits_swapped_where_b_prev_is_one() -> None:
     gen = torch.Generator().manual_seed(0)
     logits = torch.randn(1, layout.num_tokens, 2 * D, generator=gen)
     inputs = inputs_of(temporal, codes, layout)
-    out = temporal._apply_p_bias(logits, layout, inputs)
+    h = torch.zeros(1, layout.num_tokens, 8)
+    out = temporal._apply_p_bias(logits, layout, inputs, h)
 
     for cell in layout.ranges:
         k, t = cell
@@ -357,7 +366,6 @@ def test_corr_uses_only_the_transmitted_prefix() -> None:
     into a tx cell's sum and desync AC by one bin.
     """
     _m, grid, plan, temporal, codes, layout = make(frames=3, residual_input=True)
-    inputs = inputs_of(temporal, codes, layout)
     # duplicate a frame so corr must be exactly zero at every cell
     for k in range(grid.num_scales):
         codes.q_by_cell[(k, 1)] = codes.q_by_cell[(k, 0)].clone()
@@ -372,3 +380,34 @@ def test_corr_uses_only_the_transmitted_prefix() -> None:
             assert inputs0[cell].corr is None
             continue
         assert torch.count_nonzero(inputs0[cell].corr) == 0, f"{cell} corr != 0"
+
+
+def test_flip_correction_is_wired_and_gets_a_direct_gradient() -> None:
+    """g_phi is the only path whose gradient is about *flipping*, not about p(b)."""
+    _m, grid, plan, temporal, codes, layout = make(frames=3, residual_bits=True)
+    logits = torch.zeros(1, layout.num_tokens, 2 * D)
+    h = torch.randn(1, layout.num_tokens, 8, requires_grad=False)
+    inputs = inputs_of(temporal, codes, layout)
+    out = temporal._apply_p_bias(logits, layout, inputs, h)
+    out[:, :, 1::2].sum().backward()   # summing both classes cancels g exactly
+    # zero-init last layer: it is the layer that moves first (dL/dW2 = g_out * in),
+    # and fc1 follows on the next step -- exactly the ResAdapter contract.
+    assert float(temporal.flip_correction.fc2.weight.grad.abs().sum()) > 0
+    with torch.no_grad():
+        temporal.flip_correction.fc2.weight.normal_(std=0.1)
+    temporal.flip_correction.fc1.weight.grad = None
+    temporal._apply_p_bias(logits, layout, inputs, h)[:, :, 1::2].sum().backward()
+    assert float(temporal.flip_correction.fc1.weight.grad.abs().sum()) > 0
+    with torch.no_grad():
+        temporal.flip_correction.fc2.weight.normal_(std=0.1)
+    out2 = temporal._apply_p_bias(logits, layout, inputs, h)
+    assert not torch.equal(out2, out), "a non-zero g_phi must change the log-odds"
+
+
+def test_apply_p_bias_refuses_to_silently_fall_back_to_p_b() -> None:
+    """P2: a P cell without b_prev must raise, not quietly undo r05."""
+    _m, grid, plan, temporal, _c, layout = make(frames=3, residual_bits=True)
+    logits = torch.zeros(1, layout.num_tokens, 2 * D)
+    h = torch.zeros(1, layout.num_tokens, 8)
+    with pytest.raises(RuntimeError):
+        temporal._apply_p_bias(logits, layout, None, h)
