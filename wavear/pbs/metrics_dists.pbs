@@ -1,0 +1,11 @@
+#!/bin/bash
+#PBS -N mdists
+#PBS -o /gdata1/zhaojy/exp/ProjectInfinity/logs/mdists.${PBS_JOBID}.out
+#PBS -e /gdata1/zhaojy/exp/ProjectInfinity/logs/mdists.${PBS_JOBID}.err
+#PBS -l nodes=1:gpus=1:Q
+#PBS -l walltime=00:40:00
+cd $PBS_O_WORKDIR
+startdocker -P /ghome/zhaojy -D /gdata1/zhaojy/ \
+  -u "--shm-size 16G -e HOME=/gdata1/zhaojy -e USER=zhaojy -e LOGNAME=zhaojy" \
+  -c "bash /ghome/zhaojy/tasks/Infinity/wavear/pbs/metrics_all_dists.sh" \
+  bit:5000/xiongzw_py310_torch26
