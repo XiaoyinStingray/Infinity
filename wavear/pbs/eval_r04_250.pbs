@@ -1,0 +1,15 @@
+#!/bin/bash
+# r04 milestone eval (STEP from the queue): HoneyBee + Beauty + Bosphorus, k8/k10,
+# T=17, bitstream.  Runs inside the r04 clone (M1/M2 live there) and on a node that
+# is not the trainer.  CPU decode -> the 7.47 GiB decoder buffer stays in RAM.
+#PBS -N r04eval
+#PBS -o /gdata1/zhaojy/exp/ProjectInfinity/logs/r04eval.${PBS_JOBID}.out
+#PBS -e /gdata1/zhaojy/exp/ProjectInfinity/logs/r04eval.${PBS_JOBID}.err
+#PBS -l nodes=1:gpus=1:q
+#PBS -l walltime=03:00:00
+cd $PBS_O_WORKDIR
+ulimit -c 0 2>/dev/null || true
+startdocker -P /ghome/zhaojy -D /gdata1/zhaojy/ \
+  -u "--shm-size 32G -e HOME=/gdata1/zhaojy -e USER=zhaojy -e LOGNAME=zhaojy" \
+  -c "env REPO=/ghome/zhaojy/tasks/Infinity-r04 STEP=${STEP:-250} bash /ghome/zhaojy/tasks/Infinity-r04/wavear/pbs/eval_r04_gate.sh" \
+  bit:5000/xiongzw_py310_torch26
