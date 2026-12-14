@@ -103,7 +103,7 @@ def grid_from_cells(cells: dict) -> Grid:
 def build_probe(grid: Grid, plan: IPPlan, d_vae: int, device: str) -> TemporalInfinity:
     return TemporalInfinity(
         ProbeModel(d_vae), grid=grid, plan=plan, adapter_layers=(0,),
-        residual_input=True, resid_prior=True,
+        residual_input=True,
     ).eval().to(device)
 
 

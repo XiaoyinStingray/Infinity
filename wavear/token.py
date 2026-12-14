@@ -197,6 +197,30 @@ def ref_frame_cells(grid: Grid, k: int, t_ref: int) -> tuple[Cell, ...]:
     return tuple((k2, t_ref) for k2 in range(k + 1))
 
 
+def delta_bits(bits: torch.Tensor, prev: torch.Tensor) -> torch.Tensor:
+    """r05: ``d = b XOR b_prev`` in float 0/1 space.
+
+    ``bits`` / ``prev`` are ``(B, N, d_bits)`` float 0/1 (INTERFACES §2).  The
+    stream carries ``d``; ``prev`` must be the *same* tensor the decoder will
+    have (tx = decoded truth, suffix = generated), so callers pass it explicitly
+    instead of re-deriving it from a different dict (PLAN_r05 I6).
+    """
+    if bits.shape != prev.shape:
+        raise ValueError(
+            f"delta_bits: bits {tuple(bits.shape)} vs prev {tuple(prev.shape)}"
+        )
+    return (bits != prev).to(bits.dtype)
+
+
+def undelta_bits(delta: torch.Tensor, prev: torch.Tensor) -> torch.Tensor:
+    """r05: ``b = b_prev XOR d`` -- bit-exact inverse of :func:`delta_bits`."""
+    if delta.shape != prev.shape:
+        raise ValueError(
+            f"undelta_bits: d {tuple(delta.shape)} vs prev {tuple(prev.shape)}"
+        )
+    return (delta != prev).to(delta.dtype)
+
+
 def bits_to_codes(
     quantizer,
     bits: torch.Tensor,

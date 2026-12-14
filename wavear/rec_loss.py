@@ -63,11 +63,19 @@ def st_codes_from_logits(
     logits: torch.Tensor,
     height: int,
     width: int,
+    *,
+    b_prev: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Codes for one cell: hard forward, soft backward (``(B, dim, h, w)``).
 
     ``lfq`` may be the VAE's ``MultiScaleBSQ`` wrapper; the bit helpers live on
     its inner ``.lfq`` (same resolution as ``wavear.token.bits_to_codes``).
+
+    ``b_prev`` (r05): the logits predict ``p(d)``, so the codes must be built
+    from ``b = b_prev XOR d``, not from ``p`` directly.  Hard: ``b_prev != d_hat``;
+    soft (straight-through): ``p_b = b_prev(1-p) + (1-b_prev)p``.  Dropping this
+    keeps training "healthy" while optimising the wrong reconstruction target
+    (PLAN_r05 §4.2.1 / G7).
     """
     lfq = getattr(lfq, "lfq", lfq)
     batch, tokens, twice = logits.shape
@@ -76,11 +84,23 @@ def st_codes_from_logits(
     p1 = probs[..., 1]
     scale = float(getattr(lfq, "codebook_scale", 1.0))
 
+    if b_prev is None:
+        soft_bits = p1
+        hard_bits = (p1 > 0.5).to(torch.float32)
+    else:
+        prev = b_prev.to(p1.dtype)
+        if prev.shape != p1.shape:
+            raise ValueError(
+                f"b_prev shape {tuple(prev.shape)} != p1 {tuple(p1.shape)}"
+            )
+        soft_bits = prev * (1.0 - p1) + (1.0 - prev) * p1
+        hard_bits = (prev != (p1 > 0.5).to(p1.dtype)).to(torch.float32)
+
     soft = _codes_from_bit_values(
-        lfq, (2.0 * p1 - 1.0) * scale, height, width, normalize=False
+        lfq, (2.0 * soft_bits - 1.0) * scale, height, width, normalize=False
     )
     with torch.no_grad():
-        bits = (p1 > 0.5).to(torch.float32)
+        bits = hard_bits
         # exactly what the decoder gets (INTERFACES §2: bits -> q)
         hard = lfq.indices_to_codes(
             bits.reshape(batch, 1, height, width, depth), label_type="bit_label"
@@ -101,17 +121,30 @@ def suffix_cells(
 
 
 def codes_from_logits(
-    lfq, logits: torch.Tensor, layout, cells: Iterable[Cell]
+    lfq,
+    logits: torch.Tensor,
+    layout,
+    cells: Iterable[Cell],
+    *,
+    b_prev: Mapping[Cell, torch.Tensor] | None = None,
 ) -> dict[Cell, torch.Tensor]:
-    """Per-cell ST codes for ``cells`` (slices, no extra forward)."""
+    """Per-cell ST codes for ``cells`` (slices, no extra forward).
+
+    ``b_prev`` (r05) supplies the previous frame's absolute bits per cell so the
+    straight-through can go through XOR; ``None`` reproduces the r03 behaviour.
+    """
     out: dict[Cell, torch.Tensor] = {}
     for cell in cells:
         scale = layout.grid.scale(cell[0])
+        prev = None if b_prev is None else b_prev.get(cell)
+        if b_prev is not None and prev is None:
+            raise KeyError(f"codes_from_logits: no b_prev for {cell}")
         out[cell] = st_codes_from_logits(
             lfq,
             logits[:, layout.token_slice(cell)],
             scale.height,
             scale.width,
+            b_prev=prev,
         )
     return out
 

@@ -45,7 +45,7 @@ from .ip import IPPlan
 from .layout import VideoLayout, tile_rope_cache
 from .lora import build_lora, lora_enabled
 from .model import AdapterStep, CellInput, assemble_input, run_blocks
-from .prior import PriorConfig, ResAdapter, ResidPrior
+from .prior import ResAdapter
 from .slots import ref_slots
 from .temporal import DenseTemporal, RefRoles, TemporalAdapter
 from .token import ClipCodes, codesum_at, ref_frame_cells, same_frame_cells
@@ -256,9 +256,7 @@ class TemporalInfinity(nn.Module):
         input_adapter_hidden: int | None = None,
         p_head: bool = False,
         residual_input: bool = False,
-        resid_prior: bool = False,
-        prior_suffix: bool = True,
-        prior_clip: float = 5.0,
+        residual_bits: bool = False,
         per_token_gate: bool = False,
         ref_jitter: float = 0.0,
         resid_hidden: int | None = None,
@@ -343,10 +341,10 @@ class TemporalInfinity(nn.Module):
         else:
             self.lora = nn.ModuleDict()
 
-        # ---- r04 differential reference (PLAN_r04 §3.1 / §3.2) --------------
-        # Both are P-only and both are *absent* when the flags are off, so an
-        # r03 milestone loads and runs with no extra key and no extra math (I1).
-        self.wants_refs = bool(residual_input or resid_prior)
+        # ---- r04 differential reference (PLAN_r04 §3.1) ---------------------
+        # M1 only: r05 deleted the logits-side prior, because the P-frame target
+        # itself became a residual bit (PLAN_r05 §2).
+        self.wants_refs = bool(residual_input)
         #: how many reference streams M1 consumes.  3 = [ref_s, ref_l, corr],
         #: 2 = [ref_s, corr], 1 = [ref_s].  The concat is the memory cost
         #: (~590 MB per stream at W=8 / 720p / bf16) and r03 already peaked at
@@ -356,18 +354,16 @@ class TemporalInfinity(nn.Module):
             self.resid_adapter = ResAdapter(dim, resid_hidden, streams=self.resid_streams)
         else:
             self.resid_adapter = None
-        if resid_prior:
-            d_bits = int(model.d_vae)
-            self.resid_prior = ResidPrior(
-                PriorConfig(
-                    num_scales=grid.num_scales,
-                    d_bits=d_bits,
-                    clip=float(prior_clip),
-                    use_suffix=bool(prior_suffix),
-                )
-            )
+        # r05: no logits-side prior at all.  The only extra parameter is a
+        # per-scale *output bias* -- the static entropy table a real codec always
+        # has: logit1 += c/2, logit0 -= c/2 with c = logit(p_flip) from the train
+        # split.  Not a gate: no content dependence, no threshold, trainable.
+        # c = 0 (the default) is a bit-identical no-op (I1).
+        self.residual_bits = bool(residual_bits)
+        if residual_bits:
+            self.p_bias = nn.Parameter(torch.zeros(grid.num_scales, int(model.d_vae)))
         else:
-            self.resid_prior = None
+            self.p_bias = None
         #: r04 §3.5: flip reference bits so "the reference may be wrong" is trained
         self.ref_jitter = float(ref_jitter)
         #: r04 monitoring: ||corr|| / ||ref_s|| (one sync per forward, not per cell)
@@ -497,6 +493,45 @@ class TemporalInfinity(nn.Module):
     # ------------------------------------------------------------------
     # inputs
     # ------------------------------------------------------------------
+    def make_ref_flip(self, q: dict[Cell, torch.Tensor]) -> dict[Cell, torch.Tensor]:
+        """r05 §4.3: the single jitter sample, shared by the input *and* the target.
+
+        Returns ``{cell: bool mask}`` with ``True`` = this channel (bit) is
+        flipped.  The same mask is applied to codes for ``ref_s/ref_l/corr`` and
+        to bits for ``d = b XOR r``, which is what keeps the training target and
+        the decoder's ``b_prev`` the same tensor semantics (I6).
+        """
+        if self.ref_jitter <= 0:
+            return {}
+        return {
+            cell: torch.rand(value.shape, device=value.device) < self.ref_jitter
+            for cell, value in q.items()
+        }
+
+    @staticmethod
+    def _apply_flip(
+        q: dict[Cell, torch.Tensor], flip: dict[Cell, torch.Tensor] | None
+    ) -> dict[Cell, torch.Tensor]:
+        if not flip:
+            return q
+        out: dict[Cell, torch.Tensor] = {}
+        for cell, value in q.items():
+            mask = flip.get(cell)
+            out[cell] = value if mask is None else torch.where(mask, -value, value)
+        return out
+
+    @staticmethod
+    def prev_bits(bits_by_cell: dict[Cell, torch.Tensor], cell: Cell) -> torch.Tensor:
+        """r05: ``b_prev`` for ``cell = (k, t)`` is ``bits[(k, t-1)]``.
+
+        Never falls back to zeros: a missing previous cell means the caller broke
+        the clip invariant, and a silent zero would corrupt every ``d`` (G2).
+        """
+        key = (cell[0], cell[1] - 1)
+        if key not in bits_by_cell:
+            raise KeyError(f"no b_prev for {cell}: {key} is not in bits_by_cell")
+        return bits_by_cell[key]
+
     def cell_inputs(
         self,
         codes: ClipCodes,
@@ -504,6 +539,8 @@ class TemporalInfinity(nn.Module):
         batch: int,
         dtype,
         device,
+        *,
+        ref_flip: dict[Cell, torch.Tensor] | None = None,
     ) -> dict[Cell, CellInput]:
         q = codes.q_by_cell
         # r04 §3.5: a reference is the *decoder's own* previous output at
@@ -511,7 +548,7 @@ class TemporalInfinity(nn.Module):
         # that channel of q (BSQ: bit <-> sign), so no quantizer is needed here.
         # Only reference frames are jittered; a cell's own frame is either
         # transmitted (exact) or being predicted (must not be perturbed).
-        q_jit = self._jitter_refs(q) if self.ref_jitter > 0 and self.training else q
+        q_jit = self._apply_flip(q, ref_flip)
         inputs: dict[Cell, CellInput] = {}
         for t in layout.frames:
             frame_q = (
@@ -586,13 +623,6 @@ class TemporalInfinity(nn.Module):
         }
 
 
-    def _jitter_refs(self, q: dict[Cell, torch.Tensor]) -> dict[Cell, torch.Tensor]:
-        """``q`` with each channel negated with probability ``ref_jitter``."""
-        out: dict[Cell, torch.Tensor] = {}
-        for cell, value in q.items():
-            mask = torch.rand_like(value) < self.ref_jitter
-            out[cell] = torch.where(mask, -value, value)
-        return out
 
 
     # ------------------------------------------------------------------
@@ -660,6 +690,7 @@ class TemporalInfinity(nn.Module):
         cache: dict | None = None,
         prefix: tuple[int, ...] | None = None,
         per_frame: bool | None = None,
+        ref_flip: dict[Cell, torch.Tensor] | None = None,
     ):
         """Run one window (training) in a single sequence.
 
@@ -678,10 +709,12 @@ class TemporalInfinity(nn.Module):
         if per_frame is None:
             per_frame = self.per_frame
         if per_frame:
-            return self._forward_per_frame(codes, text, layout, cache)
+            return self._forward_per_frame(codes, text, layout, cache, ref_flip=ref_flip)
         batch = next(iter(codes.q_by_cell.values())).shape[0]
         dtype = next(iter(codes.q_by_cell.values())).dtype
-        inputs = self.cell_inputs(codes, layout, batch, dtype, "cuda")
+        inputs = self.cell_inputs(
+            codes, layout, batch, dtype, "cuda", ref_flip=ref_flip
+        )
         x = assemble_input(
             layout, self.dense, inputs, embed=self.embed, sos=text.sos
         )
@@ -775,11 +808,31 @@ class TemporalInfinity(nn.Module):
                 flush=True,
             )
         logits = self._logits(h, text.cond_BD, p_frame)
-        if p_frame and self.resid_prior is not None and cell_inputs is not None:
-            logits = self.resid_prior.apply_logits(
-                logits, layout, self.plan, cell_inputs
-            )
+        if p_frame and self.p_bias is not None:
+            logits = self._apply_p_bias(logits, layout)
         return logits, h, layout
+
+    def _apply_p_bias(self, logits: torch.Tensor, layout: VideoLayout) -> torch.Tensor:
+        """r05 per-scale output bias on P cells: ``logit1 += c/2, logit0 -= c/2``.
+
+        ``c = 0`` is a bit-identical no-op, so a warm start from r03 behaves as
+        r03 until the bias is initialised from the train flip rates.
+        """
+        from .model import _scatter
+
+        updates: list[tuple[slice, torch.Tensor]] = []
+        for cell in layout.ranges:
+            k, t = cell
+            if self.plan.is_i(t):
+                continue
+            sl = layout.token_slice(cell)
+            chunk = logits[:, sl]
+            shape = chunk.shape
+            pairs = chunk.reshape(shape[0], shape[1], -1, 2)
+            half = (self.p_bias[k] / 2.0).to(pairs.dtype)
+            out = torch.stack([pairs[..., 0] - half, pairs[..., 1] + half], dim=-1)
+            updates.append((sl, out.reshape(shape)))
+        return _scatter(logits, updates) if updates else logits
 
     def _apply_resid_adapter(
         self, x: torch.Tensor, layout: VideoLayout, cell_inputs: dict[Cell, CellInput]
@@ -884,7 +937,7 @@ class TemporalInfinity(nn.Module):
                         need.add(slot.cell)
         return tuple(sorted(need))
 
-    def _forward_per_frame(self, codes: ClipCodes, text: TextCtx, layout, cache):
+    def _forward_per_frame(self, codes: ClipCodes, text: TextCtx, layout, cache, ref_flip=None):
         """Run the window frame by frame, keeping the chain rule across frames.
 
         A fused W-frame window is one 87k-token sequence; torch's uncompiled
@@ -909,7 +962,9 @@ class TemporalInfinity(nn.Module):
             frame_layout = VideoLayout.build(self.grid, self.plan, (t,))
             batch = next(iter(codes.q_by_cell.values())).shape[0]
             dtype = codes.q_by_cell[(0, t)].dtype
-            frame_inputs = self.cell_inputs(codes, frame_layout, batch, dtype, "cuda")
+            frame_inputs = self.cell_inputs(
+                codes, frame_layout, batch, dtype, "cuda", ref_flip=ref_flip
+            )
             x = assemble_input(
                 frame_layout,
                 self.dense,
@@ -1323,7 +1378,7 @@ def new_parameter_state(module) -> dict:
         "input_adapter", "p_head", "lora",
         # r04 differential reference (s0/a/b live here, not only in calib.json:
         # "stream + ckpt" must stay sufficient -- PLAN_r04 I4)
-        "resid_adapter", "resid_prior",
+        "resid_adapter", "p_bias",
     ):
         sub = getattr(module, name, None)
         if sub is None:
@@ -1382,7 +1437,7 @@ def checkpoint_step(path: str) -> int | None:
 
 
 def load_warm_start(
-    module, path: str, *, allow_new_prefixes: tuple[str, ...] = ("resid_adapter.", "resid_prior.")
+    module, path: str, *, allow_new_prefixes: tuple[str, ...] = ("resid_adapter.", "p_bias")
 ) -> dict:
     """Load an *earlier* milestone that predates the r04 modules (warm start).
 

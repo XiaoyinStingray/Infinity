@@ -41,6 +41,10 @@ FLAG_HAS_I_MASK = 1 << 3
 FLAG_ENTROPY_AC = 1 << 4
 #: which AC implementation produced it (same math, different byte layout)
 FLAG_AC_PYTHON = 1 << 5
+#: r05: the payload stores residual bits ``d = b XOR b_prev`` on P frames; the
+#: decoder reconstructs ``b`` before anything else looks at it.  Memory-side
+#: ``ClipCodes.bits/q`` stay absolute, so every downstream tool is unaffected.
+FLAG_RESIDUAL_BITS = 1 << 6
 
 MASK_IDS = ("a2", "ben")
 GEN_MODES = ("argmax",)
@@ -67,6 +71,7 @@ class Header:
     caption: bool = False
     entropy_ac: bool = False
     ac_python: bool = False
+    residual_bits: bool = False
     i_flags: tuple[bool, ...] = ()
 
     def __post_init__(self) -> None:
@@ -150,6 +155,8 @@ class Header:
             flags |= FLAG_ENTROPY_AC
         if self.ac_python:
             flags |= FLAG_AC_PYTHON
+        if self.residual_bits:
+            flags |= FLAG_RESIDUAL_BITS
 
         head = struct.pack(
             _HEADER_FMT,
@@ -218,6 +225,7 @@ class Header:
             caption=bool(flags & FLAG_CAPTION),
             entropy_ac=bool(flags & FLAG_ENTROPY_AC),
             ac_python=bool(flags & FLAG_AC_PYTHON),
+            residual_bits=bool(flags & FLAG_RESIDUAL_BITS),
             i_flags=i_flags,
         )
         return header, _HEADER_SIZE + i_count

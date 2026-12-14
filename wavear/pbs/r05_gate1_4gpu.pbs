@@ -1,0 +1,22 @@
+#!/bin/bash
+# r05 Gate 1 on FOUR cards: 2 optimizer steps with DDP, then stop.  The 4:Q run
+# must not be submitted before this passes (owner 2026-12-14: "4:Q debug first").
+#
+# It catches what the 1-card trend check cannot:
+#   * DDP with the P-only p_bias (find_unused_parameters + the bias broadcast)
+#   * 4 ranks each drawing their own static window and their own clip
+#   * the --resume path with NPROC=4
+#PBS -N wavear720r05_g1
+#PBS -o /gdata1/zhaojy/exp/ProjectInfinity/logs/wavear720r05_g1.${PBS_JOBID}.out
+#PBS -e /gdata1/zhaojy/exp/ProjectInfinity/logs/wavear720r05_g1.${PBS_JOBID}.err
+#PBS -l nodes=1:gpus=4:Q
+#PBS -l walltime=02:00:00
+#PBS -r y
+
+cd $PBS_O_WORKDIR
+ulimit -c 0 2>/dev/null || true
+
+startdocker -P /ghome/zhaojy -D /gdata1/zhaojy/ \
+  -u "--shm-size 64G -e HOME=/gdata1/zhaojy -e TORCH_EXTENSIONS_DIR=/gdata1/zhaojy/.cache/torch_extensions -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True -e USER=zhaojy -e LOGNAME=zhaojy" \
+  -c "env NPROC=4 FRAMES=17 STEPS=2 MILESTONES=999999 RUN=r01_g1 VAL_EVERY=0 MAX_MINUTES=90 WARM_START=/gdata1/zhaojy/exp/ProjectInfinity/ar/v1_720p_r05/r01/ckpt_step50.pth TOKENIZER_SHA=9d82e6f343911a3dc7d820e3f54317eb5ed9fecf351a359a5b7e64a26ec62c52 bash /ghome/zhaojy/tasks/Infinity/wavear/pbs/run_r05.sh" \
+  bit:5000/xiongzw_py310_torch26

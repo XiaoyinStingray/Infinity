@@ -67,7 +67,6 @@ class TrainConfig:
     lambda_rec: float = 0.0  # code-sum distortion (PLAN_r03 §4.2)
     lambda_temporal: float = 0.0  # flicker term (PLAN_r03 §4.3)
     lambda_ramp: int = 0  # ramp both lambdas 0 -> target over this many steps
-    lambda_calibrate: bool = False  # step-0 gradient-norm calibration (PLAN §4.4)
     warmup: int = 0
     cosine: bool = True
     lr_input: float = 0.0  # input adapter / P head copy; 0 -> use lr
@@ -78,13 +77,11 @@ class TrainConfig:
 
     # ---- r04 differential reference (PLAN_r04 §3.1/§3.2) -------------------
     residual_input: bool = False  # M1: hidden-side ResAdapter on P cells
-    resid_prior: bool = False  # M2: logits-side calibrated copy prior
-    prior_suffix: bool = True  # M2 also steers the generated cells (argmax)
-    prior_clip: float = 5.0  # |delta| cap -> p <= 0.99995
+    residual_bits: bool = False  # r05: predict d = b XOR b_prev on P frames
+    static_win: float = 0.0  # r05 §4.5: fraction of windows tiled to a static clip
     per_token_gate: bool = False  # M3: per-token gate on the additive adapter
     ref_jitter: float = 0.0  # §3.5: flip reference bits with this probability
     lr_resid: float = 0.0  # ResAdapter; 0 -> use lr
-    prior_lr: float = 0.0  # s0/a/b; 0 -> frozen (calibrated, not learned)
 
     def __post_init__(self) -> None:
         if self.steps < 1:
@@ -353,9 +350,6 @@ def r04_stats(module, logits, *, bits_by_cell, layout, plan, k_tx) -> dict:
         for k, (total, count) in sorted(per_k.items()):
             out[f"acc_copy_k{k}"] = total / max(count, 1)
         out.update(getattr(core, "last_ref_stats", {}) or {})
-        prior = getattr(core, "resid_prior", None)
-        if prior is not None and prior.last:
-            out.update(prior.last)
         gates = [
             adapter.last_g
             for adapter in getattr(core, "adapters", {}).values()
@@ -413,7 +407,7 @@ NEW_PARAM_OWNERS = (
     # r03 tokenizer-interface modules (PLAN_r03 §2.2-§2.4)
     "input_adapter", "p_head", "lora",
     # r04 differential reference (PLAN_r04 §3.1/§3.2)
-    "resid_adapter", "resid_prior",
+    "resid_adapter", "p_bias",
 )
 
 
@@ -528,9 +522,9 @@ def build_param_groups(module, cfg: TrainConfig) -> list[dict]:
             lr = lr_lora
         elif name == "resid_adapter":
             lr = lr_resid
-        elif name == "resid_prior":
-            # s0/a/b are *calibrated*; frozen unless prior_lr > 0 (PLAN_r04 §5)
-            lr = cfg.prior_lr or cfg.lr
+        elif name == "p_bias":
+            # r05 §4.2: the static entropy table moves with the head
+            lr = lr_input
         else:
             lr = cfg.lr
         params = [sub] if isinstance(sub, torch.nn.Parameter) else list(sub.parameters())
@@ -741,6 +735,7 @@ def run(
         data_started = time.time()
         step_codes = codes() if callable(codes) else codes
         data_s = time.time() - data_started
+        static_win = int(getattr(codes, "static_win", 0))
         _mem("encoded", step)
 
         # I-frame contribution: it lives outside the P-only window, and the
@@ -769,6 +764,12 @@ def run(
 
         window = sample_window(plan, cfg, generator)
         k_tx = sample_k_tx(cfg, generator, progress=step / max(cfg.steps, 1))
+        # r05 §4.3: ONE jitter sample per step, shared by the input references and
+        # the training target.  Sampling twice would make d inconsistent with
+        # what the decoder's b_prev will be (I6).
+        step_flip = None
+        if cfg.residual_bits and cfg.ref_jitter > 0 and core_module(module).training:
+            step_flip = core_module(module).make_ref_flip(step_codes.q_by_cell)
 
         prefix = tuple(range(0, window[0])) if window[0] > 0 else ()
         fwd_started = time.time()
@@ -786,12 +787,29 @@ def run(
                     step_codes, step_text, window=window, prefix=prefix
                 )
             else:
+                _extra = {} if step_flip is None else {"ref_flip": step_flip}
                 logits, _hidden, layout = module.forward_window(
-                    step_codes, step_text, frames=window, prefix=prefix
+                    step_codes, step_text, frames=window, prefix=prefix, **_extra
                 )
         fwd_s = time.time() - fwd_started
         _mem("forward", step)
-        bits = gather_targets(step_codes.bits_by_cell, cells_of(layout))
+        if cfg.residual_bits:
+            # r05: the target is d = b XOR b_prev, with b_prev the *same* (maybe
+            # jittered) previous frame the model saw as a reference.
+            targets = {}
+            for cell in cells_of(layout):
+                k, t = cell
+                prev = step_codes.bits_by_cell[(k, t - 1)] if t > 0 else None
+                if prev is None:
+                    targets[cell] = step_codes.bits_by_cell[cell]  # I frame: absolute
+                    continue
+                if step_flip:
+                    mask = step_flip[(k, t - 1)].flatten(2).transpose(1, 2)
+                    prev = torch.where(mask, 1.0 - prev, prev)
+                targets[cell] = (step_codes.bits_by_cell[cell] != prev).to(prev.dtype)
+            bits = gather_targets(targets, cells_of(layout))
+        else:
+            bits = gather_targets(step_codes.bits_by_cell, cells_of(layout))
         if checks and step == 0:
             assert_first_batch(logits, bits, layout)
 
@@ -827,7 +845,6 @@ def run(
         loss_rate = loss
         loss_rec = None
         loss_temporal = None
-        calibrated = None
         if cfg.lambda_rec > 0 or cfg.lambda_temporal > 0:
             from .rec_loss import (
                 code_sums,
@@ -838,8 +855,18 @@ def run(
             )
 
             gen_cells = suffix_cells(grid, plan, k_tx, layout.frames)
+            gen_prev = None
+            if cfg.residual_bits and gen_cells:
+                gen_prev = {}
+                for cell in gen_cells:
+                    k, t = cell
+                    prev = step_codes.bits_by_cell[(k, t - 1)]
+                    if step_flip:
+                        mask = step_flip[(k, t - 1)].flatten(2).transpose(1, 2)
+                        prev = torch.where(mask, 1.0 - prev, prev)
+                    gen_prev[cell] = prev
             generated = (
-                codes_from_logits(quantizer, logits, layout, gen_cells)
+                codes_from_logits(quantizer, logits, layout, gen_cells, b_prev=gen_prev)
                 if gen_cells
                 else {}
             )
@@ -847,40 +874,11 @@ def run(
             loss_rec = reconstruction_loss(sums)
             loss_temporal = temporal_loss(sums, layout.frames)
             ramp = lambda_scale(step, cfg.lambda_ramp)
-            if cfg.lambda_calibrate and step == 0:
-                # PLAN_r03 §4.4: lambda_rec = clamp(0.2 * ||g_rate|| / ||g_rec||, .1, 2)
-                try:
-                    g_rate = torch.autograd.grad(
-                        loss_rate, params, retain_graph=True, allow_unused=True
-                    )
-                    g_rec = torch.autograd.grad(
-                        loss_rec, params, retain_graph=True, allow_unused=True
-                    )
-                    n_rate = torch.sqrt(
-                        sum((g.detach() ** 2).sum() for g in g_rate if g is not None)
-                    )
-                    n_rec = torch.sqrt(
-                        sum((g.detach() ** 2).sum() for g in g_rec if g is not None)
-                    )
-                    lam = float(
-                        torch.clamp(
-                            0.2 * n_rate / n_rec.clamp_min(1e-12), 0.1, 2.0
-                        )
-                    )
-                    cfg.lambda_rec = lam
-                    cfg.lambda_temporal = 0.05 * lam
-                    calibrated = {"g_rate": float(n_rate), "g_rec": float(n_rec), "lambda_rec": lam}
-                except RuntimeError as exc:  # pragma: no cover - OOM guard
-                    calibrated = {"error": str(exc)[:200]}
-                    if is_main:
-                        print(f"[train] lambda calibration skipped: {exc}")
             loss = loss_rate
             if loss_rec is not None:
                 loss = loss + ramp * cfg.lambda_rec * loss_rec
             if loss_temporal is not None:
                 loss = loss + ramp * cfg.lambda_temporal * loss_temporal
-            if calibrated is not None and is_main:
-                print("[train] lambda calibration: " + json.dumps(calibrated))
 
         if not torch.isfinite(loss):
             raise FloatingPointError(f"non-finite loss at step {step}: {loss}")
@@ -923,6 +921,7 @@ def run(
                 },
             ),
         )
+        metrics["static_win"] = float(static_win)
         metrics.update(gate_stats(module))
         metrics.update(
             r04_stats(
@@ -981,6 +980,52 @@ def run(
 # ----------------------------------------------------------------------
 # cluster entry (needs VAE + weights + frames; not covered by unit tests)
 # ----------------------------------------------------------------------
+def static_window(frames: torch.Tensor, generator) -> torch.Tensor:
+    """r05 §4.5: tile one frame of the clip into all T slots ("frozen frame").
+
+    Half of these get a 1-2 px shift, which covers the HoneyBee-style slow push.
+    This is a *real* kind of content (static / slowly panning shots), not a fake
+    label: the GT and the codes agree by construction.
+    """
+    t = int(frames.shape[0])
+    src = int(torch.randint(t, (1,), generator=generator))
+    out = frames[src : src + 1].expand(t, *frames.shape[1:]).clone()
+    if float(torch.rand(1, generator=generator)) < 0.5:
+        dx = int(torch.randint(-2, 3, (1,), generator=generator))
+        dy = int(torch.randint(-2, 3, (1,), generator=generator))
+        if dx or dy:
+            out = torch.roll(out, shifts=(dy, dx), dims=(2, 3))
+    return out
+
+
+def init_p_bias(module, codes_fn, *, clips: int, grid, plan) -> dict:
+    """r05 §4.2: per-scale output bias = logit(train flip rate).
+
+    Reads the **train** split only (G5).  The bias is the static entropy table a
+    real codec always carries; the network then learns the content-dependent part.
+    """
+    core = core_module(module)
+    if getattr(core, "p_bias", None) is None or clips <= 0:
+        return {}
+    rates = torch.zeros(grid.num_scales)
+    weight = torch.zeros(grid.num_scales)
+    for _ in range(int(clips)):
+        cc = codes_fn()
+        for k in range(grid.num_scales):
+            for t in range(1, grid.frames):
+                if plan.is_i(t):
+                    continue
+                b = cc.bits_by_cell[(k, t)]
+                prev = cc.bits_by_cell[(k, t - 1)]
+                rates[k] += float((b != prev).float().mean())
+                weight[k] += 1.0
+    rates = rates / weight.clamp_min(1.0)
+    bias = torch.logit(rates.clamp(1e-3, 1 - 1e-3))
+    with torch.no_grad():
+        core.p_bias.copy_(bias.to(core.p_bias.device).unsqueeze(-1).expand_as(core.p_bias))
+    return {int(k): float(rates[k]) for k in range(grid.num_scales)}
+
+
 def _load_images(path: str, height: int, width: int, device: str) -> torch.Tensor:
     """Read a frame folder (``docs/DATA.md``: ``im000.png ...``) -> (1,T,3,H,W).
 
@@ -1068,8 +1113,6 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
                         help="code-sum distortion weight (PLAN_r03 §4.2)")
     parser.add_argument("--lambda-temporal", type=float, default=0.0,
                         help="flicker weight (PLAN_r03 §4.3)")
-    parser.add_argument("--lambda-calibrate", action="store_true",
-                        help="step-0 gradient-norm calibration of lambda_rec (PLAN §4.4)")
     parser.add_argument("--lambda-ramp", type=int, default=0,
                         help="ramp lambdas 0 -> target over this many steps")
     parser.add_argument("--lr-input", type=float, default=0.0,
@@ -1113,14 +1156,16 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
                         help="curriculum, e.g. '0.3:12,10,8 0.7:8,6 1.0:6,4'")
     parser.add_argument("--residual-input", action="store_true",
                         help="r04 M1: hidden-side ResAdapter over ref_s/ref_l/corr (P only)")
-    parser.add_argument("--resid-prior", action="store_true",
-                        help="r04 M2: calibrated copy prior on the logits (P only)")
-    parser.add_argument("--no-prior-suffix", action="store_true",
-                        help="M2 only on transmitted cells (loses the step-0 quality read)")
-    parser.add_argument("--prior-clip", type=float, default=5.0,
-                        help="|delta| cap of M2 (5.0 -> p <= 0.99995)")
     parser.add_argument("--per-token-gate", action="store_true",
                         help="r04 M3: per-token gate on the additive adapter output")
+    parser.add_argument("--residual-bits", action="store_true",
+                        help="r05: P-frame target is d = b XOR b_prev (PLAN_r05 §2)")
+    parser.add_argument("--static-win", type=float, default=0.0,
+                        help="r05 §4.5: fraction of windows tiled to a static clip "
+                             "(half frozen, half shifted 1-2 px)")
+    parser.add_argument("--p-bias-init-clips", type=int, default=8,
+                        help="r05 §4.2: clips from the *train* split used for the "
+                             "per-scale flip marginal (0 = zeros)")
     parser.add_argument("--ref-jitter", type=float, default=0.0,
                         help="r04 §3.5: probability of flipping a reference bit (0.05)")
     parser.add_argument("--resid-streams", type=int, default=3, choices=(1, 2, 3),
@@ -1129,8 +1174,6 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
                              "drop to 2 first if Gate 1 is near the card limit.")
     parser.add_argument("--lr-resid", type=float, default=0.0,
                         help="ResAdapter lr (0 -> --lr; PLAN_r04 §5 says 1e-3)")
-    parser.add_argument("--prior-lr", type=float, default=0.0,
-                        help="s0/a/b lr (0 -> frozen: they are calibrated on val)")
     parser.add_argument("--val-every", type=int, default=0, help="validation cadence in steps")
     parser.add_argument("--val-clips", type=int, default=0, help="how many held-out clips per val")
     parser.add_argument("--val-k-tx", type=int, default=8,
@@ -1250,17 +1293,11 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
         input_adapter=args.input_adapter,
         p_head=args.p_head,
         residual_input=args.residual_input,
-        resid_prior=args.resid_prior,
-        prior_suffix=not args.no_prior_suffix,
-        prior_clip=args.prior_clip,
+        residual_bits=args.residual_bits,
         per_token_gate=args.per_token_gate,
         ref_jitter=args.ref_jitter,
         resid_streams=args.resid_streams,
     ).to("cuda")
-    if args.prior_lr == 0 and getattr(module, "resid_prior", None) is not None:
-        # calibrated (on val), not learned: freezing keeps the copy prior from
-        # being talked out of its job by the transmitted-cell CE
-        module.resid_prior.requires_grad_(False)
     # one decisive line: the trunk size tells a 2B from a random 152M at a glance
     # (the first Gate-1 silently ran the small model because of a $RANDOM clash)
     trunk_params = sum(p.numel() for p in model.parameters())
@@ -1283,19 +1320,6 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
     if args.warm_start:
         report = load_warm_start(module, args.warm_start)
         print(f"[train] warm start {args.warm_start} {report}")
-        prior = getattr(module, "resid_prior", None)
-        if prior is not None:
-            s0, s0s = prior.s0.detach(), prior.s0_suffix.detach()
-            print(
-                f"[train] resid_prior from ckpt: s0 max={float(s0.abs().max()):.2f} "
-                f"s0_suffix max={float(s0s.abs().max()):.2f}"
-            )
-            if float(s0.abs().max()) == 0.0:
-                raise SystemExit(
-                    "warm start loaded an uncalibrated prior (all s0 = 0): run "
-                    "tools/calib_resid_prior.py --out <ckpt> first, or drop --resid-prior. "
-                    "Training a zero prior would silently be r03 plus M1."
-                )
     if args.resume:
         report = load_new_parameters(module, args.resume)
         print(f"[train] resumed {args.resume} {report}")
@@ -1333,12 +1357,22 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
             # one clip per rank per optimizer step: replay the stream state
             sampler.skip(start_step)
 
-        def codes(step_idx=None, _sampler=sampler):
+        # main-scoped RNG for the static-window draw (run() owns its own one)
+        _sw_gen = torch.Generator().manual_seed(int(rank) * 7919 + 13)
+
+        def codes(step_idx=None, _sampler=sampler, _gen=_sw_gen):
             clip, start = _sampler.sample()
             frames = decode_clip(
                 clip, grid.frames, start, ffmpeg=args.ffmpeg, height=height, width=width
             )
-            return encode_images(frames_to_float(frames, "cuda"))
+            static = 0
+            if args.static_win > 0 and float(torch.rand(1, generator=_gen)) < args.static_win:
+                frames = static_window(frames, _gen)
+                static = 1
+            out = encode_images(frames_to_float(frames, "cuda"))
+            codes.static_win = static      # read by run() for the metrics
+            return out
+        codes.static_win = 0
 
         print(f"[train] dataset: {len(split['train'])} train clips, "
               f"{len(split['val'])} val clips, {grid.frames}f window")
@@ -1408,7 +1442,6 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
         lambda_rec=args.lambda_rec,
         lambda_temporal=args.lambda_temporal,
         lambda_ramp=args.lambda_ramp,
-        lambda_calibrate=args.lambda_calibrate,
         lr_input=args.lr_input,
         lr_lora=args.lr_lora,
         offload_saved=args.offload_saved,
@@ -1417,14 +1450,29 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
         cosine=not args.no_cosine,
         k_tx_stages=k_tx_stages,
         residual_input=args.residual_input,
-        resid_prior=args.resid_prior,
-        prior_suffix=not args.no_prior_suffix,
-        prior_clip=args.prior_clip,
+        residual_bits=args.residual_bits,
+        static_win=args.static_win,
         per_token_gate=args.per_token_gate,
         ref_jitter=args.ref_jitter,
         lr_resid=args.lr_resid,
-        prior_lr=args.prior_lr,
     )
+
+    if args.residual_bits and args.p_bias_init_clips > 0:
+        # DDP: every rank must end up with the SAME bias.  Sample on rank 0 only
+        # and broadcast -- otherwise the ranks diverge in a *trainable* parameter
+        # that DDP never re-syncs (it all-reduces gradients, not parameters).
+        flip_rates = {}
+        if is_main:
+            flip_rates = init_p_bias(
+                module, codes, clips=args.p_bias_init_clips, grid=grid, plan=plan
+            )
+            print("[train] p_bias from train flip rates: "
+                  + json.dumps({k: round(v, 4) for k, v in flip_rates.items()}))
+        if args.ddp:
+            import torch.distributed as tdist
+
+            for row in core_module(module).p_bias:
+                tdist.broadcast(row.data, src=0)
 
     val_fn = None
     if args.val_clips and args.split_file:

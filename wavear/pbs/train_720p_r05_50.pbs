@@ -1,0 +1,24 @@
+#!/bin/bash
+# r05 trend check: ONE card, 50 optimizer steps (~3.5 h), then a pixel eval of
+# ckpt50 (3 UVG clips x k8, ~1.2 h).  Owner 2026-12-14: evaluate at 50 too.
+#
+# This is the mechanism line of PLAN_r05 7.2: does the residual-bit target move
+# the static-slice rate without costing the moving slice?
+#
+#   ssh ghead
+#   cd /ghome/zhaojy/tasks/Infinity
+#   qsub -q batch wavear/pbs/train_720p_r05_50.pbs
+#PBS -N wavear720r05_50
+#PBS -o /gdata1/zhaojy/exp/ProjectInfinity/logs/wavear720r05_50.${PBS_JOBID}.out
+#PBS -e /gdata1/zhaojy/exp/ProjectInfinity/logs/wavear720r05_50.${PBS_JOBID}.err
+#PBS -l nodes=1:gpus=1:Q
+#PBS -l walltime=06:00:00
+#PBS -r y
+
+cd $PBS_O_WORKDIR
+ulimit -c 0 2>/dev/null || true
+
+startdocker -P /ghome/zhaojy -D /gdata1/zhaojy/ \
+  -u "--shm-size 64G -e HOME=/gdata1/zhaojy -e TORCH_EXTENSIONS_DIR=/gdata1/zhaojy/.cache/torch_extensions -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True -e USER=zhaojy -e LOGNAME=zhaojy" \
+  -c "env NPROC=1 FRAMES=17 RUN=r01 MAX_MINUTES=300 STAGE_LIST=50 KTX=8 VAL_CLIPS=0 WARM_START=/gdata1/zhaojy/exp/ProjectInfinity/ar/v1_720p_r03/r01/ckpt_step250.pth TOKENIZER_SHA=9d82e6f343911a3dc7d820e3f54317eb5ed9fecf351a359a5b7e64a26ec62c52 bash /ghome/zhaojy/tasks/Infinity/wavear/pbs/r05_stages.sh" \
+  bit:5000/xiongzw_py310_torch26

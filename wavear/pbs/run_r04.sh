@@ -28,5 +28,9 @@ export PRIOR_LR="${PRIOR_LR:-0}"
 # lambda_t stays at 0.025: it is a latent L1 term two orders below the CE, so
 # 0.05 buys no absolute number and only confounds the r03 comparison (PLAN_r04 §5)
 export LAMBDA_TEMPORAL="${LAMBDA_TEMPORAL:-0.025}"
+# r05 knobs stay off here; run_r05.sh turns them on (PLAN_r05 §6).
+export RESIDUAL_BITS="${RESIDUAL_BITS:-0}"
+export STATIC_WIN="${STATIC_WIN:-0}"
+export P_BIAS_INIT="${P_BIAS_INIT:-0}"
 
 exec bash "$(dirname "$0")/run_r03.sh" "$@"

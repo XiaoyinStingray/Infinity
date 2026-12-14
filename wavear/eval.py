@@ -42,7 +42,7 @@ from .ip import IPPlan
 from .layout import VideoLayout
 from .mrtc import PrefixPlan, gop_plan
 from .protocol import Bitstream, Header, RawBitCoder
-from .token import ClipCodes, bits_to_codes
+from .token import ClipCodes, bits_to_codes, delta_bits, undelta_bits
 from . import tok_vae
 
 GEN_MODE = "argmax"
@@ -115,17 +115,33 @@ def tx_cells(plan: PrefixPlan) -> tuple[Cell, ...]:
     return tuple(cell for t in range(plan.frames) for cell in plan.tx_cells(t))
 
 
+def payload_bits(
+    codes: ClipCodes, plan: PrefixPlan, header: Header
+) -> list[torch.Tensor]:
+    """The bits that actually go into the payload, in stream order.
+
+    r05: a P frame writes ``d = b XOR b_prev`` (``b_prev`` is the previous frame's
+    *absolute* code, which the decoder will have).  The I frame stays absolute.
+    """
+    out = []
+    for cell in tx_cells(plan):
+        bits = codes.bits_by_cell[cell]
+        if header.residual_bits and not plan.is_i(cell[1]):
+            bits = delta_bits(bits, codes.bits_by_cell[(cell[0], cell[1] - 1)])
+        out.append(bits)
+    return out
+
+
 def encode_stream(codes: ClipCodes, plan: PrefixPlan, header: Header) -> Bitstream:
     """Write the transmitted bits of every cell into one payload."""
-    order = tx_cells(plan)
-    bits = [codes.bits_by_cell[cell] for cell in order]
+    bits = payload_bits(codes, plan, header)
     payload = RawBitCoder().encode(torch.cat([b.reshape(-1) for b in bits]).bool())
     return Bitstream(header=header, payload=payload, side={})
 
 
 def header_for(
     grid: Grid, plan: PrefixPlan, height: int, width: int, i_period: int | None = None,
-    *, entropy_ac: bool = False, d_bits: int = 32,
+    *, entropy_ac: bool = False, d_bits: int = 32, residual_bits: bool = False,
 ) -> Header:
     return Header(
         frames=grid.frames,
@@ -138,6 +154,7 @@ def header_for(
         gen_mode=GEN_MODE,
         entropy_ac=entropy_ac,
         d_bits=int(d_bits),
+        residual_bits=bool(residual_bits),
         i_flags=plan.i_flags,
     )
 
@@ -272,7 +289,7 @@ def arch_from_state(state: dict, *, fallback: dict | None = None) -> dict:
         # state keys (not the flags) decide whether to build them -- same rule
         # that stopped the first r03 gate from loading a r02 architecture.
         "residual_input": any(k.startswith("resid_adapter.") for k in keys),
-        "resid_prior": any(k.startswith("resid_prior.") for k in keys),
+        "residual_bits": "p_bias" in keys,
         "per_token_gate": any(k.endswith(".g_mlp.0.weight") for k in keys),
         # M1's first layer shape encodes how many reference streams it consumed
         "resid_streams": _resid_streams_from_state(state),
@@ -383,6 +400,7 @@ def _decode_stream_impl(
         )
 
     cursor = 0
+    d_by_cell: dict[Cell, torch.Tensor] = {}
     bits_by_cell: dict[Cell, torch.Tensor] = {}
     q_by_cell: dict[Cell, torch.Tensor] = {}
     uncertainty: dict[Cell, dict[str, torch.Tensor]] = {}
@@ -396,7 +414,7 @@ def _decode_stream_impl(
     ref_scale: dict[int, list[float]] = {}
     p_copy = [0.0, 0]
 
-    def track_copy(cell: Cell, probs: torch.Tensor, role: str) -> None:
+    def track_copy(cell: Cell, probs: torch.Tensor, role: str, d_true=None) -> None:
         k, t = cell
         if t == 0:
             return
@@ -404,13 +422,23 @@ def _decode_stream_impl(
         if prev is None:
             return
         prev_l = prev.long()
-        hit = float((probs.argmax(dim=-1) == prev_l).float().mean())
+        # r05: the argmax is d, so "copy" means d == 0 (PLAN_r05 §5).  For r03 the
+        # argmax is the absolute bit and copy means "same as the previous frame".
+        if residual:
+            d_hat = probs.argmax(dim=-1)
+            hit = float((d_hat == 0).float().mean())
+            if d_true is None:
+                ref_hit = hit
+            else:
+                ref_hit = float((d_true == 0).float().mean())
+        else:
+            hit = float((probs.argmax(dim=-1) == prev_l).float().mean())
+            ref_hit = float((bits_by_cell[cell].long() == prev_l).float().mean())
         scale = copy_scale.setdefault(k, [0.0, 0])
         scale[0] += hit
         scale[1] += 1
         copy_hits[role][0] += hit
         copy_hits[role][1] += 1
-        ref_hit = float((bits_by_cell[cell].long() == prev_l).float().mean())
         rscale = ref_scale.setdefault(k, [0.0, 0])
         rscale[0] += ref_hit
         rscale[1] += 1
@@ -422,6 +450,8 @@ def _decode_stream_impl(
         p_copy[1] += 1
 
 
+    residual = bool(header.residual_bits)
+
     def take(cell: Cell, count: int) -> torch.Tensor:
         nonlocal cursor
         chunk = bits_flat[cursor : cursor + count * n_bits]
@@ -430,7 +460,15 @@ def _decode_stream_impl(
                 f"stream exhausted at {cell}: need {count * n_bits} bits, have {chunk.numel()}"
             )
         cursor += count * n_bits
-        return chunk.reshape(1, count, n_bits).to(torch.float32)
+        out = chunk.reshape(1, count, n_bits).to(torch.float32)
+        if residual and not plan.is_i(cell[1]):
+            d_by_cell[cell] = out
+            # r05 I6/G1: the *same* b_prev the encoder used to build d
+            prev = bits_by_cell.get((cell[0], cell[1] - 1))
+            if prev is None:
+                raise KeyError(f"decoder has no b_prev for {cell}")
+            out = undelta_bits(out, prev)
+        return out
 
     def cell_logits_of(logits: torch.Tensor, layout: VideoLayout, cell: Cell):
         h = grid.scale(cell[0]).height
@@ -464,9 +502,10 @@ def _decode_stream_impl(
             cell = (k, t)
             cell_logits = cell_logits_of(logits, layout, cell)
             probs = torch.softmax(cell_logits, dim=-1)
-            track_copy(cell, probs, "tx")
+            d_cell = d_by_cell.get(cell, bits_by_cell[cell])
+            track_copy(cell, probs, "tx", d_true=d_cell)
             p_true = probs.gather(
-                -1, bits_by_cell[cell].long().unsqueeze(-1)
+                -1, d_cell.long().unsqueeze(-1)
             ).squeeze(-1)
             tx_nll = tx_nll + (-torch.log2(p_true.clamp_min(1e-12))).sum()
 
@@ -481,12 +520,16 @@ def _decode_stream_impl(
                 )
             cell_logits = cell_logits_of(logits, layout, cell)
             probs = torch.softmax(cell_logits, dim=-1)
-            bits = cell_logits.argmax(dim=-1).squeeze(-1).to(torch.float32)
+            d_hat = cell_logits.argmax(dim=-1).squeeze(-1).to(torch.float32)
+            bits = d_hat
+            if residual and not plan.is_i(t):
+                prev = bits_by_cell[(k, t - 1)]
+                bits = undelta_bits(d_hat, prev)
             top2 = cell_logits.topk(2, dim=-1).values
             # per token: average over the d_bits binary channels
             entropy = (-(probs * torch.log2(probs.clamp_min(1e-12))).sum(-1)).mean(-1)
             margin = (top2[..., 0] - top2[..., 1]).mean(-1)
-            p_argmax = probs.gather(-1, bits.long().unsqueeze(-1)).squeeze(-1).mean(-1)
+            p_argmax = probs.gather(-1, d_hat.long().unsqueeze(-1)).squeeze(-1).mean(-1)
             uncertainty[cell] = {
                 "entropy": entropy.reshape(h * w),
                 "margin": margin.reshape(h * w),
@@ -624,6 +667,7 @@ def _codec_ac(
     if direction not in ("encode", "decode"):
         raise ValueError(f"direction must be encode/decode, got {direction!r}")
     n_bits = header.d_bits
+    residual = bool(header.residual_bits)
     if int(depth) != n_bits:
         # the AC path reshapes logits with the *header's* bit count: a mismatch
         # would silently mis-frame every cell instead of failing
@@ -649,7 +693,7 @@ def _codec_ac(
         (1, grid.scale(k).height, grid.scale(k).width) for k in range(grid.num_scales)
     )
 
-    def track_copy(cell: Cell, probs: torch.Tensor, role: str) -> None:
+    def track_copy(cell: Cell, probs: torch.Tensor, role: str, d_true=None) -> None:
         k, t = cell
         if t == 0:
             return
@@ -657,13 +701,23 @@ def _codec_ac(
         if prev is None:
             return
         prev_l = prev.long()
-        hit = float((probs.argmax(dim=-1) == prev_l).float().mean())
+        # r05: the argmax is d, so "copy" means d == 0 (PLAN_r05 §5).  For r03 the
+        # argmax is the absolute bit and copy means "same as the previous frame".
+        if residual:
+            d_hat = probs.argmax(dim=-1)
+            hit = float((d_hat == 0).float().mean())
+            if d_true is None:
+                ref_hit = hit
+            else:
+                ref_hit = float((d_true == 0).float().mean())
+        else:
+            hit = float((probs.argmax(dim=-1) == prev_l).float().mean())
+            ref_hit = float((bits_by_cell[cell].long() == prev_l).float().mean())
         scale = copy_scale.setdefault(k, [0.0, 0])
         scale[0] += hit
         scale[1] += 1
         copy_hits[role][0] += hit
         copy_hits[role][1] += 1
-        ref_hit = float((bits_by_cell[cell].long() == prev_l).float().mean())
         rscale = ref_scale.setdefault(k, [0.0, 0])
         rscale[0] += ref_hit
         rscale[1] += 1
@@ -694,21 +748,32 @@ def _codec_ac(
             logits, layout = pass_once(t, capture=False)
             probs = torch.softmax(cell_logits_of(logits, layout, cell), dim=-1)
             flat = probs.reshape(-1, 2)
+            # r05: the coder carries d = b XOR b_prev on P frames, so both the
+            # entropy model (p(d)) and the payload are in *delta* space; only the
+            # stored `bits_by_cell` / `q_by_cell` are absolute (I2).
+            prev = None
+            if residual and not plan.is_i(t):
+                prev = bits_by_cell[(k, t - 1)]
             if direction == "encode":
-                bits = gt_bits[cell].reshape(-1).to(torch.float32)
-                out_chunks.append(coder.encode(bits, flat))
+                d_bits = gt_bits[cell].reshape(-1).to(torch.float32)
+                if prev is not None:
+                    d_bits = delta_bits(
+                        d_bits.reshape(1, h * w, n_bits), prev
+                    ).reshape(-1)
+                out_chunks.append(coder.encode(d_bits, flat))
             else:
                 if chunks is None or index >= len(chunks):
                     raise ValueError(f"AC stream has no chunk for cell {cell}")
-                bits = coder.decode(chunks[index], flat).to(torch.float32)
+                d_bits = coder.decode(chunks[index], flat).to(torch.float32)
             index += 1
             tx_bits += h * w * n_bits
-            bits = bits.reshape(1, h * w, n_bits)
-            p_true = probs.gather(-1, bits.long().unsqueeze(-1)).squeeze(-1)
+            d_bits = d_bits.reshape(1, h * w, n_bits)
+            p_true = probs.gather(-1, d_bits.long().unsqueeze(-1)).squeeze(-1)
             tx_nll += float(-torch.log2(p_true.clamp_min(1e-12)).sum())
+            bits = d_bits if prev is None else undelta_bits(d_bits, prev)
             bits_by_cell[cell] = bits
             q_by_cell[cell] = bits_to_codes(vae.quantizer, bits, h, w)
-            track_copy(cell, probs, "tx")
+            track_copy(cell, probs, "tx", d_true=d_bits)
 
         # (2) one pass that scores the frame (and may publish the adapter cache)
         logits, layout = pass_once(t, capture=(limit >= last))
@@ -721,11 +786,15 @@ def _codec_ac(
                 logits, layout = pass_once(t, capture=(k == last))
             cell_logits = cell_logits_of(logits, layout, cell)
             probs = torch.softmax(cell_logits, dim=-1)
-            bits = cell_logits.argmax(dim=-1).squeeze(-1).to(torch.float32)
+            d_hat = cell_logits.argmax(dim=-1).squeeze(-1).to(torch.float32)
+            bits = d_hat
+            if residual and not plan.is_i(t):
+                prev = bits_by_cell[(k, t - 1)]
+                bits = undelta_bits(d_hat, prev)
             top2 = cell_logits.topk(2, dim=-1).values
             entropy = (-(probs * torch.log2(probs.clamp_min(1e-12))).sum(-1)).mean(-1)
             margin = (top2[..., 0] - top2[..., 1]).mean(-1)
-            p_argmax = probs.gather(-1, bits.long().unsqueeze(-1)).squeeze(-1).mean(-1)
+            p_argmax = probs.gather(-1, d_hat.long().unsqueeze(-1)).squeeze(-1).mean(-1)
             uncertainty[cell] = {
                 "entropy": entropy.reshape(h * w),
                 "margin": margin.reshape(h * w),
@@ -908,17 +977,13 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
     parser.add_argument("--lora-alpha", type=int, default=32)
     parser.add_argument("--input-adapter", action="store_true")
     parser.add_argument("--p-head", action="store_true")
+    parser.add_argument("--residual-bits", action="store_true",
+                        help="r05: payload stores d = b XOR b_prev on P frames "
+                             "(must match how the milestone was trained)")
     parser.add_argument("--entropy-coder", choices=("raw", "ac"), default="raw",
                         help="raw = byte count only (r03 口径); ac = real arithmetic "
                              "coding per cell (torchac). The AC path encodes after the "
                              "model loads, because the probabilities come from the model.")
-    parser.add_argument("--prior-suffix", type=int, default=None,
-                        help="r04 M2 also steers the generated cells (default: from ckpt)")
-    parser.add_argument("--prior-clip", type=float, default=None,
-                        help="|delta| cap of the r04 prior (default: from ckpt)")
-    parser.add_argument("--suffix-gain", type=float, default=None,
-                        help="override s0_suffix = gain * s0 (A/B for stage 0: 1 vs 4). "
-                             "The suffix is 0 bit, so its optimum is 'argmax = copy'.")
     parser.add_argument("--dry-run", action="store_true",
                         help="build the model, load the milestone, print the arch, exit "
                              "(catches a train/eval contract break without a full encode)")
@@ -1010,17 +1075,9 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
     input_adapter = arch["input_adapter"]
     p_head = arch["p_head"]
     residual_input = arch["residual_input"]
-    resid_prior = arch["resid_prior"]
+    residual_bits = arch["residual_bits"]
     resid_streams = int(arch.get("resid_streams", 3))
     per_token_gate = arch["per_token_gate"]
-    prior_suffix = (
-        bool(hint.get("prior_suffix", True))
-        if args.prior_suffix is None
-        else bool(args.prior_suffix)
-    )
-    prior_clip = float(
-        hint.get("prior_clip", 5.0) if args.prior_clip is None else args.prior_clip
-    )
     # The Δt table is sized by the training GOP, so a 17-frame r03 run records 17
     # rows and an eval built with --i-period 33 would mismatch by 16 rows.
     if arch.get("etime_rows", 0) > 1:
@@ -1038,7 +1095,8 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
     plan = gop_plan(grid, args.k_tx, i_period=args.i_period)
     ac = args.entropy_coder == "ac"
     header = header_for(
-        grid, plan, args.height, args.width, i_period=args.i_period, entropy_ac=ac
+        grid, plan, args.height, args.width, i_period=args.i_period, entropy_ac=ac,
+        residual_bits=args.residual_bits,
     )
 
     # Encode BEFORE the AR model is loaded.  The 3D VAE's group_norm allocates a
@@ -1114,41 +1172,10 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
         input_adapter=input_adapter,
         p_head=p_head,
         residual_input=residual_input,
-        resid_prior=resid_prior,
+        residual_bits=residual_bits,
         resid_streams=resid_streams,
-        prior_suffix=prior_suffix,
-        prior_clip=prior_clip,
         per_token_gate=per_token_gate,
     ).to("cuda")
-    if args.suffix_gain is not None and getattr(temporal, "resid_prior", None) is not None:
-        prior = temporal.resid_prior
-        if float(prior.s0_suffix.abs().sum()) > 0:
-            with torch.no_grad():
-                prior.s0_suffix.mul_(float(args.suffix_gain))
-        print(f"[eval] suffix gain override x{args.suffix_gain}")
-    if args.ckpt:
-        from .infinity_trunk import load_new_parameters
-
-        report = load_new_parameters(temporal, args.ckpt)
-        print(f"[eval] milestone {args.ckpt}: {report}")
-    prior = getattr(temporal, "resid_prior", None)
-    if prior is not None:
-        # a silently-zero prior is indistinguishable from "M2 does not work":
-        # print what was actually loaded before any GPU time is spent reading it
-        s0, s0s = prior.s0.detach(), prior.s0_suffix.detach()
-        print(
-            f"[eval] resid_prior: s0[tx] max={float(s0.abs().max()):.2f} "
-            f"nonzero={(s0 != 0).sum().item()}/{s0.numel()} "
-            f"s0[suffix] max={float(s0s.abs().max()):.2f} "
-            f"nonzero={(s0s != 0).sum().item()}/{s0s.numel()} "
-            f"clip={prior.cfg.clip} suffix={prior.cfg.use_suffix}"
-        )
-        if float(s0.abs().max()) == 0.0:
-            print(
-                "[eval] WARNING: the prior gain is 0 at every scale -- this run is "
-                "r03 plus nothing. Calibrate it (tools/calib_resid_prior.py)."
-            )
-
     if args.dry_run:
         n_new = sum(p.numel() for p in temporal.parameters() if p.requires_grad)
         print(f"[eval] dry-run ok: trainable={n_new:,} ckpt={args.ckpt or '<none>'}")
@@ -1213,6 +1240,7 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
         "k_tx": args.k_tx,
         "i_period": args.i_period,
         "entropy_coder": args.entropy_coder,
+        "residual_bits": args.residual_bits,
         # True only when the decoded bits were compared with the encoded ones
         "ac_verified": ac_digest is not None,
         "height": args.height,
