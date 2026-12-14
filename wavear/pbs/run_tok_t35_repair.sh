@@ -36,6 +36,7 @@ ARGS=(
   --seed "${SEED:-0}"
 )
 [ -n "${RESUME:-}" ] && ARGS+=(--resume "${RESUME}")
+[ -n "${MILESTONES:-}" ] && ARGS+=(--milestones "${MILESTONES}")
 [ "${DRY_RUN:-0}" = "1" ] && ARGS+=(--dry-run)
 
 echo "[t35] ckpt=${CKPT} out=${OUT} steps=${STEPS:-500} window=${WINDOW:-4} chunk_check=${CHUNK_CHECK:-0}"

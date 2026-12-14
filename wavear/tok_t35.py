@@ -74,6 +74,7 @@ class T35Config:
     log_every: int = 10
     gate_every: int = 250
     gate_clips: int = 3
+    milestones_override: tuple[int, ...] | None = None
     seed: int = 0
 
     def __post_init__(self) -> None:
@@ -104,7 +105,14 @@ class T35Config:
         return 0.5 * self.lr * (1 + math.cos(math.pi * progress))
 
     def milestones(self) -> tuple[int, ...]:
-        """PLAN §4.4: 250 / 500 / 1000 (capped by ``steps``)."""
+        """PLAN §4.4: 250 / 500 / 1000 (capped by ``steps``).
+
+        ``milestones_override`` exists for a continuation: 1/4 and 2/4 of the
+        *absolute* step count are already behind us, so the interesting points
+        (e.g. 1250 / 1500) have to be named.
+        """
+        if self.milestones_override:
+            return tuple(sorted({int(m) for m in self.milestones_override if m >= 1}))
         return tuple(sorted({m for m in (250, 500, 1000) if m <= self.steps} | {self.steps}))
 
 
@@ -434,6 +442,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--lambda-static", type=float, default=1.0)
     p.add_argument("--lambda-prev", type=float, default=0.5)
     p.add_argument("--perc", type=float, default=0.1)
+    p.add_argument("--milestones", default=None,
+                   help="comma list of steps to checkpoint (default 1/4, 2/4, 4/4)")
     p.add_argument("--gate-every", type=int, default=250)
     p.add_argument("--gate-clips", type=int, default=3)
     p.add_argument("--eval-frames", type=int, default=17)
@@ -473,6 +483,11 @@ def main(argv: Iterable[str] | None = None) -> int:
         perc=args.perc,
         gate_every=args.gate_every,
         gate_clips=args.gate_clips,
+        milestones_override=(
+            tuple(int(x) for x in args.milestones.split(",") if x.strip())
+            if args.milestones
+            else None
+        ),
         seed=args.seed,
     )
     schedule = schedule_169()
