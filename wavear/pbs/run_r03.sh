@@ -94,9 +94,6 @@ VERIFY_I_FRAME="${VERIFY_I_FRAME:-0}"
 
 # ---- r04 differential reference (PLAN_r04 §3) -----------------------------
 RESIDUAL_INPUT="${RESIDUAL_INPUT:-0}"
-RESID_PRIOR="${RESID_PRIOR:-0}"
-PRIOR_SUFFIX="${PRIOR_SUFFIX:-1}"
-PRIOR_CLIP="${PRIOR_CLIP:-5.0}"
 PER_TOKEN_GATE="${PER_TOKEN_GATE:-0}"
 RESIDUAL_BITS="${RESIDUAL_BITS:-0}"
 STATIC_WIN="${STATIC_WIN:-0}"
@@ -104,7 +101,6 @@ P_BIAS_INIT="${P_BIAS_INIT:-8}"
 ENTROPY_AC="${ENTROPY_AC:-0}"
 REF_JITTER="${REF_JITTER:-0}"
 LR_RESID="${LR_RESID:-0}"
-PRIOR_LR="${PRIOR_LR:-0}"
 
 {
   echo "campaign=${CAMPAIGN} run=${RUN}"
@@ -116,7 +112,7 @@ PRIOR_LR="${PRIOR_LR:-0}"
   echo "val=${VAL_EVERY}/${VAL_CLIPS} k_tx=${VAL_K_TX} decode=${VAL_DECODE_CLIPS} no_replace=${NO_REPLACE}"
   echo "tokenizer=${TOKENIZER_CKPT} chunk=${TEMPORAL_CHUNK} sha=${TOKENIZER_SHA:-unpinned}"
   echo "r05: residual_bits=${RESIDUAL_BITS} static_win=${STATIC_WIN} p_bias_init=${P_BIAS_INIT} ac=${ENTROPY_AC}"
-  echo "r04: warm_start=${WARM_START:-none} resid_input=${RESIDUAL_INPUT} prior=${RESID_PRIOR} suffix=${PRIOR_SUFFIX} clip=${PRIOR_CLIP} gate=${PER_TOKEN_GATE} jitter=${REF_JITTER} lr_resid=${LR_RESID} prior_lr=${PRIOR_LR}"
+  echo "r04/r05: warm_start=${WARM_START:-none} resid_input=${RESIDUAL_INPUT} streams=${RESID_STREAMS} gate=${PER_TOKEN_GATE} jitter=${REF_JITTER} lr_resid=${LR_RESID}"
   echo "small_model=${SMALL_MODEL} model_args=${MODEL_ARGS_FILE}"
 echo "split=${SPLIT_FILE} root=${DATASET_ROOT}"
   echo "host=$(hostname)"; date
@@ -187,14 +183,10 @@ COMMON+=(--per-frame)
 [ -n "${RESUME}" ] && COMMON+=(--resume "${RESUME}")
 [ -n "${WARM_START}" ] && COMMON+=(--warm-start "${WARM_START}")
 [ "${RESIDUAL_INPUT}" != "0" ] && COMMON+=(--residual-input)
-[ "${RESID_PRIOR}" != "0" ] && COMMON+=(--resid-prior)
-[ "${PRIOR_SUFFIX}" = "0" ] && COMMON+=(--no-prior-suffix)
-[ "${RESID_PRIOR}" != "0" ] && COMMON+=(--prior-clip "${PRIOR_CLIP}")
 [ "${PER_TOKEN_GATE}" != "0" ] && COMMON+=(--per-token-gate)
 [ "${RESIDUAL_BITS}" != "0" ] && COMMON+=(--residual-bits --static-win "${STATIC_WIN}" --p-bias-init-clips "${P_BIAS_INIT}")
 [ "${REF_JITTER}" != "0" ] && COMMON+=(--ref-jitter "${REF_JITTER}")
 [ "${LR_RESID}" != "0" ] && COMMON+=(--lr-resid "${LR_RESID}")
-[ "${PRIOR_LR}" != "0" ] && COMMON+=(--prior-lr "${PRIOR_LR}")
 
 if [ "${NPROC}" -gt 1 ]; then
   /opt/conda/bin/torchrun --nproc_per_node="${NPROC}" --master_port=29510 \

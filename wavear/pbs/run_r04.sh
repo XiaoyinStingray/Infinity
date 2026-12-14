@@ -19,12 +19,9 @@ export RUN="${RUN:-r01}"
 # M1 + M2 on; M3 off for stage 1 so the 250-step read is one mechanism, not
 # three (PLAN_r04 §6.3 / review S2); s0/a/b are calibrated, not learned.
 export RESIDUAL_INPUT="${RESIDUAL_INPUT:-1}"
-export RESID_PRIOR="${RESID_PRIOR:-1}"
-export PRIOR_SUFFIX="${PRIOR_SUFFIX:-1}"
 export PER_TOKEN_GATE="${PER_TOKEN_GATE:-0}"
 export REF_JITTER="${REF_JITTER:-0.05}"
 export LR_RESID="${LR_RESID:-1e-3}"
-export PRIOR_LR="${PRIOR_LR:-0}"
 # lambda_t stays at 0.025: it is a latent L1 term two orders below the CE, so
 # 0.05 buys no absolute number and only confounds the r03 comparison (PLAN_r04 §5)
 export LAMBDA_TEMPORAL="${LAMBDA_TEMPORAL:-0.025}"
