@@ -1251,6 +1251,23 @@ def main(argv=None) -> int:  # pragma: no cover - cluster only
     model_args = json.loads(open(args.model_args_file).read()) if args.model_args_file else json.loads(args.model_args)
     from .tokenizer import load_tokenizer
 
+    # T=17 at 720p: the 3D VAE's group_norm allocates one 7.47 GiB fp32 buffer and
+    # the final upsample another ~4 GiB.  eval.py has always patched these; the
+    # *training* path did not, so the only thing keeping r03 alive was having the
+    # card to itself -- a co-tenant (any other process on GPU 0) OOMs us at the
+    # first encode.  Chunking is exact to 3e-6 (docs/CLUSTER.md measure) and drops
+    # the training peak by ~7 GiB.
+    from . import vae_mem
+
+    _gn = vae_mem.patch()
+    _up = vae_mem.patch_upsample()
+    _inplace = vae_mem.patch_conv_inplace()
+    if is_main and (_gn or _up or _inplace):
+        print(
+            f"[train] chunked VAE ops: group_norm={_gn} upsample={_up} "
+            f"conv_inplace={bool(_inplace)}"
+        )
+
     tokenizer = load_tokenizer(
         model_args["vae_path"],
         vae_type=model_args.get("vae_type", 32),

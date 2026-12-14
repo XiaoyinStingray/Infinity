@@ -21,6 +21,11 @@ export PYTHONPATH="${REPO}:${VENV_SITE:-}:${PYTHONPATH:-}"
 # the 33-frame 720p encode allocates big chunks; fragmentation was part of
 # the Gate-1 OOM (torch suggested this flag in the traceback)
 export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
+# T=17 / 720p: the 3D VAE's group_norm wants one 7.47 GiB buffer per encode and the
+# upsample ~4 GiB.  Chunking T is exact to 3e-6 and is what makes training survive
+# a shared card (r05 hit "73% of the card + a co-tenant" and OOMed at step 0).
+export WAVEAR_GROUPNORM_CHUNK="${WAVEAR_GROUPNORM_CHUNK:-1}"
+export WAVEAR_UPSAMPLE_CHUNK="${WAVEAR_UPSAMPLE_CHUNK:-1}"
 MEM_DEBUG="${MEM_DEBUG:-1}"
 [ "${MEM_DEBUG}" != "0" ] && export WAVEAR_MEM_DEBUG=1
 cd "${REPO}"
@@ -111,6 +116,7 @@ LR_RESID="${LR_RESID:-0}"
   echo "k_tx=${K_TX} stages=${K_TX_STAGES}"
   echo "val=${VAL_EVERY}/${VAL_CLIPS} k_tx=${VAL_K_TX} decode=${VAL_DECODE_CLIPS} no_replace=${NO_REPLACE}"
   echo "tokenizer=${TOKENIZER_CKPT} chunk=${TEMPORAL_CHUNK} sha=${TOKENIZER_SHA:-unpinned}"
+  echo "vae chunks: groupnorm=${WAVEAR_GROUPNORM_CHUNK} upsample=${WAVEAR_UPSAMPLE_CHUNK}"
   echo "r05: residual_bits=${RESIDUAL_BITS} static_win=${STATIC_WIN} p_bias_init=${P_BIAS_INIT} ac=${ENTROPY_AC}"
   echo "r04/r05: warm_start=${WARM_START:-none} resid_input=${RESIDUAL_INPUT} streams=${RESID_STREAMS} gate=${PER_TOKEN_GATE} jitter=${REF_JITTER} lr_resid=${LR_RESID}"
   echo "small_model=${SMALL_MODEL} model_args=${MODEL_ARGS_FILE}"
