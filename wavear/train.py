@@ -360,7 +360,8 @@ def r04_stats(module, logits, *, bits_by_cell, layout, plan, k_tx,
                 if not cells:
                     continue
                 sl = torch.cat([torch.arange(layout.token_slice(c).start,
-                                             layout.token_slice(c).stop)
+                                             layout.token_slice(c).stop,
+                                             device=probs.device, dtype=torch.long)
                                 for c in cells])
                 tgt = torch.cat([training_targets[c] for c in cells], dim=1)
                 out[f"flip_k{k}"] = float(tgt.mean())
