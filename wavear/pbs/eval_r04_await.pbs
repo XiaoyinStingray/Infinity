@@ -11,5 +11,5 @@ cd $PBS_O_WORKDIR
 ulimit -c 0 2>/dev/null || true
 startdocker -P /ghome/zhaojy -D /gdata1/zhaojy/ \
   -u "--shm-size 32G -e HOME=/gdata1/zhaojy -e USER=zhaojy -e LOGNAME=zhaojy" \
-  -c "env REPO=/ghome/zhaojy/tasks/Infinity-r04 bash /ghome/zhaojy/tasks/Infinity/wavear/pbs/r04_await_eval.sh" \
+  -c "env REPO=/ghome/zhaojy/tasks/Infinity bash /ghome/zhaojy/tasks/Infinity/wavear/pbs/r04_await_eval.sh" \
   bit:5000/xiongzw_py310_torch26

@@ -8,4 +8,4 @@ for i in $(seq 1 50); do
   sleep 60
 done
 [ -f "$CK" ] || { echo "[await] $CK never appeared"; exit 1; }
-exec bash /ghome/zhaojy/tasks/Infinity-r04/wavear/pbs/eval_r04_gate.sh
+exec bash /ghome/zhaojy/tasks/Infinity/wavear/pbs/eval_r04_gate.sh
