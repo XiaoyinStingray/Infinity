@@ -50,3 +50,16 @@ if [ "${CHUNK_CHECK:-0}" = "1" ]; then
 fi
 
 "${PY}" tools/tok_t35_repair.py "${ARGS[@]}"
+
+# Optional: full gate on the last saved milestone right after training, so a
+# short continuation needs one queue slot instead of two.
+if [ "${GATES_AFTER:-0}" = "1" ]; then
+  LAST=$(ls -1 "${OUT}"/ckpt_step*.pth 2>/dev/null | sort -V | tail -1)
+  if [ -n "${LAST}" ]; then
+    TAG=$(basename "${LAST}" .pth)
+    echo "[t35] gates on ${LAST}"
+    CKPT="${LAST}" OUT="${OUT}/gates_${TAG}" COUNT="${COUNT:-8}"       bash "$(dirname "$0")/run_tok_t35_gates.sh" || echo "[t35] gates FAILED"
+  else
+    echo "[t35] no checkpoint to gate"
+  fi
+fi
