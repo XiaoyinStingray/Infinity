@@ -11,4 +11,4 @@ export WAVEAR_GROUPNORM_CHUNK=2
 export WAVEAR_UPSAMPLE_CHUNK=2
 export WAVEAR_DECODE_DEVICE=cpu
 export EXTRA_ARGS="--entropy-coder ac"
-exec bash /ghome/zhaojy/tasks/InfinityEval/wavear/pbs/eval_sweep.sh
+exec bash /ghome/zhaojy/tasks/Infinity/wavear/pbs/eval_sweep.sh
